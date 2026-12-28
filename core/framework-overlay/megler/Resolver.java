@@ -263,25 +263,20 @@ public final class Resolver {
         return l;
     }
 
-    /* The certificates the app's APK is signed with (each its DER), as the shell described them. */
+    /* The certificates the app is signed with, and was before its key was replaced (each its DER): a site may name any of them. */
     private static List<byte[]> certificates(Target t) {
         ArrayList<byte[]> l = new ArrayList<>();
-        android.content.pm.Signature[] s = null;
-        if (t.app != null) s = PhoneApps.signatures(t.app);
-        else {
-            byte[] json = Native.appActivities(Native.packageName());
-            if (json != null) {
-                try {
-                    org.json.JSONArray certs = new org.json.JSONObject(new String(json, java.nio.charset.StandardCharsets.UTF_8)).optJSONArray("certificates");
-                    if (certs != null) {
-                        s = new android.content.pm.Signature[certs.length()];
-                        for (int k = 0; k < certs.length(); k++) s[k] = new android.content.pm.Signature(certs.getString(k));
-                    }
-                } catch (org.json.JSONException e) {}
-            }
-        }
-        if (s != null) for (android.content.pm.Signature x : s) l.add(x.toByteArray());
+        android.content.pm.SigningInfo s = t.app != null ? PhoneApps.signing(t.app) : new android.content.pm.SigningInfo();
+        for (android.content.pm.Signature[] some : new android.content.pm.Signature[][] { s.getApkContentsSigners(), s.getSigningCertificateHistory() })
+            if (some != null) for (android.content.pm.Signature x : some) if (x.toByteArray().length > 0) l.add(x.toByteArray());
         return l;
+    }
+
+    /** Whether a web link is an app's -- one approved for its domain -- and no browser's, by what is known of the domain already. */
+    static boolean isForApp(Intent i) {
+        List<Target> l = decide(i, false).targets;
+        for (Target t : l) if (t.browser()) return false;
+        return !l.isEmpty();
     }
 
     /** The browser web links open in: the user's default among `browsers`, else Windows' own. */
@@ -385,7 +380,9 @@ public final class Resolver {
         if (t.windows()) {
             String s = i.getData() != null ? i.getData().toString() : "";
             if (s.startsWith("market://")) s = "https://play.google.com/store/apps/" + s.substring(9);
-            Native.openUrl(s);
+            // (A page for a browser's tab, where the phone's browser brings nobody back: megler.BrowserTab.)
+            if (BrowserTab.takes(i)) AppRunner.tab(from, i, request);
+            else Native.openUrl(s);
             return;
         }
         Intent x = new Intent(i).setComponent(new ComponentName(t.pkg, t.cls));
@@ -555,8 +552,8 @@ public final class Resolver {
     public static String kindInWords(String kind) {
         String[] f = kind.split("\\|", -1);
         String action = f[0], scheme = f.length > 1 ? f[1] : "", type = f.length > 2 ? f[2] : "", host = f.length > 3 ? f[3] : "";
-        String what = !host.isEmpty() ? "Links to " + host : !scheme.isEmpty() ? scheme + ": addresses" + (type.isEmpty() ? "" : " (" + type + ")")
-                    : !type.isEmpty() ? type + " files" : "Others";
+        String what = !host.isEmpty() ? Words.of("Links to %s", host) : !scheme.isEmpty() ? Words.of("%s: addresses", scheme) + (type.isEmpty() ? "" : " (" + type + ")")
+                    : !type.isEmpty() ? Words.of("%s files", type) : Words.of("Others");
         String a = action.startsWith("android.intent.action.") ? action.substring("android.intent.action.".length()) : action;
         return "VIEW".equals(a) ? what : what + ", " + a;
     }

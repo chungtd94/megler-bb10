@@ -865,3 +865,204 @@ An app cannot do that: with twenty such threads in its part the system's program
   that could free a handle C still kept is mended since (megler-w10m 5a46d8622); whether it was that is not known.
 - TikTok Lite's recording screen opens; as it fetches its tools it has Play Store started beside it, and the phone's 2 GB do not hold both: it was ended.
 - Short gaps in TikTok Lite's sound as its feed turns.
+
+## 0.1.0.50: starts and updates, 2026-12-27 night
+
+Where 0.1.0.49 stood is above; what changed, measured on the Leap. Its battery was at 42 to 46 degrees most of the evening and the processor at half its speed with it, so numbers are only compared
+where they were taken in turns.
+
+- **An update of Megler.** 25 apps: 83 s, and 6 to 10 minutes before. A package's *form* (`library/<package>.form`, a sum of all that is in it but the player) says whether the player alone is another; then it
+  is put in the old one's place (`megler-player --tool player-put`), 1 s an app on a cool phone, also while the app runs. The first update to 0.1.0.50 is the long way once more: no form is known yet.
+  No app's code is looked at again after it (`aot/<package>/made` names the Android root and the APK, not Megler's version).
+- **The library's start.** 6 s, 25 to 90 before: `apps/apps.txt` is the player's work (`--tool apps`), not the shell's. An app Play Store hands over is taken in at once.
+- **An app's first frame.** TikTok Lite's main thread stood for half of its start at tasks of its settings' store (Keva, 190 files, six threads), half of that while the task was in the pool's queue. ART finds the
+  pool now and all its threads have the main thread's priority meanwhile (`MeglerPoolWaitedFor`): in turns 11.0, 10.7, 11.4 s against 15.2, 12.9, 14.5 (the flag no-pool-lending), warm phone.
+- **Right after an update** TikTok Lite's first video came after 34 s, 77 to 80 before, the phone warm both times.
+- The records of the libraries' patches (`aot/ld-cache`) went whenever a copy an app made of itself ended badly, and the next start of every app looked through the WebView's library anew, 12 to 19 s. They stay.
+- Small libraries are looked through 64 bytes at a time as they are patched.
+- The library compiles nothing while the battery is at 43 degrees or more.
+
+**Reddit** 2026.50.0 from Play Store: Google has an armeabi-v7a build of it (APKPure had arm64 alone). Installed from the Play Store in Megler, compiled in four minutes, first frame after 7.3 s; signed in with the
+phone's Google account at the first try; the feed, pictures, a post and its comments. Its videos, in the feed without sound and opened with it: the phone's own H.264 decoder, 28 to 29 pictures a second,
+nothing missing in the sound.
+
+**What a path costs.** A file fourteen folders deep, as an app's data is, takes 0.9 ms to open, nearly all of it the flash driver's processor time: some 0.05 for each folder and 0.25 for any path
+(`probe/depthcost.c`, at full speed). TikTok Lite opens 830 before its first frame. Not made cheaper yet.
+
+**The sound's gaps as the feed turns.** The flag trace-audio-chain says what the player's own threads do as its sound breaks off. What is left, two to seven gaps of 8 to 70 ms in a hundred seconds: a clip that begins
+anew (all of the player's threads wait, as on Android), and once in a run the copy TikTok Lite makes of itself (fork) 40 to 75 s after its start, which holds every thread of the process for as long as the
+process manager copies its memory, 0.32 to 0.46 s. What is gone:
+
+- *A copy that stood still, and was made again, and again.* What an app writes into a mapped file goes back to the file every five seconds, and each pass read all of every such file, 1 to 3 s of the 5 with
+  a lock in hand that a fork waits for. After two seconds of that the copy was made without the locks, and hung at the first one another thread had. Each 64 KB has a sum now (`probe/sumbench.c`, 35 us),
+  and what nobody wrote into is not read. In seven runs after it each copy was made at the first try.
+- *A page that a thread of a low priority waits for holds up the whole process.* Its addresses are in hand meanwhile: beside a thread one priority lower that touches a file's pages a mapping takes 1.5 to
+  3.9 ms and up to half a second, 0.4 without it (`probe/lowfault.c`). The Android root's code was brought into memory so, for up to 24 s; it is at the app's own priority now, and done in one.
+
+**Play Store ended by itself once in some forty starts**: "accessed deleted Global" in Thread.nativeCreate, half a minute after its start with everything at once. As ART makes a Java thread the layer asks which
+process' code makes it, by the class loader on the stack, for the services of Google Play are in the app's process (`code_process_art`). That is asked in a native of ART's own, where what Megler is given is held by
+nobody; every `new Thread` asks the same in a native of Megler's, whose end lets go of the loader's reference. Two threads that made threads at the same moment were enough. It is a call of its own now, which
+holds what it uses. The test app `procs` makes 1600 threads by four at once. Found by the run that ended, and ART now keeps who made and who let go of each global reference last (`refhistory`, megler-w10m's
+`tools/android9-art/patch-art.py`). What it was not: memory given back takes nothing beside it with it (`probe/discardrace.c`: 370 000 pages, memory short and the process copied meanwhile).
+
+**An update while Megler is at something.** The system asks Megler to end as another is put in its place, and waits two minutes for it. On 2026-12-28 it did not end: a step of its own was waiting for the same
+installer, and its last thread stood in a message to BlackBerry's keyboard service, for good: "navigator service failed", and only the phone's restart helped. The step is left to itself now, and a child is given
+nothing of what Megler has open. The kit says what to do where it happens all the same.
+
+**Pictures.** The player reads and writes them by code of its own now; before, PNG went through zlib a byte at a time, and Bitmap.compress made a PNG of everything, a JPEG asked for among it. On the Leap,
+at full speed, before and now: PNG 720 x 1280 388 and 45 ms, an icon of 192 x 192 15 and 3 ms; JPEG 1080 x 1350 310 and 33 ms, at half its size 86 and 18; WebP 720 x 900 60 and 18 ms. Written: PNG 720 x 1280
+691 ms, JPEG of the same 68 ms. PNG is `app/bb10/png.c` (all kinds, interlaced too, NEON where rows are undone); JPEG libjpeg-turbo 1.5.3 (`app/bb10/libjpeg-turbo`), as the phone's own has NEON for half of its
+reading and none for its writing; WebP has NEON in the shared core (`core/src/webp/mg_webp_dsp_*_neon.c`). `tools/test-pictures.py` reads and writes thousands on a PC, for ARM and with sanitizers, spoilt ones
+among them.
+
+**The sound output rests.** The mixer wrote silence for as long as an app ran, whatever it had paused. After three seconds in which no voice gives anything the output is emptied and left alone, and woken by the
+first sound (`megler_audio_host.rest`). Seen on the phone with TikTok Lite's video paused and played again.
+
+**Why the sound stuttered.** Three things, each found by measuring the one before (2026-12-28, before dawn):
+
+- *The mixer had no priority.* The thread that mixes what all of an app's tracks play ran as any thread of the app's does, at 11, below two hundred others: with TikTok Lite's feed it stood ready and waited for a
+  processor 60 to 110 ms at a time, a hundred times in ten seconds, and a tenth of the sound was silence nobody counted. It is above them all now (14), as Android's is.
+- *QSA's stream went one of two ways, by chance*: evenly, or with its queue running empty every 128 ms while the writer stood still (three starts of four; and any stream that had once run dry). It begins when it is
+  told to, with three fragments in it, and a thread of its own feeds it by the clock, with silence where the mixer is late (`app/bb10/audio.c`; `probe/qsastart.c`, `qsadelay.c`). A question to the phone's
+  sound service takes up to 80 ms with a busy app; a write takes none.
+- *libasound spoils d8 to d15*, registers that are its caller's (`app/bb10/qsa.h`).
+
+TikTok Lite's feed after it, sixty seconds: the mixer late 0 times, the stream dry 0 times, one gap of 7 ms in the app's own feeding; its videos at 30 pictures a second, one of 60 at 60. The videos' player goes by its
+sound: what held up the one held up the other. Once in a run TikTok Lite makes a copy of itself (fork), 0.25 to 0.5 s, once 2.1, and everything stands still for that.
+
+**A new Megler comes from within Megler.** From 0.1.0.50 on, tried whole on the phone: offered, downloaded, installed by the phone (which closes Megler for it), 140 s. The first screen says how much has come and can stop it.
+The download (`app/bb10/fetch.c`, `tools/test-fetch.py`) goes on where a connection was cut and leaves a slow one: GitHub gave 0.3 MB a second or 2.8, by chance, to the phone and a PC alike.
+
+**0.1.0.49 cannot update itself**: its own update stood still both times it was tried. The child that installs has the library's connection to BlackBerry's input methods (imfwk) open too, so the library, told to close, never ends;
+the installer gives up after four minutes, and until the phone is restarted nothing takes Megler's place, nor does the kit. So a release's BAR is named `Megler-BB10-<version>.bar` from 0.1.0.50 on, which 0.1.0.49
+does not look for: it offers nothing, and the way from it is the kit's.
+
+**A phone whose root may run no file but the system's own** (BlackBerry's PathTrust; AutoRoot's option `use.berrycore`, which the test Leap has, takes it away): the kit ran its commands as a file and was refused at
+its first step, on a Q10. They go to the phone's shell as input now, as the library's own always did (`tool.c`, root_run).
+
+**Google Play comes with Megler**, as in the W10M packages (the owner's word, 2026-12-28): Google Play services, Play Store, the Google Services Framework and microG are in the library's BAR (`google/`,
+`tools/build-library-qnx.sh`), for the question of the first start that was there before them; with 0.1.0.50 they were in the kit beside it, whose `2-install.cmd` put them into Megler's `bundled/`. The library
+takes them in under a second name (`ln`), without a copy of 370 MB; where that is refused, or others may not read the package's file, it copies. The BAR is 485 MB for it, 200 before, and 920 on the phone. Who has both of Google's in the library already is not asked; Settings' Google Services installs them for who had answered microG. The kit's steps and the library's were run on a PC against a stand-in of a
+phone whose root runs no file of ours, and test apps under qemu with microG's services and Google's on the root of 0.1.0.50. **Not yet on a phone**: this whole first start, and an app with microG's services.
+
+## 0.1.0.51: 2026-12-28
+
+On W10M's core of next-1228 whole, brought up to 0.1.0.1029 and after in the morning (058d0a1ae), framework and ART images made with it. Never on the phone yet, but for what is said to be. On the PC: megler-w10m's
+two suites pass, and of the Java test apps on ART (qemu) hello, natives, gc, demos, nfc, screen, scroll, procs, isoproc, phoenix, crash, and the data app's 657 steps.
+
+- **Smooth edges.** What the processor drew for a canvas in memory, and what the GPU drew by the stencil (paths, round clips), had stepped edges: icons, rings, avatars. In memory a path is FreeType's
+  coverage now (`raster.c`, `smooth.c`), and the core's stand-in keeps what is under a clip's edge. On the GPU a path is a mask in the glyphs' atlas, made once and kept (`gpu.c`, path_mask); a ring is a program;
+  and a clip with round corners is part of every program, not a stencil. The flags gfx-gpu-stencil-paths and gfx-gpu-stencil-rounds bring the old ways back, to compare the speed with.
+- **`tools/test-gpu.py`** builds gpu.c whole for a PC's Mesa and draws random scenes by it and in memory: 2480, none different. `tools/test-raster.py` and `tools/test-smooth.py` compare with Cairo.
+- **Blurred layers** (RenderEffect.createBlurEffect, a frosted panel) are blurred on the GPU: made small, two passes, made large (`gpu.c`, layer_blurred); within 5 of 255 of the exact Gaussian for 199 pixels of 200,
+  radius 1 to 150 (`tools/test-gpu.py`). They were drawn sharp. And a layer's box is the one asked for, where it was two pixels larger each way. It reaches three standard deviations past the clip, as megler.h asks
+  since W10M's next version: a part of the screen drawn again differs from the whole's by 1 of 255 at most.
+- **A rectangle by a blend mode** (a list's edge that fades, a hole) is the GPU's own (`gpu.c`, rect_blended). The processor drew it over pixels read back first: 150 in ten seconds of Reddit's feed, 178 ms and as many waits for the GPU.
+- **MediaCodec's input buffers** are empty as an app is given them, as Android's are; **speech** tells of every language eSpeak NG has: French, Slovenian, Tamil and Chinese were missing.
+- **The phone's video encoder** (`omxenc.c`, Android's MediaCodec as an encoder and MediaRecorder's pictures). Tried on the Leap with `megler-player --tool encode <w> <h> <pictures> <file>`: it takes NV12 by a
+  number of Qualcomm's own (7f000003), rows and lines a multiple of 16, the colours on a 2 KB boundary; nine sizes up to 1920 x 1080 come out right, 40 dB and more. Its answer to a whole set of H.264 settings is
+  an error where one of them is not Baseline's (the Hadamard transform). No app has recorded with it.
+- **Vibration** by BPS (`keyboard.c`, s_vibrate). To be felt.
+- **Short of memory.** An app is told (onTrimMemory) as the phone's own memory runs short, and how much of it is free; the home screen ends an app at 150 MB. The GPU's pictures nobody drew lately go.
+- **The data app on the phone** (`tools/bb10-install-apk.sh build/guest/java/data.apk`): 655 steps, which were only run on a PC before. What it found: a dash of less than a 64th of a pixel ended the app (the phone's
+  FreeType writes before its memory; `probe/strokes.c`); a film's frame on an app's own OpenGL texture was said to have failed; no name servers, and the Wi-Fi's interface without a kind; the input buffers and the
+  voices above. 63 steps fail there and were gone through one by one: the others go by the tests' stand-in shell (its pictures with numbers in them, its fonts and density, its location, its other app). **It is not
+  to be run on a phone in use**: a step of it signed the owner out of Google.
+- **Other phones** than the Leap, none of which was at hand: the density goes by the screen (480 on a Passport, 240 on a Z3), a bundle's parts are chosen by it too, and a finger on the Passport's keyboard is no touch
+  of the app. A Classic's Back key is Android's and its trackpad the arrow keys: how it tells of them is in the section below, by one who has it.
+- **The memory card** is a folder of the apps' storage, SD Card (`folders.c`).
+- **Default sounds.** Android's ringtone, notification and alarm, which Megler had none of, are made by their notes (`megler/Sounds.java`): RingtoneManager.getRingtone gives one that plays, where it gave null and ended
+  apps that did not look, and an alarm clock's default alarm is heard.
+- The library's process ends when it is asked to even with a step of its own under way; W10M's changes since 1027.
+
+**To be done on the phone:** starts and scrolling with the smooth edges against the two flags; what a blurred layer costs; recording, and how soon the microphone hears (`probe/michears.c`); vibration; the clipboard;
+the account chooser; the voices; the default sounds; a memory card; an app with microG's services; an app's own brightness of the screen (`/pps/services/backlight`, megler_display_host.brightness: not there yet); ART's own start, 0.38 s of an app's, 0.19 of it unexplained (the flag
+cpu-profile).
+
+## On a BlackBerry Classic, by Alex Nguyen (vietsman), 2026-12-27 and 28 (from 0.1.0.49 on, merged after 0.1.0.51)
+
+Made and tried on a Classic (Q20, SQC100-4, 10.3.3.3216, 720x720, Adreno 225 as the Leap's), a fork whose seventeen commits are in this repository's history: Open Camera, the Q20 Hardware Test app
+(`org.bb2droid.hwtest`: its Keyboard screen lights each key it hears of), FX File Explorer, Fossify Clock, Notes, Spotify and TextNow 26.49.0, the framework compiled ahead of time on the phone.
+
+**The keys.** All of a Classic's are Screen's keyboard events, but for three of the belt's, which are the navigator's (NAVIGATOR_SYSKEY_PRESS, 10.3.1 and later):
+
+| key | what the phone sends | what the app gets |
+|---|---|---|
+| the letters, Enter, Del, Space, Shift, Alt | Screen, their symbols (0xF0xx where they are no text) | text in a field, else the key |
+| Sym | Screen, 0xF0D3 | KEYCODE_SYM (63) |
+| BlackBerry logo | Screen, 0xF067 (flags 0xC1 pressed, 0xC0 let go) | KEYCODE_MENU (82) |
+| volume, mute | Screen, 0xF21D, 0xF21E, 0xF21C; the phone goes by them too | KEYCODE_VOLUME_UP, _DOWN, _MUTE |
+| Back | navigator, 2 | KEYCODE_BACK by `megler_back` |
+| Send, End | navigator, 0 and 1 | nothing: declined, and the phone app opens, or the home screen |
+
+A key that is no text goes to the app with a text field in focus too, pressed and let go, but for Shift, Alt and Sym. A Q10 is said to give some of them by their low byte alone (0xE1 for Shift): made whole on phones with
+keys of their own (`player_key_norm`). Of the letters nothing is in the log. The navigator goes home by itself when Back is not answered in half a second: it is told at once that the key is taken (`belt_back`), and told
+otherwise if the app went to the back with it. The phone's tools that press keys go round the navigator, so Back is tried by a finger alone.
+
+**The trackpad** is a joystick to Screen (type 15) without a name. Its press is the button A; how far a finger went is each event's SCREEN_PROPERTY_DISPLACEMENT (141, with SCREEN_FLAG_DISPLACEMENT_VALID),
+its sticks stay at 0: 2 to 7 counts an event, some 130 events a second, 300 to 800 counts a second as a finger walks. An arrow key for each 60 counts, or 30 where one event has 12 and more, moved the focus from tile to
+tile in the Hardware Test app, its press is KEYCODE_DPAD_CENTER (`input.c`, track_event). BB10's browser makes a pointer's way of the same counts by `libtrackpad_converter.so.1` (a pixel for 44 counts, more and more as it goes
+faster, 35 at the most for one event): right for a pointer, and too many arrows. Screen's own acceleration is for pointers (type 6), not for this.
+
+**Pages in a WebView** stayed white where a page asks for WebGL (TextNow's check for robots): the ANGLE in Chromium has a context current with no surface, which BB10's EGL refuses (EGL_BAD_MATCH; it names no
+EGL_KHR_surfaceless_context), and makes EGL images of textures with one level and OpenGL's first filter, of which the Adreno 225's driver makes none, with no error. Both are there now (`mg_egl.c`, stand_in_for_none,
+texture_image_complete; the tests' stand-in has a BlackBerry's ways, test_blackberry).
+
+**The torch** (Camera2's setTorchMode, its callbacks) is the camera's video light, which is on only while its viewfinder runs: the camera is started at its smallest size for it, on a thread of its own, about a second. It goes out where
+the app opens a camera.
+
+**An app's private files from a ZIP.** Install Data from ZIP takes `data/data/<package>/...` too, and shared_prefs, databases, app_webview and the like under the app's folder: TextNow was signed in so, by its files of another phone.
+They wait in the shared storage (`storage/put-data/<package>`) and the app puts them in their place as it next starts, as only it may write there; the journals of a database they take the place of go.
+
+**Vibration** as strongly as an app asks (`megler_system_host.vibrate_at`, BB10's 1 to 100 for Android's 1 to 255). **The starting picture** is the icon sampled between its pixels, not at the nearest. **Name servers**: where QNX's own string
+of them is empty, `/pps/services/networking/interfaces/<interface>` has them (`nameservers:json:`). **A provider's authorities** may be a string of the app's resources.
+
+What the fork found and 0.1.0.50 and 51 had mended in other ways: a camera's preview behind a view whose onDraw does not call up (SurfaceView.draw); Spotify's crackle, the mixer's 10 ms against the sound card's fragment of 941 frames
+(the sound's own thread, `audio.c`). Each app's BAR has a player of its own: one built anew reaches an app only as its BAR is made again, which the library does after an update of itself.
+
+**Open there:** the trackpad's steps in a list and in a text; the torch and Spotify with this player; TextNow's calls, whose network said it had no name server.
+
+## On the BlackBerry Classic (Q20), 2026-12-28: a key in a WebView, and the keyboard after 0.1.0.52
+
+The merge of 0.1.0.51 (upstream's b9a9222ae, 0.1.0.52) brought the BlackBerry Classic's keys, trackpad and Back key back, refined: `player_key_norm` only on phones with keys of their own (`deviceinfo`), the trackpad told apart from a gamepad by its nameless joystick device, the media keys left to BB10's own player where it plays, the Back belt key closing the keyboard first.
+
+What was still missing on the BlackBerry Classic (SQC100-4, 10.3.3.3216):
+
+- **A key in a WebView ended the app.** Brochure's log at its first Back key: `WebView.dispatchKeyEvent` -> `ContentUiEventHandler.dispatchKeyEvent` -> `GamepadList` -> `GamepadDevice.<init>` -> `InputDevice.getVibratorManager().getVibratorIds()` -> `NullPointerException` in native code -> `FATAL: Uncaught Java exception in native code` (libwebviewchromium.so). The framework's `android.view.InputDevice.getVibratorManager()` returned null; it now returns a `VibratorManager` (`core/framework/src/android/view/InputDevice.java`), as Android's does: the phone's vibrator for the touch screen, one that names none for the other devices. The first key of any device Chromium takes for a gamepad would have done it, not only Back -- the trackpad until 0.1.0.51, a Bluetooth gamepad on any phone.
+- **The WebView's V8 flags** can be tried without a build: `<data>/flags/webview-js-flags` (one line) is appended to Chromium's `js-flags` (`core/framework-overlay/megler/WebViewFlags.java`).
+- **The Q20 Hardware Test app** (`org.bb2droid.hwtest`) installed on the BlackBerry Classic from the library's inbox and home flags; its Keyboard screen draws the BlackBerry Classic's keys and lights each one it sees.
+
+**On the phone, 2026-12-28 03:00-03:16.** The phone came back from the boot logo. The new player (8,352,332 bytes) is in all five apps' `native/` folders; the framework dex (8,363,212 / 3,477,216 bytes) was rebuilt on the phone with `mg_tests --dex2oat` (odex 8,679,848 / 5,452,200, vdex 8,414,144 / 3,531,092, art 1,019,904 / 413,696) and `framework/arm/boot.id` rewritten with the new SHA-256s. The old Brochure APK (3,386,555 bytes) then crashed at every start in `libwebviewchromium.so+0x19e0392` (a null dereference during WebView startup, called from `+0x19e2074`), and it did so with the old player, the old framework dex/odex, no js-flags and no compiled app code too, so the crash was in that APK (or its old app data, which the library removed with it), not in the new builds. The new Brochure APK (3,347,765 bytes, the 02:50 build) installed from the library's inbox runs: the WebView loaded, `index.html` was served and the first frame drew at 2.99 s, with no crash.
+
+**The belt's Back at an app's root, 03:47-04:10.** The navigator takes one answer for each belt Back press (`navigator_syskey_press_response`; a second one for the same id is ignored -- `apphandler_systemKeyPressResponse` in the navigator's binary marks the press answered), and its wait for the answer is short: a press at 12945 ms was sent home by the navigator at about 13100 ms (the thumbnail came at 13140 ms), and the player's answer at 13138 ms was too late. The player answered `true` at once (so the navigator's wait would not send the app home) and then `false` when the app went to the back, so the `false` was dropped and Back at an app's root never minimized it; answering after `megler_back` returned was too late for the same reason. Now `megler_back_answered` (`core/include/megler.h`, `core/src/drivers/mg_java.c`) calls the shell back as soon as the app answers the Back (before `quiet_ms` is waited out; a 25 ms grace for an app that answers "nothing new yet" and then goes to the back), and the player answers the navigator once with it: `true` when the app took the key, `false` when it went to the back or ended. Send and End still answer `false` at once (`app/bb10/player.c`).
+
+After that, not tried on a phone yet: `megler_back_answered` names the time by which the shell must have an answer (110 ms of the navigator's 150). An app that is slower, or whose Back goes on to JavaScript or Dart, is said to
+have taken the key then, so that the navigator does not go home over its head; where it goes to the back after all, the player puts its window away itself, by the message BB10's own apps send for it (`msg::minimizeWindow`,
+what `bb::Application::minimize` of libbb writes; `navigator_raw_write`, which wants the navigator's extended data asked for). The same is done now for the swipe down that is Back on the other phones, which left an app that
+had gone to the back in front, paused, and for an app that goes to the back by itself (`megler_system_host.to_back`: moveTaskToBack, an intent for the home screen).
+
+**To be tried on the BlackBerry Classic:** the Hardware Test app's Keyboard screen with every key, the trackpad and its press, the Back key in Brochure (a page with history goes back; the first page goes home) and in the Hardware Test app (Back twice leaves), and the volume, mute and power keys.
+
+## On a BlackBerry Passport, 2026-12-28
+
+By the logs of 0.1.0.51 from a Passport (four cores, Adreno 330 with OpenGL ES 3.0, a screen of 1440x1440 drawn at 1280x1280) and by issue 1 (SQW100-1, 10.3.3.3216). Megler installs from the
+BAR, makes the root in 38 seconds, takes in Google Play services and Play Store, puts them on the home screen; Play Store draws its first screen 4.5 seconds after the tap. What ended it:
+
+- **A web page inside an app**, Google's sign-in page first of all: a call of NULL in BB10's own libGLESv2 (`libGLESv2.so.1+0xe8ea`). Its `glGetInternalformativ` takes the driver's function out of the
+  wrong table (the extensions', +40, for the main one, +36); all the other 273 functions take theirs from where they are. ANGLE in the WebView asks it as it begins with OpenGL ES 3, which the Leap and the
+  Classic have not. The player answers it itself (`app/bb10/egl.c`, `p_internal_format`). APKMirror Installer, which ended a third of a second after its first screen in the issue's film, has a WebView
+  for its advertisements: likely the same, its log is still to be seen.
+- **The row of unused apps in Play Store's settings**: it starts Google's permission controller by its name, and there is none here. It opens nothing now and says so (`megler.AppRunner`).
+- **A video** (Spotify, at the film of its first advertisement): a read behind the end of the decoder's buffer. MSM8974's H.264 decoder gives plain NV12 (colour 0x27), not MSM8960's tiles; both are read now
+  (`app/bb10/omx.c`; tried on a PC with buffers that end where the memory does), and FFmpeg decodes where a phone has a third layout. At 1920x1080 nothing was read behind the end, and CloudStream showed a jumble
+  of stripes: a picture of the screen, its tiles put back into plain rows of 1920, is the film's own title. That decoder also says its pictures as they are coded, 1920x1088: what is shown of them is read from the
+  stream's own parameters. CloudStream had 24 pictures a second of 25 on the screen at 1080p, by the slower reading.
+- **"Continue with Facebook" opened BlackBerry's browser**, of 2015, which knows no scheme of the apps here (`fbconnect://cct.<package>`): nobody came back. A page an app opens in a browser's Custom Tab is a screen of
+  Megler's on top of the app now, in the WebView (`megler.BrowserTab`; `megler_system_host.web_tabs`, which only this shell sets), unless the user has chosen an Android browser. Its test signs in on a page of its own server.
+- **"Continue with Google" in Spotify** ended it: no log of that start is left; the page is Google's sign-in in the WebView, as in Play Store.
+- **"GitHub has no Megler for BlackBerry 10 yet"** on the first start: half of GitHub's answer, taken for all of it (`app/bb10/fetch.c`). On the Leap it had been so three times out of nine.
+
+Found beside them, by running the WebView's test app whole on ART (until then only its runs on Megler's own VM had been looked at, which goes on after such a fault): **a page's film in full screen** ended an app
+on every phone, for Chromium asked for a draw functor where pages are drawn in software (`megler.FullPage`).
+
+Still slow there: the first start of an app, before Megler has compiled it (Play Store: 5.6 seconds of processor time to its first picture).

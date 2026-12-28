@@ -1084,6 +1084,18 @@ static bool ready(void)
 
 #if MG_HOST_DARWIN
 bool mg_shadow_can(void) { return false; }             /* (not tried there) */
+#elif MG_HOST_WINDOWS
+/*
+ * Only where the flag shadow-code asks for it. A phone whose hardware breakpoints stop no thread (the Lumia 930) patches such
+ * a library as any other, as before, and it may end the process: whether a library that guards itself is to be run from a
+ * translation here is the project owner's to decide, and it has not been tried on such a phone.
+ */
+bool mg_shadow_can(void)
+{
+    static volatile i32 asked = -1;
+    if (asked < 0) asked = mg_flag("shadow-code") ? 1 : 0;
+    return asked > 0 && ready();
+}
 #else
 bool mg_shadow_can(void) { return ready(); }
 #endif

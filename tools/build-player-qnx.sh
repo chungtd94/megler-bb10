@@ -18,7 +18,7 @@ mkdir -p "$OBJ"
 : > "$LOG"
 
 # (NEON: every BB10 phone has it -- the stand-in blends rows with it, mg_gfx_standin.c over_row.)
-CF="-Wc,-std=gnu11 -Wc,-mfpu=neon -Iapp/bb10/openmax -D_QNX_SOURCE -I$QNX_TARGET/usr/include/freetype2 -Icore/third_party/zlib -Icore/third_party/libxaac -Icore/third_party/libvpx -Icore/include -Icore/src -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare"
+CF="-Wc,-std=gnu11 -Wc,-mfpu=neon -Iapp/bb10/openmax -Iapp/bb10/libjpeg-turbo -D_QNX_SOURCE -I$QNX_TARGET/usr/include/freetype2 -Icore/third_party/zlib -Icore/third_party/libxaac -Icore/third_party/libvpx -Icore/include -Icore/src -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare"
 # SQLite is compiled into the core where its amalgamation is (build/sqlite/sqlite3.c, tools/sqlite-fetch.sh): a Java app's
 # android.database.sqlite needs it.
 if [ -f build/sqlite/sqlite3.c ] && [ -f build/sqlite/sqlite3.h ]; then
@@ -62,6 +62,9 @@ fi
 srcs=$(find core/src -maxdepth 3 -name '*.c' ! -path 'core/src/host/win32/*' ! -name 'mg_host_win32.c')
 srcs="$srcs core/tests/mg_gfx_standin.c $(ls app/bb10/*.c)"
 zsrcs=$(find core/third_party/zlib -maxdepth 1 -name '*.c' ! -name 'gz*.c')
+# libjpeg-turbo, for app/bb10/jpeg.c: each of its files but those that others include.
+JT=app/bb10/libjpeg-turbo
+zsrcs="$zsrcs $(find $JT -name '*.c' ! -name 'jccolext.c' ! -name 'jdcolext.c' ! -name 'jdcol565.c' ! -name 'jdmrgext.c' ! -name 'jdmrg565.c' ! -name 'jstdhuff.c' ! -name 'jsimd_none.c') $JT/simd/jsimd_arm_neon.S"
 
 # Compiled MEGLER_JOBS at once (4 by default: the PC this is built on powers off under more), each object again only when its
 # source or a header it hangs on is newer: the core's objects on the core's headers alone; the player's on the player's too.
@@ -70,7 +73,8 @@ NEW_CORE="$(newest core/src core/include)"; NEW_APP="$(newest core/src core/incl
 export QCC CF OBJ LOG
 compile_one() {
 	s=$1; o="$OBJ/${s//[\/.]/_}.o"
-	case "$s" in core/third_party/zlib/*) f="-Wc,-std=gnu11 -D_QNX_SOURCE -Icore/third_party/zlib -O2 -w" ;; *) f=$CF ;; esac
+	case "$s" in core/third_party/zlib/*) f="-Wc,-std=gnu11 -D_QNX_SOURCE -Icore/third_party/zlib -O2 -w" ;;
+	app/bb10/libjpeg-turbo/*) f="-Wc,-mfpu=neon -D_QNX_SOURCE -Iapp/bb10/libjpeg-turbo -Iapp/bb10/libjpeg-turbo/simd -O2 -w" ;; *) f=$CF ;; esac
 	if $QCC $f -c "$s" -o "$o" 2>"$o.err"; then echo built; else rm -f "$o"; echo "FAIL $s"; fi
 	[ -s "$o.err" ] && cat "$o.err" >> "$LOG"
 	rm -f "$o.err"
@@ -79,7 +83,7 @@ export -f compile_one
 todo=(); nok=0
 for s in $srcs $zsrcs; do
 	o="$OBJ/${s//[\/.]/_}.o"
-	case "$s" in core/third_party/zlib/*) h=$s ;; app/*) h=$NEW_APP ;; *) h=$NEW_CORE ;; esac
+	case "$s" in core/third_party/zlib/*|app/bb10/libjpeg-turbo/*) h=$s ;; app/*) h=$NEW_APP ;; *) h=$NEW_CORE ;; esac
 	if [ -f "$o" ] && [ "$o" -nt "$s" ] && [ "$o" -nt "$h" ]; then nok=$((nok+1)); else todo+=("$s"); fi
 done
 results=""
@@ -98,13 +102,13 @@ if [ "$fails" -eq 0 ]; then
 	# (And the program's own heap in the C library's place for all that is linked here: core/src/host/mg_heap_qnx.c.)
 	WRAP="-Wl,--wrap,malloc -Wl,--wrap,calloc -Wl,--wrap,realloc -Wl,--wrap,free -Wl,--wrap,memalign -Wl,--wrap,posix_memalign"
 	{ echo "INPUT("; ls "$(cygpath -m "$PWD")/$OBJ"/*.o; echo ")"; } > $OUT/objects.ld
-	if $QCC $WRAP -o $OUT/megler-player $OUT/objects.ld $FFLIB $ESLIB $BRLIB -lssl -lcrypto -lscreen -lbps -lasound -laudio_manager -lwifi -lbtapi -ljpeg -lgif -lfreetype -lcamapi -lclipboard -lm -lsocket 2>>"$LOG"; then
+	if $QCC $WRAP -o $OUT/megler-player $OUT/objects.ld $FFLIB $ESLIB $BRLIB -lssl -lcrypto -lscreen -lbps -lasound -laudio_manager -lwifi -lbtapi -lgif -lfreetype -lcamapi -lclipboard -lm -lsocket 2>>"$LOG"; then
 		echo "LINK_OK $OUT/megler-player"
 		# MEGLER_COUNT_CALLS=1: a second player beside it that counts what it asks of the system (probe/hostcalls.h).
 		if [ -n "${MEGLER_COUNT_CALLS:-}" ]; then
 			$QCC $CF -Iprobe -DMG_COUNT_CALLS=1 -c core/src/host/mg_host_posix.c -o $OUT/mg_host_posix.calls.o 2>>"$LOG" &&
 				sed "s|[^ ]*/core_src_host_mg_host_posix_c.o|$(cygpath -m "$PWD")/$OUT/mg_host_posix.calls.o|" $OUT/objects.ld > $OUT/objects.calls.ld &&
-				$QCC $WRAP -o $OUT/megler-player.calls $OUT/objects.calls.ld $FFLIB $ESLIB $BRLIB -lssl -lcrypto -lscreen -lbps -lasound -laudio_manager -lwifi -lbtapi -ljpeg -lgif -lfreetype -lcamapi -lclipboard -lm -lsocket 2>>"$LOG" &&
+				$QCC $WRAP -o $OUT/megler-player.calls $OUT/objects.calls.ld $FFLIB $ESLIB $BRLIB -lssl -lcrypto -lscreen -lbps -lasound -laudio_manager -lwifi -lbtapi -lgif -lfreetype -lcamapi -lclipboard -lm -lsocket 2>>"$LOG" &&
 				echo "LINK_OK $OUT/megler-player.calls"
 		fi
 	else

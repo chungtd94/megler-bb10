@@ -795,7 +795,7 @@ static void names_line(const char *const *names, u32 count, char *out, size_t ca
     for (i = 0; i < count; i++) {
         size_t len = strlen(names[i]);
         if (n + 2 + len + MORE >= cap) break;
-        n += (size_t)snprintf(out + n, cap - n, "%s%s", i ? ", " : "", names[i]);
+        n += mg_put(out + n, cap - n, "%s%s", i ? ", " : "", names[i]);
         said++;
     }
     if (!said && count) {
@@ -1935,7 +1935,7 @@ static void say_slow_steps(const char *name, const u64 *t, int n)
     int i;
     if (t[n - 1] - t[0] < 500000000ull) return;
     for (i = 1; i < n && at < sizeof(line); i++)
-        at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%s %u", i > 1 ? ", " : "", k[i - 1], (unsigned)((t[i] - t[i - 1]) / 1000000u));
+        at += mg_put(line + at, sizeof(line) - at, "%s%s %u", i > 1 ? ", " : "", k[i - 1], (unsigned)((t[i] - t[i - 1]) / 1000000u));
     mg_info("ld: %s: %u ms to load before its constructors: %s (ms); mapping: code sections read %u, reserved %u, segments %u, its text made %u; "
             "waited for others' places %u",
             name, (unsigned)((t[n - 1] - t[0]) / 1000000u), line, (unsigned)((t_map_steps[1] - t_map_steps[0]) / 1000000u),
@@ -2347,6 +2347,25 @@ void *mg_ld_libc_function(const char *name)
 }
 
 mg_lib *mg_ld_load(const char *name) { return load_lib(name, false, NULL); }
+
+/*
+ * Why a library, by its file's name, is not loaded: NULL for one that is. One can neither be changed nor run as it is.
+ *
+ * libAIVPlayReadyLicensing.so, Amazon's own PlayReady (in MX Player's Amazon part): 5 MB of ARM code that makes 238 system calls of its
+ * own by svc 0 (read, close, openat, stat64, gettimeofday, fork), each of which Windows' dispatcher would answer with a status of its
+ * own, so each is made a trap (arm/mg_patch.c, patch_svc). And it sums that code as it starts, and answers a change with a fault of
+ * another kind each time: its stack spoilt, a call of itself without end, a null read. With not one byte of it written it came through under qemu,
+ * where its calls reach Linux; a phone has six hardware breakpoints for 238 sites (mg_patch_lib_pristine). It ended MX Player 3.3.1 some
+ * 20 seconds after its start, once the app's databases let Amazon's part get so far. Not loaded, that part does without its protected films, as
+ * it has to: there is no content decryption module here (android.media.MediaDrm).
+ *
+ * The flag load-unfit loads such a library all the same.
+ */
+const char *mg_ld_unfit(const char *name)
+{
+    if (strcmp(base_name(name), "libAIVPlayReadyLicensing.so") || mg_flag_kept("load-unfit")) return NULL;
+    return "it checks that its own code is as in its file, and that code makes system calls which only reach Megler once it is changed";
+}
 
 const char *mg_ld_absent_needed(const mg_lib *lib)
 {

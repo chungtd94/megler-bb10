@@ -72,6 +72,8 @@ void mg_java_set_theme(uint32_t accent_argb, bool night);
  * by, in MB (-1: as measured; the limit's -1 leaves the use measured too).
  */
 int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u64 limit, bool *recovered);
+int mg_java_room_level(u64 room, bool *recovered);
+void mg_java_memory_room_test(int mb);
 /* Whether the address space is to be walked again for it: `since` ns after a walk that took `took` ns and found `free_mb` MB free, the app holding `grown` bytes more. */
 bool mg_java_walk_due(u64 since, u64 took, u32 free_mb, u64 grown);
 void mg_java_memory_measures_test(int free_mb, int largest_mb, int used_mb, int limit_mb);
@@ -83,10 +85,15 @@ bool mg_java_threads_by_name(char *out, size_t cap);
 
 /* mg_java_sqlite.c: megler.Sqlite's native methods, on the SQLite compiled into the core -- or, in a build without it, their refusal. */
 const mg_jhle *mg_java_sqlite_natives(void);
+const mg_jhle *mg_java_window_natives(void);
 /* android.app.NativeActivity and android.view.InputQueue: an app's own activity on top of NativeActivity (mg_java_ndk.c). */
 const mg_jhle *mg_java_ndk_natives(void);
 /* megler.media.ReaderTexture: the pictures of image readers, native code's and Java's (mg_java_images.c). */
 const mg_jhle *mg_java_images_natives(void);
+const mg_jhle *mg_java_nmedia_natives(void);   /* drivers/mg_java_nmedia.c: native code's decoders and media files */
+/* The Surface of a native window that is a view's or a texture's, as ANativeWindow_toSurface gives it; NULL for one that is neither. */
+struct mg_nwindow;
+struct mg_jobj *mg_java_window_surface(struct mg_nwindow *w);
 /* The android.hardware.HardwareBuffer of an AHardwareBuffer, which takes a reference of its own (mg_java_ndk.c); NULL for none. */
 mg_jobj *mg_java_hardware_buffer(void *buffer);
 /* megler.Audio: AudioTrack, MediaPlayer and SoundPool (mg_java_audio.c). */
@@ -98,6 +105,9 @@ const mg_jhle *mg_java_audio_natives(void);
  */
 const mg_jhle *mg_java_media_natives(void);
 void mg_java_media_set_host(const megler_codec_host *host);
+/* What was set (nothing in it where nothing was); and the natives of the encoders of pictures over it (mg_java_encode.c). */
+const megler_codec_host *mg_java_media_host(void);
+const mg_jhle *mg_java_encode_natives(void);
 /*
  * The same decoders without Java, as the natives use them, for the tests. A codec is made for a MIME type and configured
  * with what MediaFormat says (csd-0 to csd-2: NULL or empty when not there); each decode is one queued buffer with
@@ -205,7 +215,7 @@ const mg_jhle *mg_java_wifi_natives(void);
 void mg_java_wifi_set_host(const megler_wifi_host *host);
 int mg_jwifi_state(bool ask);
 int mg_jwifi_scan(megler_wifi_network *out, int max, long long *time_ns);
-bool mg_jwifi_connection(megler_wifi_network *out);
+bool mg_jwifi_connection(megler_wifi_network *out, bool located);
 void mg_java_camera_close_all(void);
 /*
  * The same without Java, as the natives use them, for the tests. A camera is opened by its number and started at one of its

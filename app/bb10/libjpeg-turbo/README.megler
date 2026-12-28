@@ -1,0 +1,6 @@
+libjpeg-turbo 1.5.3 (https://sourceforge.net/projects/libjpeg-turbo/files/1.5.3/, libjpeg-turbo-1.5.3.tar.gz): the library's own files
+with its NEON for 32-bit ARM, unchanged; no programs, no TurboJPEG, no other processor's code. jconfig.h and jconfigint.h are Megler's, in
+the place of what its configure writes. tools/build-player-qnx.sh compiles it into the player, for app/bb10/jpeg.c.
+
+The phone has a libjpeg (8) with NEON for half of its reading and none for its writing. A photograph of 1080 x 1350 on a BlackBerry Leap,
+read and written with quality 85: 60 and 767 ms by the phone's, 33 and 109 ms by this one.

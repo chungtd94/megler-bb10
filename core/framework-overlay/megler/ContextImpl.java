@@ -108,7 +108,16 @@ public final class ContextImpl extends Context {
     @Override public PackageManager getPackageManager() { return PackageManager.self(); }
     @Override public ContentResolver getContentResolver() { return ContentResolver.self(); }
     @Override public Looper getMainLooper() { return Looper.getMainLooper(); }
-    @Override public Context getApplicationContext() { return sApplication != null ? sApplication : this; }
+    /*
+     * The Application, once it has its base context; this context before. (Android has null there until the Application is
+     * attached, and its callers keep to the context they have then.) The Application as it was made, which answers nothing yet,
+     * ended Yandex Browser at its start: before super.attachBaseContext it asks Google's library of feature modules what is
+     * installed, and that takes the application's context for its PackageManager ("ContextWrapper with no base context").
+     */
+    @Override public Context getApplicationContext() {
+        Context a = sApplication;
+        return a == null || a instanceof android.content.ContextWrapper && !((android.content.ContextWrapper) a).meglerAttached() ? this : a;
+    }
     /* As Android's ContextImpl.setTheme (initializeTheme): a theme already made takes the new style on top -- the same
        object, which whoever asked for it before still holds. A new one made in its stead left them the old theme:
        YouTube in its dark theme drew its titles and buttons in the light theme's text colour on its dark pages. */
@@ -345,7 +354,10 @@ public final class ContextImpl extends Context {
             { "android.app.usage.NetworkStatsManager", NETWORK_STATS_SERVICE }, { "android.view.inputmethod.InputMethodManager", INPUT_METHOD_SERVICE },
             { "android.os.storage.StorageManager", STORAGE_SERVICE }, { "android.net.wifi.aware.WifiAwareManager", WIFI_AWARE_SERVICE },
             { "android.net.wifi.rtt.WifiRttManager", WIFI_RTT_RANGING_SERVICE }, { "android.app.UiModeManager", UI_MODE_SERVICE },
-            { "android.app.StatsManager", "stats" },
+            { "android.app.StatsManager", "stats" }, { "android.app.appsearch.AppSearchManager", APP_SEARCH_SERVICE },
+            // (Asked what they can do by code that does not look for null: nothing. android.media.metrics.MediaMetricsManager is not
+            // among them on purpose: ExoPlayer looks for null, and would report every play to one that is there.)
+            { "android.hardware.SensorPrivacyManager", "sensor_privacy" }, { "android.security.FileIntegrityManager", "file_integrity" },
             // The platform's own managers, which only an app of the platform's own has (Android 9's framework after Megler's):
             // Android's Settings asks for them.
             { "android.net.NetworkPolicyManager", "netpolicy" },

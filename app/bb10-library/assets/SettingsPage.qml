@@ -96,13 +96,15 @@ Page {
                 property string cur: megler.setting("megler.density")
                 title: megler.t("bb10.density")
                 options: [
+                    Option { text: megler.t("bb10.density.default"); value: "screen"; selected: density.cur == "" },
                     Option { text: "240 dpi"; value: "240"; selected: density.cur == value },
                     Option { text: "280 dpi"; value: "280"; selected: density.cur == value },
-                    Option { text: megler.t("bb10.density.default"); value: "320"; selected: density.cur == "" || density.cur == value },
+                    Option { text: "320 dpi"; value: "320"; selected: density.cur == value },
                     Option { text: "360 dpi"; value: "360"; selected: density.cur == value },
-                    Option { text: "400 dpi"; value: "400"; selected: density.cur == value }
+                    Option { text: "400 dpi"; value: "400"; selected: density.cur == value },
+                    Option { text: "480 dpi"; value: "480"; selected: density.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.density", selectedValue == "320" ? "" : selectedValue)
+                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.density", selectedValue == "screen" ? "" : selectedValue)
             }
             Label { text: megler.t("bb10.density.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -112,10 +114,10 @@ Page {
                 property string cur: megler.setting("megler.googleServices")
                 title: megler.t("settings.services")
                 options: [
-                    Option { text: megler.t("settings.services.google"); description: megler.googleServicesInstalled() ? megler.t("settings.services.google.detail") : megler.t("settings.services.google.missing"); value: "google"; selected: services.cur != "microg" },
+                    Option { text: megler.t("settings.services.google"); description: megler.googleServicesInstalled() ? megler.t("settings.services.google.detail") : megler.googlePlayBundled() ? megler.t("googlePlay.install") : megler.t("settings.services.google.missing"); value: "google"; selected: services.cur != "microg" },
                     Option { text: "microG"; description: megler.t("settings.services.microg.detail"); value: "microg"; selected: services.cur == "microg" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.googleServices", selectedValue == "microg" ? "microg" : "")
+                onSelectedValueChanged: if (selectedValue) megler.chooseGoogleServices(selectedValue, services.cur)
             }
             Label { text: megler.t("settings.services.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
             DropDown {
@@ -358,7 +360,8 @@ Page {
             Header { title: megler.t("settings.thanks") }
             Label {
                 multiline: true
-                text: "LV: " + megler.t("settings.thanks.lv") + "\n\n"
+                text: "vietsman (Alex Nguyen): " + megler.t("bb10.thanks.vietsman") + "\n\n"
+                    + "LV: " + megler.t("settings.thanks.lv") + "\n\n"
                     + "mayconus: " + megler.t("settings.thanks.mayconus") + "\n\n"
                     + "zemonkamin (WinArchive): " + megler.t("settings.thanks.zemonkamin") + "\n\n"
                     + "a7ex-turcan: " + megler.t("settings.thanks.a7ex") + "\n\n"

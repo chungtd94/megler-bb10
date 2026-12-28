@@ -38,6 +38,16 @@ NavigationPane {
                     text: megler.status
                     multiline: true
                     verticalAlignment: VerticalAlignment.Center
+                    layoutProperties: StackLayoutProperties {
+                        spaceQuota: 1
+                    }
+                }
+                Button {
+                    visible: megler.otaRuns
+                    text: megler.t("ota.stop")
+                    preferredWidth: 220
+                    verticalAlignment: VerticalAlignment.Center
+                    onClicked: megler.stopOta()
                 }
             }
             Container {
@@ -219,7 +229,7 @@ NavigationPane {
             body: megler.t("googlePlay.message") + "\n\n" + megler.t("googlePlay.slow")
             confirmButton.label: megler.t("googlePlay.install")
             cancelButton.label: megler.t("googlePlay.microg")
-            onFinished: megler.answerGooglePlay(value == SystemUiResult.ConfirmButtonSelection)
+            onFinished: if (value == SystemUiResult.ConfirmButtonSelection || value == SystemUiResult.CancelButtonSelection) megler.answerGooglePlay(value == SystemUiResult.ConfirmButtonSelection)
         },
         SystemDialog {
             id: otaOffer
@@ -252,7 +262,7 @@ NavigationPane {
         });
         megler.appsChanged.connect(showApps);
         megler.finished.connect(function (what, pkg, ok, message) {
-            if (what == "inbox" || what == "android-root" || what == "root-check") {
+            if (what == "inbox" || what == "android-root" || what == "root-check" || what == "ota") {
                 if (!ok) {
                     failed.title = megler.t("bb10.failed.title");
                     failed.body = message;

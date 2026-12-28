@@ -145,7 +145,7 @@ public class PackageManager {
      */
     private static ServiceInfo service(megler.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = megler.Native.packageName(); s.labelRes = c.label; s.icon = c.icon; s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); s.splitName = c.split; return s; }
     private static ProviderInfo provider(megler.Manifest.Component c) {
-        ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = megler.Native.packageName(); p.labelRes = c.label; p.icon = c.icon; p.authority = c.authorities; p.exported = c.exported; p.enabled = c.enabled; p.metaData = c.metaData; p.processName = process(c);
+        ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = megler.Native.packageName(); p.labelRes = c.label; p.icon = c.icon; p.authority = megler.Manifest.authorities(c); p.exported = c.exported; p.enabled = c.enabled; p.metaData = c.metaData; p.processName = process(c);
         p.splitName = c.split;
         // (Its permissions, as Android's: permission stands for whichever of the two is not given. Yandex's account library
         // finds its own provider by its read permission, and stopped Yandex Music at its start without it.)
@@ -205,6 +205,7 @@ public class PackageManager {
     }
     public PackageInfo getPackageInfo(String pkg, PackageInfoFlags flags) throws NameNotFoundException { return getPackageInfo(pkg, (int) flags.getValue()); }
     public PackageInfo getPackageInfo(android.content.pm.VersionedPackage v, int flags) throws NameNotFoundException { return getPackageInfo(v.getPackageName(), flags); }
+    public PackageInfo getPackageInfo(android.content.pm.VersionedPackage v, PackageInfoFlags flags) throws NameNotFoundException { return getPackageInfo(v.getPackageName(), (int) flags.getValue()); }
     public static final class PackageInfoFlags { private final long v; private PackageInfoFlags(long v) { this.v = v; } public static PackageInfoFlags of(long v) { return new PackageInfoFlags(v); } public long getValue() { return v; } }
     public static final class ApplicationInfoFlags { private final long v; private ApplicationInfoFlags(long v) { this.v = v; } public static ApplicationInfoFlags of(long v) { return new ApplicationInfoFlags(v); } public long getValue() { return v; } }
     public static final class ComponentInfoFlags { private final long v; private ComponentInfoFlags(long v) { this.v = v; } public static ComponentInfoFlags of(long v) { return new ComponentInfoFlags(v); } public long getValue() { return v; } }
@@ -292,8 +293,10 @@ public class PackageManager {
     public ProviderInfo resolveContentProvider(String authority, int flags) {
         // The app's own first: asked for one of its providers, Google Play services were read whole for theirs (2.7 s and more
         // on a Lumia 650), which no app's authority is.
-        for (megler.Manifest.Component p : megler.Manifest.providers)
-            if (p.authorities != null && java.util.Arrays.asList(p.authorities.split(";")).contains(authority)) return provider(p);
+        for (megler.Manifest.Component p : megler.Manifest.providers) {
+            final String its = megler.Manifest.authorities(p);
+            if (its != null && java.util.Arrays.asList(its.split(";")).contains(authority)) return provider(p);
+        }
         // (microG's own first when it is the Google Play services here, as megler.GmsProviders answers: its GServices. Only for
         // an authority that may be theirs: Spotify's question for another had GmsCore read whole, 3.8 s on a Lumia 650.)
         android.content.pm.PackageInfo gms = megler.MicroG.mayBeGmsAuthority(authority) ? megler.MicroG.packageInfo(megler.GooglePackages.GMS) : null;
@@ -332,7 +335,7 @@ public class PackageManager {
         // The phone's location, where the shell can find it (megler.LocationNative, core/src/drivers/mg_java_location.c): GPS and
         // the network's alike, as LocationManager offers both.
         if (name.equals(FEATURE_LOCATION) || name.equals(FEATURE_LOCATION_GPS) || name.equals(FEATURE_LOCATION_NETWORK))
-            return megler.LocationNative.access(false) != megler.LocationNative.NONE;
+            return megler.LocationNative.there();
         // The phone's check of its user (megler.Biometrics, Windows Hello: the iris, a fingerprint, the PIN) stands for a
         // fingerprint sensor, as FingerprintManager and BiometricPrompt use it.
         if (name.equals(FEATURE_FINGERPRINT)) return megler.Biometrics.available() != megler.Biometrics.NONE;
@@ -438,7 +441,22 @@ public class PackageManager {
         String[] pa = getPackagesForUid(a), pb = getPackagesForUid(b);
         return pa != null && pa.length > 0 && pb != null && pb.length > 0 ? SIGNATURE_MATCH : SIGNATURE_UNKNOWN_PACKAGE;
     }
-    public boolean hasSigningCertificate(String pkg, byte[] cert, int type) { return true; }
+    /*
+     * Whether a package is signed with that certificate (its DER, CERT_INPUT_RAW_X509, or its SHA-256, CERT_INPUT_SHA256), or
+     * was before its key was replaced, as Android answers: by what getPackageInfo gives of it. Until 0.1.0.1014 every package
+     * was signed with every certificate, those the phone does not have as well.
+     */
+    public boolean hasSigningCertificate(String pkg, byte[] cert, int type) {
+        if (type != CERT_INPUT_RAW_X509 && type != CERT_INPUT_SHA256) return false;
+        try {
+            SigningInfo s = getPackageInfo(pkg, GET_SIGNING_CERTIFICATES).signingInfo;
+            return s != null && s.meglerHas(cert, type == CERT_INPUT_SHA256);
+        } catch (NameNotFoundException e) { return false; }
+    }
+    public boolean hasSigningCertificate(int uid, byte[] cert, int type) {
+        String[] pkgs = getPackagesForUid(uid);
+        return pkgs != null && pkgs.length > 0 && hasSigningCertificate(pkgs[0], cert, type);
+    }
     public CharSequence getApplicationLabel(ApplicationInfo a) { return a.loadLabel(this); }
     public android.graphics.drawable.Drawable getApplicationIcon(ApplicationInfo a) { return a.loadIcon(this); }
     public android.graphics.drawable.Drawable getApplicationIcon(String pkg) throws NameNotFoundException { return getApplicationIcon(getApplicationInfo(pkg, 0)); }
@@ -464,13 +482,30 @@ public class PackageManager {
         } catch (RuntimeException e) {}
         return new android.graphics.drawable.ColorDrawable(0);
     }
+    /*
+     * The APK file an ApplicationInfo tells of where that is no package of the phone's -- getPackageArchiveInfo's, whose name and icon
+     * a file manager shows --, else null: a package's is below /data/app, the platform's and Google's below /system and /product. Its
+     * texts and pictures are its own (megler.Native.apkText, apkIcon), whatever version of the same app the phone has.
+     */
+    static String archiveOf(ApplicationInfo a) {
+        String apk = a == null ? null : a.publicSourceDir != null ? a.publicSourceDir : a.sourceDir;
+        return apk == null || apk.startsWith("/data/app/") || apk.startsWith("/system/") || apk.startsWith("/product/") || apk.equals(megler.Native.apkPath()) ? null : apk;
+    }
     public android.graphics.drawable.Drawable getDrawable(String pkg, int res, ApplicationInfo a) {
+        String archive = res == 0 ? null : archiveOf(a);
+        if (archive != null) {
+            byte[] png = megler.Native.apkIcon(archive, res);
+            android.graphics.Bitmap b = png == null ? null : android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length);
+            return b == null ? null : new android.graphics.drawable.BitmapDrawable(megler.ContextImpl.app().getResources(), b);
+        }
         // Another app's picture: one of its icons, as the shell drew it (megler.PhoneApps); this app's resources have none of it.
         if (pkg != null && !mine(pkg) && megler.PhoneApps.find(pkg) != null) return res == 0 ? null : megler.PhoneApps.icon(pkg, res);
         android.content.res.Resources r = res == 0 ? null : resourcesOf(itemPackage(pkg, a));
         try { return r != null ? r.getDrawable(res) : null; } catch (RuntimeException e) { return null; }
     }
     public CharSequence getText(String pkg, int res, ApplicationInfo a) {
+        String archive = res == 0 ? null : archiveOf(a);
+        if (archive != null) return megler.Native.apkText(archive, res);
         android.content.res.Resources r = res == 0 ? null : resourcesOf(itemPackage(pkg, a));
         try { return r != null ? r.getText(res) : null; } catch (RuntimeException e) { return null; }
     }
@@ -1391,7 +1426,6 @@ public class PackageManager {
     public int[] getPackageGids(java.lang.String p0) { return null; }
     public int[] getPackageGids(java.lang.String p0, int p1) { return null; }
     public int[] getPackageGids(java.lang.String p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return null; }
-    public android.content.pm.PackageInfo getPackageInfo(android.content.pm.VersionedPackage p0, android.content.pm.PackageManager.PackageInfoFlags p1) { return null; }
     public android.content.pm.PackageInfo getPackageInfoAsUser(java.lang.String p0, int p1, int p2) throws NameNotFoundException {
         return getPackageInfo(p0, p1);
     }
@@ -1453,7 +1487,6 @@ public class PackageManager {
     public java.lang.String getWellbeingPackageName() { return null; }
     public java.util.Set getWhitelistedRestrictedPermissions(java.lang.String p0, int p1) { return new java.util.HashSet(); }
     public void grantRuntimePermission(java.lang.String p0, java.lang.String p1, android.os.UserHandle p2) {}
-    public boolean hasSigningCertificate(int p0, byte[] p1, int p2) { return false; }
     public void holdLock(android.os.IBinder p0, int p1) {}
     public int installExistingPackage(java.lang.String p0) { return 0; }
     public int installExistingPackage(java.lang.String p0, int p1) { return 0; }

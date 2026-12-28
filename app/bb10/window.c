@@ -421,16 +421,24 @@ static unsigned char *splash_icon(const splash *s, int side)
         free(out);
         return NULL;
     }
-    /* (Sampled at the nearest pixel, its alpha over black: premultiplied, it is the colour as it is.) */
-    for (y = 0; y < side; y++)
+    /* (Sampled bilinearly, its alpha over black: premultiplied, it is the colour as it is.) */
+    for (y = 0; y < side; y++) {
+        const int fy = (2 * y + 1) * ih - side, y0 = fy <= 0 ? 0 : fy / (2 * side), wy = fy <= 0 || y0 >= ih - 1 ? 0 : (fy % (2 * side)) * 256 / (2 * side);
+        const int y1 = y0 + 1 < ih ? y0 + 1 : y0;
         for (x = 0; x < side; x++) {
-            const unsigned char *from = icon + ((size_t)(y * ih / side) * (size_t)iw + (size_t)(x * iw / side)) * 4;
+            const int fx = (2 * x + 1) * iw - side, x0 = fx <= 0 ? 0 : fx / (2 * side), wx = fx <= 0 || x0 >= iw - 1 ? 0 : (fx % (2 * side)) * 256 / (2 * side);
+            const int x1 = x0 + 1 < iw ? x0 + 1 : x0;
+            const unsigned char *p00 = icon + ((size_t)y0 * (size_t)iw + (size_t)x0) * 4, *p01 = icon + ((size_t)y0 * (size_t)iw + (size_t)x1) * 4;
+            const unsigned char *p10 = icon + ((size_t)y1 * (size_t)iw + (size_t)x0) * 4, *p11 = icon + ((size_t)y1 * (size_t)iw + (size_t)x1) * 4;
             unsigned char *to = out + ((size_t)y * (size_t)side + (size_t)x) * 4;
-            to[0] = from[0];
-            to[1] = from[1];
-            to[2] = from[2];
+            int c;
+            for (c = 0; c < 4; c++) {
+                const int top = p00[c] * (256 - wx) + p01[c] * wx, bot = p10[c] * (256 - wx) + p11[c] * wx;
+                to[c] = (unsigned char)((top * (256 - wy) + bot * wy + 32768) >> 16);
+            }
             to[3] = 255;
         }
+    }
     free(icon);
     snprintf(part, sizeof(part), "%s.part", path);
     fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644);

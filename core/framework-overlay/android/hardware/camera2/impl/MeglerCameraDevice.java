@@ -101,14 +101,21 @@ public final class MeglerCameraDevice extends CameraDevice {
     /** Opens a camera on a thread of its own (it takes a while), then says onOpened, or onError with the device all the same. */
     public static void open(int index, String id, StateCallback callback, Executor executor) {
         if (callback == null) throw new IllegalArgumentException("callback was null");
+        // (As Android's camera service has it: an error for the caller without the permission; disabled where the user took it from an old app.)
+        final int use = megler.Permissions.use("android.permission.CAMERA");
+        if (use == megler.Permissions.DENIED)
+            throw new SecurityException("validateClientPermissionsLocked: Caller \"" + megler.Manifest.packageName + "\" (PID " + android.os.Process.myPid() + ", UID "
+                                        + android.os.Process.myUid() + ") cannot open camera \"" + id + "\" without camera permission");
         MeglerCameraDevice d = new MeglerCameraDevice(index, id, callback, executor);
         Thread t = new Thread(() -> {
-            long h = megler.CameraNative.open(index);
+            if (use == megler.Permissions.GRANTED) MeglerCameras.cameraOpens(index);
+            long h = use == megler.Permissions.GRANTED ? megler.CameraNative.open(index) : 0;
             synchronized (d.mLock) {
                 d.mHandle = h;
                 if (h == 0) d.mClosed = true;
             }
             if (h == 0) {
+                if (use == megler.Permissions.GRANTED) MeglerCameras.cameraCloses(index);
                 Log.e(TAG, "camera " + id + " could not be opened");
                 executor.execute(() -> callback.onError(d, StateCallback.ERROR_CAMERA_DISABLED));
             } else {
@@ -256,6 +263,7 @@ public final class MeglerCameraDevice extends CameraDevice {
             megler.CameraNative.close(h);
             Log.i(TAG, "camera " + mId + " closed");
             mExecutor.execute(() -> mCallback.onClosed(this));
+            MeglerCameras.cameraCloses(mIndex);
         }
     }
 

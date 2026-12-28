@@ -26,6 +26,7 @@
 #include <math.h>
 #include <stdio.h>
 
+#include "../adb/mg_sh.h"
 #include "../bionic/mg_bionic.h"
 #include "../mg_core.h"
 
@@ -812,12 +813,12 @@ static void starts_priority_text(const start_steps *w, char *out, size_t size)
     if (!w->ran_known || at >= size) return;
     for (i = 0; i < MG_PRIO_RAN; i++) cycles += w->ran[i];
     if (w->all)
-        at += (size_t)snprintf(out + at, size - at, "; meanwhile the cores %.0f%% idle, the process %.0f%% of them", 100.0 * (double)w->idle / (double)w->all,
-                               100.0 * (double)w->proc / (double)w->all);
+        at += mg_put(out + at, size - at, "; meanwhile the cores %.0f%% idle, the process %.0f%% of them", 100.0 * (double)w->idle / (double)w->all,
+                     100.0 * (double)w->proc / (double)w->all);
     if (!cycles || at >= size) return;
-    at += (size_t)snprintf(out + at, size - at, "; the layer's threads' cycles");
+    at += mg_put(out + at, size - at, "; the layer's threads' cycles");
     for (i = MG_PRIO_RAN - 1; i >= 0 && at < size; i--)
-        if (w->ran[i] * 200 >= cycles) at += (size_t)snprintf(out + at, size - at, " %s %.0f%%", names[i], 100.0 * (double)w->ran[i] / (double)cycles);
+        if (w->ran[i] * 200 >= cycles) at += mg_put(out + at, size - at, " %s %.0f%%", names[i], 100.0 * (double)w->ran[i] / (double)cycles);
 }
 
 void mg_dvm_thread_starts_say(void)
@@ -2168,7 +2169,7 @@ N(VMRuntime_bootClassPath)
     size_t k = 0;
     int n = boot_jars(jars, 8), i;
     text[0] = 0;
-    for (i = 0; i < n; i++) k += (size_t)snprintf(text + k, sizeof(text) - k, "%s%s", i ? ":" : "", jars[i]);
+    for (i = 0; i < n; i++) k += mg_put(text + k, sizeof(text) - k, "%s%s", i ? ":" : "", jars[i]);
     c->ret.l = mg_dvm_new_string(text);
 }
 
@@ -2178,6 +2179,29 @@ N(VMClassLoader_getBootClassPathEntries)
     int n = boot_jars(jars, 8), i;
     mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", n);
     for (i = 0; a && i < n; i++) a->u.oarr.v[i] = mg_dvm_new_string(jars[i]);
+    c->ret.l = a;
+}
+
+/*
+ * The collector's figures, numbered as ART's (VMDebug's art.gc.*): 0 its collections, 1 their time in ms, 4 and 5 those that stopped the app --
+ * the same here, and the time they stopped it. The bytes (2, 3) and the rates (6, 7) are not counted.
+ */
+static mg_jobj *runtime_stat(int id)
+{
+    u64 n = 0, ns = 0;
+    char t[24];
+    mg_dvm_gc_totals(&n, &ns);
+    if (id == 6 || id == 7) return mg_dvm_new_string("0:0");
+    snprintf(t, sizeof(t), "%llu", (unsigned long long)(id == 0 || id == 4 ? n : id == 1 || id == 5 ? ns / 1000000u : 0));
+    return mg_dvm_new_string(t);
+}
+
+N(VMDebug_getRuntimeStatInternal) { c->ret.l = c->args[0].i >= 0 && c->args[0].i < 8 ? runtime_stat(c->args[0].i) : NULL; }
+N(VMDebug_getRuntimeStatsInternal)
+{
+    int i;
+    mg_jobj *a = mg_dvm_new_array("[Ljava/lang/String;", 8);
+    for (i = 0; a && i < 8; i++) a->u.oarr.v[i] = runtime_stat(i);
     c->ret.l = a;
 }
 
@@ -2382,8 +2406,9 @@ N(VMRuntime_registerNativeAllocation) { mg_dvm_gc_native(c->args[0].i); }
 N(VMRuntime_registerNativeFree) { mg_dvm_gc_native(-(i64)c->args[0].i); }
 
 /*
- * UNIXProcess.forkAndExec, which is Runtime.exec and ProcessBuilder.start. There is no /system/bin to start anything
- * from -- no sh, no getprop, no su -- but fork and exec are real (bionic/mg_proc.c), and a program exec can run, an ELF
+ * UNIXProcess.forkAndExec, which is Runtime.exec and ProcessBuilder.start. Android's shell and its commands -- sh, getprop,
+ * cat, ping -- are Megler's own, on a thread of this process under a pid of its own (adb/mg_sh.h). There is no other program
+ * below /system/bin, no su, but fork and exec are real (bionic/mg_proc.c), and a program exec can run, an ELF
  * executable of the app's own, is run as libcore's own native runs it: pipes for the standard streams the Java side asked
  * for (fds[i] -1), a fork whose child takes them as 0, 1 and 2 (2 as 1 with redirectErrorStream, and then no pipe for it),
  * goes to `dir` and execs the program with argv and the environment given (or the process's); the parent keeps the other
@@ -2449,7 +2474,17 @@ N(UNIXProcess_forkAndExec)
             ((pipe2_fn)mg_bionic_find("pipe2"))(pipes[i], 02000000 /* O_CLOEXEC */) != 0)
             pipes[i][0] = pipes[i][1] = -1;
     }
-    pid = mg_proc_fork(17 /* SIGCHLD */, NULL, NULL, "Runtime.exec");
+    if (mg_sh_has(prog)) {
+        /* The shell's: the ends a child would have are its own from here on; those the app gave it, copies of them. */
+        int end[3];
+        fd_fn dup_ = (fd_fn)mg_bionic_find("dup");
+        end[0] = pipes[0][0] >= 0 ? pipes[0][0] : want[0] >= 0 ? dup_(want[0]) : -1;
+        end[1] = pipes[1][1] >= 0 ? pipes[1][1] : want[1] >= 0 ? dup_(want[1]) : -1;
+        end[2] = c->args[7].z ? end[1] : pipes[2][1] >= 0 ? pipes[2][1] : want[2] >= 0 ? dup_(want[2]) : -1;
+        pid = mg_sh_start(argv, end[0], end[1], end[2], dir, "Runtime.exec");
+        pipes[0][0] = pipes[1][1] = pipes[2][1] = -1;
+    } else
+        pid = mg_proc_fork(17 /* SIGCHLD */, NULL, NULL, "Runtime.exec");
     if (pid == 0) {
         /* The child: its ends of the pipes as 0, 1 and 2 (dup2 drops close-on-exec), the program in its place. */
         int child_end[3];
@@ -2804,14 +2839,22 @@ static int code_process_dvm(void)
 
 static int code_process_art(void)
 {
+    mg_artvm_call call;
     mg_jvalue r;
+    int scope = 0;
     r.l = NULL;
     if (!mg_artvm_in_platform_native() || mg_dvm_pending()) return 0;
-    if (!mg_dvm_call_static("dalvik/system/VMStack", "getClosestUserClassLoader", "()Ljava/lang/ClassLoader;", NULL, &r)) {
-        mg_dvm_clear_pending();
-        return 0;
-    }
-    return mg_dvm_library_scope(mg_dvm_art_scope_of_loader(r.l));
+    /*
+     * As a native of Megler's is called: what it is given is held till its end. ART is in a native of its own here -- Thread.nativeCreate, as it makes the thread --, where
+     * the loader's handle was nobody's, and another thread's native that had it too let go of its reference as it ended, between its finding here and its use: "accessed
+     * deleted Global", and the app's end. Two threads that made threads at the same time were enough, in an app with Google Play services in it: the Play Store ended so
+     * on a BlackBerry Leap, one start in some forty.
+     */
+    mg_artvm_call_begin(&call);
+    if (mg_dvm_call_static("dalvik/system/VMStack", "getClosestUserClassLoader", "()Ljava/lang/ClassLoader;", NULL, &r)) scope = mg_dvm_library_scope(mg_dvm_art_scope_of_loader(r.l));
+    else mg_dvm_clear_pending();
+    mg_artvm_call_end(&call);
+    return scope;
 }
 
 /* libcore.io.Linux.getpid (android.system.Os.getpid): the pid of the process whose code asks, as Process.myPid says it. */
@@ -2914,6 +2957,8 @@ static const mg_jhle k_art[] = {
 
     { "dalvik/system/VMRuntime", "bootClassPath", NULL, VMRuntime_bootClassPath },
     { "dalvik/system/VMRuntime", "classPath", NULL, VMRuntime_classPath },
+    { "dalvik/system/VMDebug", "getRuntimeStatInternal", "(I)Ljava/lang/String;", VMDebug_getRuntimeStatInternal },
+    { "dalvik/system/VMDebug", "getRuntimeStatsInternal", "()[Ljava/lang/String;", VMDebug_getRuntimeStatsInternal },
     { "dalvik/system/VMRuntime", "vmVersion", NULL, VMRuntime_vmVersion },
     { "dalvik/system/VMRuntime", "vmLibrary", NULL, VMRuntime_vmLibrary },
     { "dalvik/system/VMRuntime", "vmInstructionSet", NULL, VMRuntime_instructionSet },

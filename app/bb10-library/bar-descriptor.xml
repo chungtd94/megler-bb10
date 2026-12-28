@@ -20,6 +20,7 @@
   <asset path="android-root.stamp">android-root.stamp</asset>
   <asset path="version.txt">version.txt</asset>
   <asset path="platform-apps">platform-apps</asset>
+  <asset path="google">google</asset>
   <asset path="icon.png">icon.png</asset>
   <icon><image>icon.png</image></icon>
   <invoke-target id="megler.library.apk">

@@ -22,8 +22,10 @@
 // decoded and lets nothing queued before it reach the decoder or the app after it. Plain sound, the telephone's and FLAC,
 // which every phone decodes, are decoded in Java (megler.media.Sounds), and what a format says an encoder put before the
 // sound and behind it (encoder-delay, encoder-padding, as MediaExtractor tells them) is left out of what is given to the
-// app, as Android's MediaCodec leaves it out. Everything else is the original's,
-// unchanged.
+// app, as Android's MediaCodec leaves it out. And sound is encoded, as AAC LC alone (megler.media.AacEncoder): c2.android.aac.encoder;
+// and pictures, as H.264 and, where Windows has an encoder of it, H.265 (megler.media.PictureEncoder), from the app's own bytes or
+// from what is drawn on the encoder's surface (createInputSurface), on the thread a decoder's pictures are decoded on.
+// Everything else is the original's, unchanged.
 package android.media;
 
 import android.graphics.Bitmap;
@@ -42,7 +44,7 @@ import java.util.ArrayDeque;
  * A decoder (megler.MediaCodecNative). Input is decoded as it is queued, on the queuing thread; outputs wait in order for
  * dequeueOutputBuffer, or go to the Callback on its handler (the async mode ExoPlayer uses). A video frame released with render
  * is drawn into the output Surface (a SurfaceView's software buffer), scaled to it; to a SurfaceTexture's Surface it goes at its
- * own size, as a decoder's buffers do on Android, for the consumer to scale (drawSurfaceTexture). No encoders, no DRM.
+ * own size, as a decoder's buffers do on Android, for the consumer to scale (drawSurfaceTexture). Encoders of AAC, H.264 and HEVC; no DRM.
  */
 @SuppressWarnings({"unchecked", "rawtypes", "deprecation"})
 public final class MediaCodec {
@@ -96,7 +98,8 @@ public final class MediaCodec {
      * buffers for are not released. It comes with a sample (meglerDecoderOn) and goes when it had nothing to do for a while, none to
      * decode or no room, so that a codec its app has forgotten is still collected; an output released brings it back.
      */
-    private static final class In { int index, gen, flags; long pts; byte[] data; }
+    /* (index: -1 for a picture from an encoder's surface, and for that one's end; image: that picture, the reader's.) */
+    private static final class In { int index, gen, flags; long pts, image; byte[] data; }
     private final ArrayDeque<In> mWork = new ArrayDeque<>();
     private Thread mDecoder;
     private static final long DECODER_RESTS_MS = 5000;
@@ -131,6 +134,17 @@ public final class MediaCodec {
     private long mNative;
     /* Decoded here, not by the phone's decoders. */
     private megler.media.Sounds mSounds;
+    /* An encoder, of sound or of pictures (mFilms), with what makes its units from configure on, and whether the stream's configuration has gone out. */
+    private boolean mEncodes, mFilms, mConfigOut;
+    private megler.media.AacEncoder mEncoder;
+    private megler.media.PictureEncoder mPictures;
+    /* How an app's bytes lie in an input buffer of an encoder of pictures (PictureEncoder.UV, APART), or -1: its pictures come from its surface alone. */
+    private int mOrder;
+    /* The encoder's surface: its pictures wait there until the codec runs and has room, and go into the encoder in their order. */
+    private Surface mFrom;
+    private megler.media.ReaderTexture mReader;
+    private boolean mFromEnds, mDropped;
+    private static final int READER_PICTURES = 5, READER_WAITS = 3;
     private int mState = ST_UNINITIALIZED, mGeneration, mScaling = VIDEO_SCALING_MODE_SCALE_TO_FIT;
     private final Object mLock = new Object();
     private Surface mSurface;
@@ -196,21 +210,29 @@ public final class MediaCodec {
         mNative = megler.MediaCodecNative.create(mime);
         if (mNative == 0) throw new IOException("Failed to initialize " + name + ", error 0xfffffff4");
     }
+    private MediaCodec(String name, String mime, boolean encoder) { mName = name; mMime = mime; mVideo = false; mEncodes = encoder; mFilms = mime.startsWith("video/"); }
     protected MediaCodec() { mName = ""; mMime = ""; mVideo = false; }
     public static MediaCodec createByCodecName(String name) throws IOException {
         MediaCodecInfo i = MediaCodecList.getInfoFor(name);
         if (i == null) throw new IllegalArgumentException("Failed to initialize " + name + ", error 0xfffffffe");
-        if (i.isEncoder()) throw new IOException("Megler has no encoder " + name);
-        return new MediaCodec(name, i.getSupportedTypes()[0]);
+        return i.isEncoder() ? new MediaCodec(name, i.getSupportedTypes()[0], true) : new MediaCodec(name, i.getSupportedTypes()[0]);
     }
     public static MediaCodec createByCodecNameForClient(String name, int pid, int uid) throws IOException { return createByCodecName(name); }
     public static MediaCodec createDecoderByType(String type) throws IOException {
         if (type == null) throw new NullPointerException();
-        for (MediaCodecInfo i : MediaCodecList.infos()) for (String t : i.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return new MediaCodec(i.getName(), t);
+        for (MediaCodecInfo i : MediaCodecList.infos()) if (!i.isEncoder()) for (String t : i.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return new MediaCodec(i.getName(), t);
         throw new IOException("Failed to create a decoder for " + type + " (Megler decodes H.264, HEVC, AAC, MP3, FLAC, G.711 and plain sound)");
     }
-    public static MediaCodec createEncoderByType(String type) throws IOException { throw new IOException("Megler has no " + type + " encoder"); }
-    public static Surface createPersistentInputSurface() { throw new IllegalArgumentException("Megler has no encoders"); }
+    public static MediaCodec createEncoderByType(String type) throws IOException {
+        if (type == null) throw new NullPointerException();
+        for (MediaCodecInfo i : MediaCodecList.infos()) if (i.isEncoder()) for (String t : i.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return new MediaCodec(i.getName(), t, true);
+        throw new IOException("Failed to create an encoder for " + type + " (Megler encodes AAC, and H.264 and HEVC where Windows does)");
+    }
+    /** A surface of no codec yet, for setInputSurface, for one encoder after another. */
+    public static Surface createPersistentInputSurface() { return new Surface(meglerReader(16, 16)); }
+    private static megler.media.ReaderTexture meglerReader(int width, int height) {
+        return megler.media.ReaderTexture.of(width, height, 0x23 /* YUV_420_888: luma and colours, as an encoder takes them */, 3 /* read often */, READER_PICTURES, null);
+    }
     public static java.util.List getGloballyAvailableResources() { return new java.util.ArrayList(); }
     public static android.media.Image mapHardwareBuffer(android.hardware.HardwareBuffer b) { return null; }
 
@@ -222,9 +244,15 @@ public final class MediaCodec {
     public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {
         synchronized (mLock) {
             if (mState != ST_UNINITIALIZED) throw new IllegalStateException("configure in state " + mState);
-            if ((flags & CONFIGURE_FLAG_ENCODE) != 0) throw new IllegalStateException("Megler has no encoders");
+            if (((flags & CONFIGURE_FLAG_ENCODE) != 0) != mEncodes)
+                throw new CodecException(0xffffffea, mName + (mEncodes ? " is an encoder, and is configured without CONFIGURE_FLAG_ENCODE" : " is no encoder"));
             MediaFormat f = format != null ? new MediaFormat(format) : new MediaFormat();
+            if (mFilms && mEncodes) { meglerFilms(f); return; }
+            if (mEncodes) { meglerEncodes(f); return; }
             mInputFormat = f; mSurface = surface;
+            mOutputArray = null;
+            mTurn = mVideo ? megler.media.Turn.of(f) : 0;
+            mNoSurface = mVideo && surface == null && (flags & CONFIGURE_FLAG_DETACHED_SURFACE) == 0;
             int w = f.getInteger(MediaFormat.KEY_WIDTH, 0), h = f.getInteger(MediaFormat.KEY_HEIGHT, 0);
             int rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE, 0), ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT, 0);
             if (MediaFormat.MIMETYPE_AUDIO_AAC.equalsIgnoreCase(mMime)) {
@@ -257,18 +285,180 @@ public final class MediaCodec {
         meglerSay("configured, " + (mVideo ? mOutW + "x" + mOutH + ", its pictures to " + meglerSurface(surface) : mRate + " Hz, " + mChannels + " channels")
             + (mCallback != null ? ", its buffers through a callback on " + meglerLooperName(mCallbackHandler) : ""));
     }
+    /*
+     * An encoder's configure, with mLock held: the rate, the channels and the bits a second, which Android wants of each. HE-AAC asked for
+     * (aac-profile) is made as AAC LC, and the stream says so of itself. An input buffer has room for 2048 samples of two channels, or
+     * for what the app says it will put into one.
+     */
+    private void meglerEncodes(MediaFormat f) {
+        final int rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE, 0), channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT, 0), bits = f.getInteger(MediaFormat.KEY_BIT_RATE, 0);
+        if (bits <= 0) throw new CodecException(0xffffffea, "an encoder wants the bit rate: " + f);
+        try { mEncoder = new megler.media.AacEncoder(rate, channels, bits); }
+        catch (IOException e) { throw new CodecException(0xffffffea, "the codec refused the format " + f + ": " + e.getMessage()); }
+        mRate = rate; mChannels = channels; mConfigOut = false; mOutputArray = null; mSurface = null;
+        mInputFormat = MediaFormat.createAudioFormat("audio/raw", rate, channels);
+        mInputFormat.setInteger("pcm-encoding", AudioFormat.ENCODING_PCM_16BIT);
+        mInputFormat.setInteger(MediaFormat.KEY_BIT_RATE, bits);
+        final MediaFormat o = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels);
+        o.setInteger(MediaFormat.KEY_BIT_RATE, bits);
+        o.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+        o.setByteBuffer("csd-0", ByteBuffer.wrap(mEncoder.config()));
+        mOutputFormat = o;
+        final int max = Math.max(8192, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 0));
+        mInputs = new ByteBuffer[INPUTS];
+        for (int i = 0; i < INPUTS; i++) mInputs[i] = ByteBuffer.allocateDirect(max).order(ByteOrder.nativeOrder());
+        mState = ST_CONFIGURED;
+        meglerSay("configured to encode, " + rate + " Hz, " + channels + " channels, " + bits + " bits a second");
+    }
+    /*
+     * An encoder of pictures' configure, with mLock held. Android wants the size, the colours' form, the bits and the pictures a second and how often one stands alone, and refuses what lacks
+     * one of them. An app's bytes lie in an input buffer row behind row, with nothing between them (stride, slice-height of getInputFormat).
+     */
+    private void meglerFilms(MediaFormat f) {
+        final int w = f.getInteger(MediaFormat.KEY_WIDTH, 0), h = f.getInteger(MediaFormat.KEY_HEIGHT, 0), bits = f.getInteger(MediaFormat.KEY_BIT_RATE, 0), colours = f.getInteger(MediaFormat.KEY_COLOR_FORMAT, 0);
+        final float rate = meglerFloat(f, MediaFormat.KEY_FRAME_RATE, 0), key = meglerFloat(f, MediaFormat.KEY_I_FRAME_INTERVAL, -2);
+        if (w <= 0 || h <= 0 || bits <= 0 || rate <= 0 || key == -2) throw new CodecException(0xffffffea, "an encoder of pictures wants their size, the bit rate, the frame rate and the interval of key frames: " + f);
+        switch (colours) {
+        case MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface: mOrder = -1; break;
+        case MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible: case MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar: mOrder = megler.media.PictureEncoder.UV; break;
+        case MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar: mOrder = megler.media.PictureEncoder.APART; break;
+        default: throw new CodecException(0xffffffea, "an encoder of pictures is not given the colour format " + colours + ": " + f);
+        }
+        /* (Seconds between two that stand alone; none after the first for less than nothing, each one for nothing.) */
+        final int every = key < 0 ? 0 : key == 0 ? 1 : (int) Math.min(100000, Math.max(1, Math.round(key * rate)));
+        try { mPictures = new megler.media.PictureEncoder(mMime, w & ~1, h & ~1, Math.round(rate), bits, every, f.getInteger("prepend-sps-pps-to-idr-frames", 0) != 0); }
+        catch (IOException e) { throw new CodecException(0xffffffea, "the codec refused the format " + f + ": " + e.getMessage()); }
+        mOutW = w; mOutH = h; mConfigOut = false; mOutputArray = null; mSurface = null; mFromEnds = mDropped = false;
+        mInputFormat = MediaFormat.createVideoFormat("video/raw", w, h);
+        mInputFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, mOrder == -1 ? colours : mOrder == megler.media.PictureEncoder.APART ? colours : MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+        mInputFormat.setInteger("stride", even(w));
+        mInputFormat.setInteger("slice-height", even(h));
+        mInputFormat.setInteger(MediaFormat.KEY_FRAME_RATE, Math.round(rate));
+        mOutputFormat = meglerFilm(null);
+        mInputs = new ByteBuffer[INPUTS];
+        for (int i = 0; i < INPUTS; i++) mInputs[i] = mOrder == -1 ? NOTHING : ByteBuffer.allocateDirect(even(w) * even(h) * 3 / 2).order(ByteOrder.nativeOrder());
+        mState = ST_CONFIGURED;
+        meglerSay("configured to encode, " + w + "x" + h + ", " + Math.round(rate) + " pictures and " + bits + " bits a second, one in " + every + " standing alone, " + (mOrder == -1 ? "from its surface" : "from the app's bytes"));
+    }
+    private static float meglerFloat(MediaFormat f, String key, float or) {
+        if (!f.containsKey(key)) return or;
+        final Number n = f.getNumber(key);
+        return n != null ? n.floatValue() : or;
+    }
+    /** The format of what an encoder of pictures gives, with the parameter sets once they are known. */
+    private MediaFormat meglerFilm(ByteBuffer[] csd) {
+        final MediaFormat o = MediaFormat.createVideoFormat(mMime, mPictures.width, mPictures.height);
+        o.setInteger(MediaFormat.KEY_FRAME_RATE, mPictures.rate);
+        for (int i = 0; csd != null && i < csd.length; i++) o.setByteBuffer("csd-" + i, csd[i]);
+        return o;
+    }
+    /* A picture to the encoder, or the end, and the units it gives to the app; the parameter sets go before the first. With mDecodeLock held. */
+    private void film(In in) {
+        final int gen = in.gen;
+        final megler.media.PictureEncoder.Taker to = (unit, time, key) -> {
+            if (!mConfigOut) {
+                mConfigOut = true;
+                final byte[] sets = mPictures.sets();
+                if (sets != null) {
+                    synchronized (mLock) { mOutputFormat = meglerFilm(mPictures.csd()); }
+                    mFormatPendingFirst = false;
+                    emit(coded(sets, sets.length, 0, BUFFER_FLAG_CODEC_CONFIG), true, gen);
+                }
+            }
+            emit(coded(unit, unit.length, time, key ? BUFFER_FLAG_KEY_FRAME : 0), false, gen);
+        };
+        final boolean end = (in.flags & BUFFER_FLAG_END_OF_STREAM) != 0;
+        try {
+            if (mPictures == null) return;
+            if (in.image != 0) mPictures.put(in.image, in.pts, to);
+            else if (in.data != null && in.data.length > 0) mPictures.put(in.data, mOrder, even(mOutW), even(mOutH), in.pts, to);
+            if (end) mPictures.end(to);
+        } catch (IOException e) {
+            android.util.Log.w("MediaCodec", mName + ": the picture at " + in.pts + " could not be encoded", e);
+        }
+        if (end) { final Out e = new Out(); e.pts = in.pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false, gen); }
+    }
+    /*
+     * A picture was drawn on the encoder's surface (on the thread that drew it), or there is room for one: those that wait there go to the encoder's thread while the codec runs. More than
+     * a few are not kept: one that the encoder has no time for is dropped by the surface, where Android's holds up who draws.
+     */
+    private void meglerDrawn() { meglerDrawn(false); }
+    private void meglerDrawn(boolean all) {
+        synchronized (mLock) {
+            if (mReader == null) return;
+            final long[] about = new long[3];
+            while (mState == ST_RUNNING) {
+                int waiting = 0;
+                for (In i : mWork) if (i.image != 0) waiting++;
+                if (waiting >= READER_WAITS && !all) return;
+                final long image = mReader.take(false, about);
+                if (image <= 0) return;
+                if (mDropped || mFromEnds) { megler.media.ReaderTexture.giveBack(image); continue; }
+                final In in = new In();
+                in.index = -1; in.gen = mGeneration; in.image = image; in.pts = about[2] / 1000;
+                mWork.add(in);
+                meglerDecoderOn();
+            }
+        }
+    }
+    /** With mLock held: the pictures of the surface that wait for the encoder, let go of. */
+    private void meglerForgetDrawn() { for (In i : mWork) if (i.image != 0) megler.media.ReaderTexture.giveBack(i.image); }
+    /* Sound to the encoder, and the units it gives to the app; the stream's configuration goes before the first. With mDecodeLock held. */
+    private void encode(byte[] data, int size, long pts, int flags, int gen) {
+        final boolean end = (flags & BUFFER_FLAG_END_OF_STREAM) != 0;
+        if (!mConfigOut) {
+            mConfigOut = true;
+            final Out c = coded(mEncoder.config(), 2, 0, BUFFER_FLAG_CODEC_CONFIG);
+            mFormatPendingFirst = false;
+            emit(c, true, gen);
+        }
+        final megler.media.AacEncoder.Taker to = (unit, n, time) -> emit(coded(unit, n, time, BUFFER_FLAG_KEY_FRAME), false, gen);
+        try {
+            if (size > 0) mEncoder.put(data, 0, size, pts, to);
+            if (end) mEncoder.end(to);
+        } catch (IOException e) { android.util.Log.w("MediaCodec", mName + ": sound at " + pts + " could not be encoded", e); }
+        if (end) { final Out e = new Out(); e.pts = pts; e.flags = BUFFER_FLAG_END_OF_STREAM; emit(e, false, gen); }
+    }
+    private static Out coded(byte[] d, int n, long pts, int flags) {
+        final Out o = new Out();
+        o.data = ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder());
+        o.data.put(d, 0, n);
+        o.data.flip();
+        o.size = n; o.pts = pts; o.flags = flags;
+        return o;
+    }
     private static String meglerLooperName(Handler h) {
         Looper l = h != null ? h.getLooper() : null;
         Thread t = l != null ? l.getThread() : null;
         return t != null ? "\"" + t.getName() + "\"" : "no thread";
     }
     public void configure(MediaFormat format, Surface surface, int flags, MediaDescrambler d) { configure(format, surface, (MediaCrypto) null, flags); }
-    private static MediaFormat videoFormat(int w, int h) {
+    private MediaFormat videoFormat(int w, int h) {
         MediaFormat f = MediaFormat.createVideoFormat("video/raw", w, h);
-        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, mNoSurface ? MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar : MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         f.setInteger("crop-left", 0); f.setInteger("crop-top", 0); f.setInteger("crop-right", w - 1); f.setInteger("crop-bottom", h - 1);
-        f.setInteger("stride", w); f.setInteger("slice-height", h);
+        f.setInteger("stride", mNoSurface ? even(w) : w); f.setInteger("slice-height", mNoSurface ? even(h) : h);
         return f;
+    }
+    private static int even(int n) { return n + 1 & ~1; }
+    /*
+     * An app that gave the codec no surface reads its pictures itself (getOutputBuffer, getOutputImage), as luma and then U and V in
+     * turn, the way most phones' decoders give them: a player that draws them with a shader of its own, one that makes a preview of a
+     * film, an app that looks at each picture. The bytes are made of the picture as they are first asked for, into a buffer
+     * that goes back to those here once the output is released. To 0.1.0.989 there were none: getOutputBuffer gave null.
+     */
+    private boolean mNoSurface;
+    private final ArrayDeque<ByteBuffer> mPictureBytes = new ArrayDeque<>();
+    /** By how much its pictures are turned as a surface shows them (the format's rotation-degrees); an app that reads them itself turns them itself. */
+    private int mTurn;
+    /** What the output holds for the app to read: its sound, or the bytes of its picture; null for none. */
+    private ByteBuffer bytesOf(Out o) {
+        if (o.data != null || o.frame == 0 || !mNoSurface) return o.data;
+        ByteBuffer b;
+        synchronized (mPictureBytes) { b = mPictureBytes.poll(); }
+        if (b == null || b.capacity() != o.size) b = ByteBuffer.allocateDirect(o.size).order(ByteOrder.nativeOrder());
+        if (!megler.MediaCodecNative.yuvFrame(o.frame, b, even(o.w), even(o.h))) return null;
+        return o.data = b;
     }
     private MediaFormat audioFormat(int rate, int ch) {
         MediaFormat f = MediaFormat.createAudioFormat("audio/raw", rate, ch);
@@ -304,6 +494,7 @@ public final class MediaCodec {
             if (!fresh && mState != ST_FLUSHED) { meglerSay("started while it ran (nothing done)"); return; }
             mState = ST_RUNNING;
             if (fresh) giveAllBack();
+            if (mFrom != null) { meglerSay("started, its pictures from " + meglerSurface(mFrom)); meglerDrawn(); return; }
             if (mCallback == null) { meglerSay(fresh ? "started" : "started again after a flush"); return; }
             gen = mGeneration; inputs = mFreeInputs.toArray(new Integer[0]);
         }
@@ -313,6 +504,7 @@ public final class MediaCodec {
     private void requireRunning() { if (mState != ST_RUNNING) throw new IllegalStateException("not executing (state " + mState + ")"); }
     /** Every buffer the codec's again, none waiting (a start, a flush, a stop), with mLock held. */
     private void giveAllBack() {
+        meglerForgetDrawn();
         mFreeInputs.clear(); mHeldInputs.clear(); mWork.clear();
         for (int i = 0; i < INPUTS; i++) { mFreeInputs.add(i); mInOwned[i] = false; }
     }
@@ -320,6 +512,7 @@ public final class MediaCodec {
         synchronized (mLock) {
             requireRunning();
             if (mCallback != null) throw new IllegalStateException("dequeueInputBuffer in async mode");
+            if (mFrom != null) throw new IllegalStateException("dequeueInputBuffer of an encoder with an input surface");
             long end = System.nanoTime() + timeoutUs * 1000;
             while (mFreeInputs.isEmpty()) {
                 if (timeoutUs == 0) return INFO_TRY_AGAIN_LATER;
@@ -330,12 +523,18 @@ public final class MediaCodec {
             }
             int i = mFreeInputs.poll();
             mInOwned[i] = true;
+            // (Empty, as Android hands it out: an app that took the array once and just puts its samples had the first again and again, eight on.)
+            if (mInputs != null && i < mInputs.length) mInputs[i].clear();
             return i;
         }
     }
     public ByteBuffer getInputBuffer(int i) { if (mInputs == null || i < 0 || i >= mInputs.length) return null; ByteBuffer b = mInputs[i]; b.clear(); return b; }
     public ByteBuffer[] getInputBuffers() { if (mInputs != null) for (ByteBuffer b : mInputs) b.clear(); return mInputs; }
-    public android.media.Image getInputImage(int i) { return null; }
+    /** An encoder's input buffer as a picture's planes, to be written into. */
+    public android.media.Image getInputImage(int i) {
+        if (mPictures == null || mOrder != megler.media.PictureEncoder.UV || i < 0 || i >= mInputs.length) return null;
+        return new megler.media.CodecImage(getInputBuffer(i), mOutW, mOutH, even(mOutW), even(mOutH), 0);
+    }
     public void queueInputBuffer(int index, int offset, int size, long ptsUs, int flags) {
         if (index < 0 || index >= INPUTS) throw new IllegalArgumentException("bad input index " + index);
         int gen;
@@ -350,7 +549,7 @@ public final class MediaCodec {
         }
         byte[] data = new byte[Math.max(0, size)];
         if (size > 0) { ByteBuffer d = mInputs[index].duplicate(); d.clear(); d.position(offset); d.get(data, 0, size); }
-        if (mVideo && mSounds == null) {
+        if (mVideo && mSounds == null || mPictures != null) {
             In in = new In();
             in.index = index; in.gen = gen; in.flags = flags; in.pts = ptsUs; in.data = data;
             synchronized (mLock) {
@@ -404,15 +603,18 @@ public final class MediaCodec {
                 boolean now;
                 synchronized (mLock) { now = in.gen == mGeneration; }
                 try {
-                    if (now) decode(in.data, in.data.length, in.pts, in.flags, in.gen);
+                    if (now && mFilms && mEncodes) film(in);
+                    else if (now) decode(in.data, in.data.length, in.pts, in.flags, in.gen);
                 } catch (RuntimeException | OutOfMemoryError e) { // (the codec's trouble, not the end of the app, whose thread this is not)
-                    android.util.Log.w("MediaCodec", mName + ": a sample at " + in.pts + " could not be decoded", e);
+                    android.util.Log.w("MediaCodec", mName + ": a sample at " + in.pts + " could not be " + (mEncodes ? "encoded" : "decoded"), e);
                 }
+                if (in.image != 0) megler.media.ReaderTexture.giveBack(in.image);
             }
             synchronized (mLock) {
                 // (A flush or a stop since gave every buffer back to the codec, this one too.)
                 if (in.gen != mGeneration) continue;
                 mMeglerQueued++;
+                if (in.index < 0) { meglerDrawn(); continue; }
                 mFreeInputs.add(in.index);
                 mLock.notifyAll();
             }
@@ -446,6 +648,7 @@ public final class MediaCodec {
     public void queueSecureInputBuffers(int index, ArrayDeque infos, ArrayDeque cryptos) { throw new CryptoException(CryptoException.ERROR_UNSUPPORTED_OPERATION, "Megler cannot decrypt protected media"); }
     /** With mDecodeLock held: the sample to the decoder, and what it gives out to the app (of generation `gen`). */
     private void decode(byte[] data, int size, long pts, int flags, int gen) {
+        if (mEncodes) { encode(data, size, pts, flags, gen); return; }
         if (mSounds != null) {
             byte[] p = null;
             try { p = mSounds.decode(data, size, (flags & BUFFER_FLAG_CODEC_CONFIG) != 0); } catch (IOException | RuntimeException e) { android.util.Log.w("MediaCodec", mName + ": a sample at " + pts + " could not be decoded", e); }
@@ -478,7 +681,7 @@ public final class MediaCodec {
                 o.frame = f; o.pts = mInfo[0];
                 int w = (int) mInfo[1], h = (int) mInfo[2];
                 o.w = w; o.h = h;
-                o.size = Math.max(1, w * h * 3 / 2);
+                o.size = mNoSurface ? even(w) * even(h) * 3 / 2 : Math.max(1, w * h * 3 / 2);
                 if (w != mOutW || h != mOutH || mFormatPendingFirst) {
                     // (Said: the size the app learns from the format, its crop the whole picture -- how a player sizes its view.)
                     if (w != mOutW || h != mOutH) meglerSay("its output format now " + w + "x" + h + " (crop 0,0 to " + (w - 1) + "," + (h - 1) + "), from " + mOutW + "x" + mOutH);
@@ -557,7 +760,14 @@ public final class MediaCodec {
                 if (o != null && o.format != null && o.format != mToldFormat) { mToldFormat = o.format; return INFO_OUTPUT_FORMAT_CHANGED; }
                 if (mBuffersChanged) { mBuffersChanged = false; return INFO_OUTPUT_BUFFERS_CHANGED; }
                 o = mQueue.poll();
-                if (o != null) { o.owned = true; info.set(0, o.size, o.pts, o.flags); return o.index; }
+                if (o != null) {
+                    o.owned = true; info.set(0, o.size, o.pts, o.flags);
+                    if (mOutputArray != null && o.index < mOutputArray.length) {
+                        ByteBuffer b = view(o);
+                        mOutputArray[o.index] = b != null ? b : NOTHING;
+                    }
+                    return o.index;
+                }
                 if (timeoutUs == 0) return INFO_TRY_AGAIN_LATER;
                 long left = timeoutUs < 0 ? 100 : (end - System.nanoTime()) / 1000000;
                 if (left <= 0) return INFO_TRY_AGAIN_LATER;
@@ -567,15 +777,39 @@ public final class MediaCodec {
         }
     }
     private Out slot(int i) { synchronized (mLock) { return i >= 0 && i < mSlots.length ? mSlots[i] : null; } }
-    public ByteBuffer getOutputBuffer(int i) {
-        Out o = slot(i);
-        if (o == null || o.data == null) return null;
-        ByteBuffer b = o.data.duplicate().order(ByteOrder.nativeOrder()); b.position(0); b.limit(o.size); return b;
+    /** (The stream's end has a buffer too, with nothing in it; an output for the surface has none, as on Android.) */
+    public ByteBuffer getOutputBuffer(int i) { return view(slot(i)); }
+    private ByteBuffer view(Out o) {
+        if (o == null) return null;
+        ByteBuffer d = bytesOf(o);
+        if (d == null) return o.frame == 0 && (!mVideo || mNoSurface) ? NOTHING : null;
+        ByteBuffer b = d.duplicate().order(ByteOrder.nativeOrder()); b.position(0); b.limit(o.size); return b;
     }
+    /*
+     * The outputs' buffers as apps older than Android 5 take them: asked for once, as the codec has started, and kept, an output's
+     * place in the array being its number (asked for again after INFO_OUTPUT_BUFFERS_CHANGED alone). So it is one array, and each
+     * place in it is given its output's bytes as that output is handed out. It was a new array each time, with the outputs of
+     * that moment: whoever kept it found nothing in it, and an app's sound or pictures ended with a BufferUnderflowException.
+     */
+    private ByteBuffer[] mOutputArray;
+    private static final ByteBuffer NOTHING = ByteBuffer.allocateDirect(0);
     public ByteBuffer[] getOutputBuffers() {
-        synchronized (mLock) { ByteBuffer[] r = new ByteBuffer[mSlots.length]; for (int i = 0; i < r.length; i++) r[i] = mSlots[i] != null && mSlots[i].data != null ? mSlots[i].data : ByteBuffer.allocateDirect(0); return r; }
+        synchronized (mLock) {
+            if (mState == ST_UNINITIALIZED || mState == ST_RELEASED || mCallback != null) throw new IllegalStateException("getOutputBuffers in state " + mState + (mCallback != null ? ", in async mode" : ""));
+            if (mOutputArray == null || mOutputArray.length != mSlots.length) mOutputArray = new ByteBuffer[mSlots.length];
+            for (int i = 0; i < mOutputArray.length; i++) {
+                ByteBuffer b = mSlots[i] != null && mSlots[i].owned ? view(mSlots[i]) : null;
+                mOutputArray[i] = b != null ? b : NOTHING;
+            }
+            return mOutputArray;
+        }
     }
-    public android.media.Image getOutputImage(int i) { return null; }
+    /** A picture's planes, for a codec with no surface (YUV_420_888: Y, and U and V a byte apart in one another's rows); null for anything else. */
+    public android.media.Image getOutputImage(int i) {
+        Out o = slot(i);
+        ByteBuffer b = o != null && o.frame != 0 ? bytesOf(o) : null;
+        return b != null ? new megler.media.CodecImage(b, o.w, o.h, even(o.w), even(o.h), o.pts) : null;
+    }
     public MediaFormat getOutputFormat() {
         synchronized (mLock) {
             if (mState == ST_UNINITIALIZED) throw new IllegalStateException();
@@ -599,6 +833,7 @@ public final class MediaCodec {
             }
             o = mSlots[index]; mSlots[index] = null;
             o.when = whenNs != 0 ? whenNs : o.pts * 1000;
+            if (mNoSurface && o.data != null) synchronized (mPictureBytes) { if (mPictureBytes.size() < 4) mPictureBytes.add(o.data); }
             if (o.frame != 0 && render && onScreen(mSurface)) waits = keepForItsTime(o, whenNs);
         }
         if (waits) return;
@@ -671,6 +906,8 @@ public final class MediaCodec {
         }
     }
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
+    /** The flag texture-pictures: a decoder's pictures in the memory go through a SurfaceTexture's reader as well, for the tests. */
+    private static final boolean PICTURES = megler.Native.flag("texture-pictures");
     private int mDrawn, mSkipped;
     private long mDrawNs;
     /** Whether the surface has it. */
@@ -685,7 +922,7 @@ public final class MediaCodec {
         if (s.meglerView instanceof android.view.SurfaceView) {
             android.view.SurfaceView sv = (android.view.SurfaceView) s.meglerView;
             int id = sv.meglerGpuId(), shown = id != 0 ? megler.MediaCodecNative.showFrame(o.frame, id) : 0;
-            if (shown != 0) { sv.meglerGpuFrame(width, height, mScaling, shown == 2); return true; }
+            if (shown != 0) { sv.meglerGpuFrame(width, height, mScaling, shown == 2, mTurn); return true; }
         }
         if (mFrame == null || mFrame.getWidth() != width || mFrame.getHeight() != height) mFrame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         if (!megler.MediaCodecNative.renderFrame(o.frame, mFrame)) return false;
@@ -693,15 +930,20 @@ public final class MediaCodec {
         try { c = s.lockCanvas(null); } catch (RuntimeException e) { return false; }
         if (c == null) return false;
         try {
-            int cw = c.getWidth(), ch = c.getHeight();
+            int cw = c.getWidth(), ch = c.getHeight(), save = c.save();
+            c.drawColor(0xFF000000);
+            if (mTurn != 0) {
+                megler.media.Turn.canvas(c, mTurn, cw, ch);
+                if (megler.media.Turn.aside(mTurn)) { int side = cw; cw = ch; ch = side; }
+            }
             Rect dst = new Rect(0, 0, cw, ch);
             if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
                 float sc = Math.max((float) cw / width, (float) ch / height);
                 int w = Math.round(width * sc), h = Math.round(height * sc);
                 dst.set((cw - w) / 2, (ch - h) / 2, (cw + w) / 2, (ch + h) / 2);
             }
-            c.drawColor(0xFF000000);
             c.drawBitmap(mFrame, null, dst, mPaint);
+            c.restoreToCount(save);
         } finally { s.unlockCanvasAndPost(c); }
         return true;
     }
@@ -720,13 +962,18 @@ public final class MediaCodec {
         // from there (as an OpenGL ES frame), nothing read back into a bitmap and sent up again.
         // Where the shell lays the video under the views, it has shown the window already: the view is not drawn again.
         int id = t.meglerGpuId(), shown = id != 0 ? megler.MediaCodecNative.showFrame(o.frame, id) : 0;
-        if (shown != 0) { t.meglerGpuFrame(id, o.w, o.h, shown == 2, o.when); return true; }
+        if (shown != 0) { t.meglerGpuFrame(id, o.w, o.h, shown == 2, o.when, mTurn); return true; }
+        // And for an app that draws the texture with OpenGL ES itself it stays there too, once it has drawn a first one.
+        if ((PICTURES || megler.media.ReaderTexture.onGraphicsProcessor(o.frame)) && t.meglerPicture(o.frame, o.w, o.h, o.when, mTurn)) {
+            for (int k = 0; k < mTextureFrames.length; k++) mTextureFrames[k] = null;
+            return true;
+        }
         int i = mTextureNext;
         Bitmap b = mTextureFrames[i];
         if (b == null || b.getWidth() != o.w || b.getHeight() != o.h) mTextureFrames[i] = b = Bitmap.createBitmap(o.w, o.h, Bitmap.Config.ARGB_8888);
         if (!megler.MediaCodecNative.renderFrame(o.frame, b)) return false;
         mTextureNext = (i + 1) % mTextureFrames.length;
-        return t.meglerPostBitmap(b, o.when);
+        return t.meglerPostBitmap(b, o.when, mTurn);
     }
     private void rendered(Out o) {
         synchronized (mLock) { mMeglerRendered++; }
@@ -766,6 +1013,7 @@ public final class MediaCodec {
             dropOutputs();
             mWaits = null;
             if (mNative != 0) megler.MediaCodecNative.flush(mNative);
+            try { if (mEncoder != null) mEncoder.flush(); if (mPictures != null) mPictures.flush(); } catch (IOException e) { throw new CodecException(0xfffffff4, e.getMessage()); }
         }
     }
     /**
@@ -785,19 +1033,22 @@ public final class MediaCodec {
             mWaits = null;
             synchronized (mLock) {
                 if (mNative != 0) megler.MediaCodecNative.destroy(mNative);
-                if (mSounds != null) mSounds = new megler.media.Sounds(mMime); else mNative = megler.MediaCodecNative.create(mMime);
+                if (mEncodes) { meglerNoEncoder(); meglerNoSurface(); }
+                else if (mSounds != null) mSounds = new megler.media.Sounds(mMime); else mNative = megler.MediaCodecNative.create(mMime);
                 mState = ST_UNINITIALIZED; mCallback = null; mCallbackHandler = null; mToldFormat = null; mFormatPendingFirst = true;
+                mOutputArray = null;
             }
         }
     }
     public void reset() { stop(); }
     public void release() {
-        synchronized (mLock) { if (mState == ST_RELEASED) return; mGeneration++; mState = ST_RELEASED; mWork.clear(); mLock.notifyAll(); }
+        synchronized (mLock) { if (mState == ST_RELEASED) return; mGeneration++; mState = ST_RELEASED; meglerForgetDrawn(); mWork.clear(); mLock.notifyAll(); }
         meglerSay("released");
         dropOutputs();
         // (Not under a sample being decoded on another thread: the decoder goes once it has given it back.)
         long n;
-        synchronized (mDecodeLock) { synchronized (mLock) { n = mNative; mNative = 0; } }
+        synchronized (mDecodeLock) { synchronized (mLock) { n = mNative; mNative = 0; } meglerNoEncoder(); }
+        synchronized (mLock) { meglerNoSurface(); }
         if (n != 0) megler.MediaCodecNative.destroy(n);
         mFrame = null;
     }
@@ -831,11 +1082,72 @@ public final class MediaCodec {
     }
     public void detachOutputSurface() { meglerSurfaceIs(null); meglerSay("its output surface let go"); }
     public void setVideoScalingMode(int mode) { mScaling = mode; }
-    public void setParameters(android.os.Bundle b) {}
+    /** What an app may change while its encoder of pictures runs: the bits a second, that the next picture stands alone, and that what is drawn on its surface is left out for a while. */
+    public void setParameters(android.os.Bundle b) {
+        if (b == null || !mFilms || !mEncodes) return;
+        synchronized (mDecodeLock) {
+            if (mPictures == null) return;
+            if (b.containsKey(PARAMETER_KEY_VIDEO_BITRATE)) mPictures.bits(b.getInt(PARAMETER_KEY_VIDEO_BITRATE));
+            if (b.containsKey(PARAMETER_KEY_REQUEST_SYNC_FRAME)) mPictures.key();
+        }
+        if (b.containsKey(PARAMETER_KEY_SUSPEND)) synchronized (mLock) { mDropped = b.getInt(PARAMETER_KEY_SUSPEND) != 0; }
+    }
+    private void meglerNoEncoder() {
+        if (mEncoder != null) mEncoder.close();
+        if (mPictures != null) mPictures.close();
+        mEncoder = null;
+        mPictures = null;
+    }
+    /** With mLock held: the encoder's surface is let go of; one that createInputSurface made is of no use to anybody from then on, as on Android. */
+    private void meglerNoSurface() {
+        final megler.media.ReaderTexture r = mReader;
+        if (r == null) return;
+        r.told(null);
+        mReader = null;
+        if (mOwnFrom) r.close();
+        mFrom = null;
+    }
+    private boolean mOwnFrom;
     public void setAudioPresentation(AudioPresentation p) {}
-    public void setInputSurface(Surface s) { throw new IllegalStateException("Megler has no encoders"); }
-    public Surface createInputSurface() { throw new IllegalStateException("Megler has no encoders"); }
-    public void signalEndOfInputStream() { throw new IllegalStateException("Megler has no encoders"); }
+    /** The pictures come from a surface that createPersistentInputSurface made, from now on: between configure and start. */
+    public void setInputSurface(Surface s) {
+        if (s == null) throw new NullPointerException();
+        if (!(s.meglerTexture instanceof megler.media.ReaderTexture)) throw new IllegalArgumentException("not a surface of createPersistentInputSurface's");
+        meglerFrom(s, (megler.media.ReaderTexture) s.meglerTexture, false);
+    }
+    /** A surface whose pictures are encoded, each at the time it was given (eglPresentationTimeANDROID) or drawn: between configure and start. */
+    public Surface createInputSurface() {
+        synchronized (mLock) { if (mState != ST_CONFIGURED || mPictures == null || mOrder != -1) throw new IllegalStateException("createInputSurface: an encoder of pictures, configured for COLOR_FormatSurface and not started, has one"); }
+        final megler.media.ReaderTexture r = meglerReader(mOutW, mOutH);
+        final Surface s = new Surface(r);
+        meglerFrom(s, r, true);
+        return s;
+    }
+    private void meglerFrom(Surface s, megler.media.ReaderTexture r, boolean own) {
+        synchronized (mLock) {
+            if (mState != ST_CONFIGURED || mPictures == null || mOrder != -1) throw new IllegalStateException("an input surface for a codec that is not configured to have one");
+            if (mFrom != null) throw new IllegalStateException("the codec has an input surface");
+            r.setDefaultBufferSize(mOutW, mOutH);
+            mFrom = s;
+            mReader = r;
+            mOwnFrom = own;
+        }
+        r.told(this::meglerDrawn);
+    }
+    /** No more pictures come from the surface: those that were drawn are encoded, and the end follows them. */
+    public void signalEndOfInputStream() {
+        synchronized (mLock) {
+            requireRunning();
+            if (mFrom == null) throw new IllegalStateException("signalEndOfInputStream of a codec without an input surface");
+            if (mFromEnds) return;
+            meglerDrawn(true);
+            mFromEnds = true;
+            final In in = new In();
+            in.index = -1; in.gen = mGeneration; in.flags = BUFFER_FLAG_END_OF_STREAM;
+            mWork.add(in);
+            meglerDecoderOn();
+        }
+    }
     public String getName() { return mName; }
     /** (getName() is the name it was made by: Android's own names are taken too.) */
     public String getCanonicalName() { final MediaCodecInfo i = MediaCodecList.getInfoFor(mName); return i != null ? i.getName() : mName; }
@@ -843,7 +1155,7 @@ public final class MediaCodec {
     public android.os.PersistableBundle getMetrics() {
         android.os.PersistableBundle b = new android.os.PersistableBundle();
         b.putString(MetricsConstants.CODEC, mName); b.putString(MetricsConstants.MIME_TYPE, mMime); b.putString(MetricsConstants.MODE, mVideo ? MetricsConstants.MODE_VIDEO : MetricsConstants.MODE_AUDIO);
-        b.putInt(MetricsConstants.ENCODER, 0); b.putInt(MetricsConstants.WIDTH, mOutW); b.putInt(MetricsConstants.HEIGHT, mOutH);
+        b.putInt(MetricsConstants.ENCODER, mEncodes ? 1 : 0); b.putInt(MetricsConstants.WIDTH, mOutW); b.putInt(MetricsConstants.HEIGHT, mOutH);
         return b;
     }
     public OutputFrame getOutputFrame(int i) { return null; }

@@ -17,35 +17,42 @@
 #include <QStringList>
 #include <QUrl>
 
+#include <sys/statvfs.h>
+
 static QString sharedPath(const QString &rel) { return QString("/accounts/1000/shared/misc/megler/") + rel; }
 
 /* ------------------------------------------------------------------------------------------------------- Google Play */
 
-bool Library::googlePlayBundled() const
+/* Google's APKs, which Megler brings in its package (google/, tools/build-library-qnx.sh); one made without them has them of the shared folder's bundled/, where a cable may put them. */
+static const char *const GMS_APK = "PrebuiltGmsCore.apk", *const STORE_APK = "Phonesky.apk";
+static QString brought(const QString &name)
 {
-    return QFile::exists(sharedPath("bundled/PrebuiltGmsCore.apk")) || QFile::exists(sharedPath("bundled/Phonesky.apk"));
+    const QString own = QDir::currentPath() + "/app/native/google/" + name, given = sharedPath("bundled/" + name);
+    return QFile::exists(own) ? own : QFile::exists(given) ? given : QString();
 }
+
+bool Library::googlePlayBundled() const { return !brought(GMS_APK).isEmpty() || !brought(STORE_APK).isEmpty(); }
 
 bool Library::googleServicesInstalled() const { return QFile::exists(sharedPath("apks/com.google.android.gms.apk")); }
 
 /*
  * At every start, once the library has read its inbox: the question while it was never answered and Megler has Google's
- * APKs (bundled/); once Google Play is wanted, Google Play services and then Google Play Store taken into the library and
+ * APKs (brought); once Google Play is wanted, Google Play services and then Google Play Store taken into the library and
  * put on the home screen where they are not -- nothing waits for them: apps run with microG meanwhile (the owner's word on
- * W10M, 2026-11-04: never block apps on it).
+ * W10M, 2026-11-04: never block apps on it). One who has put both in already is not asked: that is the answer.
  */
 void Library::googlePlayTick()
 {
     QString choice = setting("megler.googlePlay");
     if (!googlePlayBundled()) return;
     if (choice.isEmpty()) {
-        emit askGooglePlay();
+        if (googleServicesInstalled() && QFile::exists(sharedPath("apks/com.android.vending.apk"))) setSetting("megler.googlePlay", "yes");
+        else emit askGooglePlay();
         return;
     }
     if (choice != "yes") return;
-    if (!googleServicesInstalled() && QFile::exists(sharedPath("bundled/PrebuiltGmsCore.apk"))) addFile(sharedPath("bundled/PrebuiltGmsCore.apk"));
-    if (!QFile::exists(sharedPath("apks/com.android.vending.apk")) && QFile::exists(sharedPath("bundled/Phonesky.apk")))
-        addFile(sharedPath("bundled/Phonesky.apk"));
+    if (!googleServicesInstalled() && !brought(GMS_APK).isEmpty()) addFile(brought(GMS_APK));
+    if (!QFile::exists(sharedPath("apks/com.android.vending.apk")) && !brought(STORE_APK).isEmpty()) addFile(brought(STORE_APK));
     if (googleServicesInstalled() && !QFile::exists(sharedPath("library/com.google.android.gms.home"))) installHome("com.google.android.gms");
     if (QFile::exists(sharedPath("apks/com.android.vending.apk")) && !QFile::exists(sharedPath("library/com.android.vending.home")))
         installHome("com.android.vending");
@@ -54,8 +61,15 @@ void Library::googlePlayTick()
 void Library::answerGooglePlay(bool wanted)
 {
     setSetting("megler.googlePlay", wanted ? "yes" : "no");
-    if (!wanted) setSetting("megler.googleServices", "microg");
+    setSetting("megler.googleServices", wanted ? "" : "microg");
     googlePlayTick();
+}
+
+/* Settings' choice of the services apps run with. Google's own, by one who had answered microG and has not got them: installed now, with Play Store. */
+void Library::chooseGoogleServices(const QString &chosen, const QString &before)
+{
+    if (chosen != "microg" && before == "microg" && !googleServicesInstalled() && googlePlayBundled()) answerGooglePlay(true);
+    else setSetting("megler.googleServices", chosen == "microg" ? "microg" : "");
 }
 
 /* ------------------------------------------------------------------------------------------------------- permissions */
@@ -118,6 +132,7 @@ static const char *const k_folders[][2] = {
     { "Music", "/accounts/1000/shared/music" },        { "Pictures", "/accounts/1000/shared/photos" },
     { "Movies", "/accounts/1000/shared/videos" },      { "DCIM", "/accounts/1000/shared/camera" },
     { "Books", "/accounts/1000/shared/books" },        { "Podcasts", "/accounts/1000/shared/voice" },
+    { "SD Card", "/accounts/1000/removable/sdcard" },
 };
 
 QVariantList Library::folders(const QString &package) const
@@ -151,64 +166,6 @@ void Library::setFolder(const QString &package, const QString &name, bool on)
 
 /* ------------------------------------------------------------------------------------------------- Megler's updates */
 
-/* SHA-256 of what a device holds (Qt 4 has none of its own). */
-static QByteArray sha256Of(QIODevice *d)
-{
-    static const quint32 k[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
-        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
-        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
-        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
-    quint32 h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
-    quint64 total = 0;
-    QByteArray buf;
-    bool ended = false;
-#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
-    while (!ended) {
-        QByteArray chunk = d->read(1 << 20);
-        total += (quint64)chunk.size();
-        buf += chunk;
-        if (chunk.isEmpty()) {
-            quint64 bits = total * 8;
-            buf += char(0x80);
-            while ((buf.size() % 64) != 56) buf += char(0);
-            for (int i = 7; i >= 0; i--) buf += char((bits >> (i * 8)) & 0xff);
-            ended = true;
-        }
-        int blocks = buf.size() / 64;
-        for (int b = 0; b < blocks; b++) {
-            const unsigned char *p = (const unsigned char *)buf.constData() + b * 64;
-            quint32 w[64], a, bb, c, dd, e, f, g, hh;
-            for (int i = 0; i < 16; i++) w[i] = (quint32)p[i * 4] << 24 | (quint32)p[i * 4 + 1] << 16 | (quint32)p[i * 4 + 2] << 8 | p[i * 4 + 3];
-            for (int i = 16; i < 64; i++) {
-                quint32 s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
-                quint32 s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-            }
-            a = h[0]; bb = h[1]; c = h[2]; dd = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7];
-            for (int i = 0; i < 64; i++) {
-                quint32 t1 = hh + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
-                quint32 t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
-                hh = g; g = f; f = e; e = dd + t1; dd = c; c = bb; bb = a; a = t1 + t2;
-            }
-            h[0] += a; h[1] += bb; h[2] += c; h[3] += dd; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-        }
-        buf = buf.mid(blocks * 64);
-    }
-#undef ROR
-    QByteArray out;
-    for (int i = 0; i < 8; i++) {
-        out += char(h[i] >> 24);
-        out += char(h[i] >> 16);
-        out += char(h[i] >> 8);
-        out += char(h[i]);
-    }
-    return out;
-}
-
 /* Versions as "0.1.0.12": number by number. */
 static int compareVersions(const QString &a, const QString &b)
 {
@@ -222,8 +179,9 @@ static int compareVersions(const QString &a, const QString &b)
 
 /*
  * GitHub's releases of Megler for BlackBerry 10 (Computershik73/megler-bb10), the newest first: the first with a BAR for BlackBerry 10
- * (an asset named Megler_<version>_BB10.bar) newer than this Megler is offered. Asked with the player's fetch tool
- * (app/bb10/tool.c: OpenSSL's TLS 1.2 with the server's name), since BB10's Qt 4 could not shake hands with GitHub.
+ * (an asset named Megler-BB10-<version>.bar) newer than this Megler is offered. Asked with the player's fetch tool
+ * (app/bb10/fetch.c), since BB10's Qt 4 could not shake hands with GitHub; it goes on where a connection was cut, and
+ * compares what came with the SHA-256 GitHub gives of the asset.
  */
 static QString player() { return QDir::currentPath() + "/app/native/megler-player"; }
 
@@ -234,6 +192,7 @@ void Library::checkOta()
     m_otaProc = new QProcess(this);
     m_otaProc->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_otaProc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onReleases(int, QProcess::ExitStatus)));
+    nothingOfOurs();
     m_otaProc->start(player(), QStringList() << "--tool" << "fetch" << "https://api.github.com/repos/Computershik73/megler-bb10/releases?per_page=15"
                                              << sharedPath("ota/releases.json"));
     m_otaState = t("ota.summary.asking");
@@ -256,7 +215,18 @@ void Library::onReleases(int code, QProcess::ExitStatus status)
         return;
     }
     bb::data::JsonDataAccess json;
-    QVariantList releases = json.load(sharedPath("ota/releases.json")).toList();
+    QVariant answer = json.load(sharedPath("ota/releases.json"));
+    if (json.hasError() || answer.type() != QVariant::List) {
+        /* (Not "GitHub has no Megler": it was said of every answer that could not be read, half of one too.) */
+        QVariantMap a;
+        a["why"] = json.hasError() ? json.error().errorMessage().simplified() : QString("no list of releases");
+        a["time"] = when;
+        m_otaState = tf("ota.summary.failed", a);
+        log("library: updates: GitHub's answer cannot be read: " + a["why"].toString() + " (" + said + ")");
+        emit otaChanged();
+        return;
+    }
+    QVariantList releases = answer.toList();
     QString best, url, digest, notes;
     qint64 size = 0;
     foreach (const QVariant &rv, releases) {
@@ -265,8 +235,15 @@ void Library::onReleases(int code, QProcess::ExitStatus status)
         foreach (const QVariant &av, r.value("assets").toList()) {
             QVariantMap a = av.toMap();
             QString name = a.value("name").toString();
-            if (!name.startsWith("Megler_") || !name.endsWith("_BB10.bar")) continue;
-            QString v = name.mid(7, name.length() - 7 - 9);
+            /*
+             * Since 0.1.0.50. It was Megler_<version>_BB10.bar before, and 0.1.0.49 looks for that alone: no newer BAR is to have that name again, for its update of itself stands
+             * still for good. The child that installs holds its connection to the keyboard service, it cannot end, and until the phone is restarted nothing takes its place
+             * (seen on the Leap twice of two; nothingOfOurs has the cure).
+             */
+            QString v;
+            if (name.startsWith("Megler-BB10-") && name.endsWith(".bar")) v = name.mid(12, name.length() - 12 - 4);
+            else if (name.startsWith("Megler_") && name.endsWith("_BB10.bar")) v = name.mid(7, name.length() - 7 - 9);
+            else continue;
             if (best.isEmpty() || compareVersions(v, best) > 0) {
                 best = v;
                 url = a.value("browser_download_url").toString();
@@ -298,40 +275,70 @@ void Library::onReleases(int code, QProcess::ExitStatus status)
     emit otaChanged();
 }
 
+static QString megabytes(double bytes) { return QString::number(bytes / 1048576.0, 'f', 1) + " MB"; }
+
+/* The download did not come about: said in Settings, and on the screen that is shown. */
+void Library::otaFailed(const QString &why)
+{
+    QVariantMap a;
+    a["version"] = m_otaVersion;
+    a["why"] = why;
+    m_otaState = tf("ota.notDownloaded", a);
+    log("library: updates: " + m_otaState);
+    emit otaChanged();
+    emit finished("ota", QString(), false, m_otaState);
+}
+
 void Library::downloadOta()
 {
     if (m_otaUrl.isEmpty() || m_otaProc) return;
     QDir().mkpath(sharedPath("ota"));
     m_otaFile = sharedPath("ota/Megler_" + m_otaVersion + "_BB10.bar");
     QFile::remove(m_otaFile + ".part");
+    {
+        /* (The file, and the new Megler beside this one for as long as it is installed, twice as large as its package.) */
+        const qint64 needed = m_otaSize * 3 + (qint64(100) << 20);
+        struct statvfs v;
+        if (statvfs(sharedPath("ota").toUtf8().constData(), &v) == 0 && qint64(v.f_bavail) * v.f_frsize < needed) {
+            QVariantMap a;
+            a["free"] = megabytes(double(v.f_bavail) * v.f_frsize);
+            a["needed"] = megabytes(needed);
+            otaFailed(tf("bb10.ota.noRoom", a));
+            return;
+        }
+    }
+    m_otaStopped = false;
     m_otaProc = new QProcess(this);
     m_otaProc->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_otaProc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onOtaDownloaded(int, QProcess::ExitStatus)));
-    m_otaProc->start(player(), QStringList() << "--tool" << "fetch" << m_otaUrl << m_otaFile + ".part");
+    nothingOfOurs();
+    m_otaProc->start(player(), QStringList() << "--tool" << "fetch" << m_otaUrl << m_otaFile + ".part"
+                                             << (m_otaDigest.isEmpty() ? QStringList() : QStringList("sha256:" + m_otaDigest)));
     if (!m_otaTimer) {
         m_otaTimer = new QTimer(this);
         connect(m_otaTimer, SIGNAL(timeout()), this, SLOT(onOtaProgress()));
     }
     m_otaTimer->start(1000);
-    QVariantMap a;
-    a["version"] = m_otaVersion;
-    m_otaState = tf("ota.summary.downloading", a);
-    emit otaChanged();
+    onOtaProgress();
 }
 
 void Library::stopOta()
 {
-    if (m_otaProc) m_otaProc->kill();
+    if (!otaRuns()) return;
+    m_otaStopped = true;
+    m_otaProc->kill();
 }
 
+/* (Shown on the first screen as well, as what Megler is at: status.) */
 void Library::onOtaProgress()
 {
     QVariantMap a, s;
     a["version"] = m_otaVersion;
-    s["done"] = QString::number(QFileInfo(m_otaFile + ".part").size() / 1048576.0, 'f', 1) + " MB";
-    s["total"] = QString::number(m_otaSize / 1048576.0, 'f', 1) + " MB";
+    s["done"] = megabytes(QFileInfo(m_otaFile + ".part").size());
+    s["total"] = megabytes(m_otaSize);
     m_otaState = tf("ota.summary.downloading", a) + ": " + tf("common.sizeOf", s);
     emit otaChanged();
+    emit statusChanged();
 }
 
 void Library::onOtaDownloaded(int code, QProcess::ExitStatus status)
@@ -340,30 +347,21 @@ void Library::onOtaDownloaded(int code, QProcess::ExitStatus status)
     m_otaProc->deleteLater();
     m_otaProc = 0;
     if (m_otaTimer) m_otaTimer->stop();
+    emit statusChanged();
     QVariantMap a;
     a["version"] = m_otaVersion;
     if (status != QProcess::NormalExit || code != 0) {
-        a["why"] = said;
-        m_otaState = tf("ota.notDownloaded", a);
         QFile::remove(m_otaFile + ".part");
-        emit otaChanged();
+        if (m_otaStopped) {
+            m_otaState = tf("ota.summary.stopped", a);
+            log("library: updates: " + m_otaState);
+            emit otaChanged();
+        } else {
+            otaFailed(said.isEmpty() ? QString("fetch %1").arg(code) : said.section('\n', -1).remove(QRegExp("^fetch: ")));
+        }
         return;
     }
-    /* Checked against the SHA-256 GitHub gives of the asset, where it gives one. */
-    if (!m_otaDigest.isEmpty()) {
-        QFile f(m_otaFile + ".part");
-        if (f.open(QIODevice::ReadOnly)) {
-            QByteArray sum = sha256Of(&f);
-            if (!sum.isEmpty() && QString(sum.toHex()) != m_otaDigest.toLower()) {
-                a["why"] = "SHA-256 " + QString(sum.toHex()).left(12) + "... is not GitHub's " + m_otaDigest.left(12) + "...";
-                m_otaState = tf("ota.notDownloaded", a);
-                log("library: updates: " + m_otaState);
-                QFile::remove(m_otaFile + ".part");
-                emit otaChanged();
-                return;
-            }
-        }
-    }
+    log("library: updates: " + said);
     QFile::remove(m_otaFile);
     QFile::rename(m_otaFile + ".part", m_otaFile);
     m_otaState = tf("ota.summary.installing", a);

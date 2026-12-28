@@ -28,18 +28,36 @@
 static QString sharedPath(const QString &rel) { return QString("/accounts/1000/shared/misc/megler/") + rel; }
 static QString player() { return QDir::currentPath() + "/app/native/megler-player"; }
 
-/* What an app's code is of: this Megler and its APK, by its size and time. */
+static QString text(const QString &path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+}
+
+static void textTo(const QString &path, const QString &said)
+{
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(said.toUtf8());
+}
+
+/*
+ * What an app's code is of: the Android root, whose runtime and framework it is compiled with, and its APK, by its size and time; and a number, to be raised where this Megler would
+ * compile otherwise than the one before. (It was this Megler's version: after each update every app was looked at again, 2 to 3 s each and the flash busy with it.)
+ */
+enum { COMPILE_FORM = 1 };
 QString Library::codeOf(const QString &package) const
 {
     const QFileInfo apk(sharedPath("apks/" + package + ".apk"));
-    return QString("%1 %2 %3").arg(version()).arg(apk.size()).arg(apk.lastModified().toMSecsSinceEpoch() / 1000);
+    return QString("%1 %2 %3 %4").arg((int)COMPILE_FORM).arg(text(sharedPath("android/.megler-stamp"))).arg(apk.size()).arg(apk.lastModified().toMSecsSinceEpoch() / 1000);
 }
 
-static QString made(const QString &package)
-{
-    QFile f(sharedPath("aot/" + package + "/made"));
-    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
-}
+static QString made(const QString &package) { return text(sharedPath("aot/" + package + "/made")); }
+
+/*
+ * What the core finds of the system's libraries and the WebView's as it first loads them is one Megler's own (aot/ld-cache), and made by the first process that compiles, 15 to 19 s:
+ * once for each Megler, though no app's code is to be made. Which Megler's are there.
+ */
+static QString recordsOf() { return text(sharedPath("aot/records.txt")); }
 
 /*
  * An app says itself that it is to be compiled, though it has code (aot/<package>.wanted, core/src/artvm/mg_artvm.c): what it runs on this phone was noted
@@ -90,6 +108,14 @@ void Library::compileMissing()
         const QString pkg = a.value("package").toString();
         if (a.value("home").toBool() && wanted(pkg) && !m_toCompile.contains(pkg) && m_compiling != pkg && !m_notCompiled.contains(pkg)) m_toCompile << pkg;
     }
+    if (m_toCompile.isEmpty() && m_compiling.isEmpty() && recordsOf() != version()) {
+        foreach (const QVariant &v, m_apps) {
+            const QVariantMap a = v.toMap();
+            if (!a.value("home").toBool() || m_notCompiled.contains(a.value("package").toString())) continue;
+            m_toCompile << a.value("package").toString();
+            break;
+        }
+    }
     compileNext();
 }
 
@@ -102,6 +128,17 @@ void Library::compileNext()
         QTimer::singleShot(600000, this, SLOT(compileNext()));
         return;
     }
+    /*
+     * (Some minutes at it warm the phone, on its charger all the more, and at 42 degrees of its battery the processor goes at half its speed, for every app: TikTok Lite showed 15 to 21
+     * pictures a second then, not 28 to 30. So the next app's turn is after a rest; but for one that has no code yet, just installed as a rule, which its user is about to open, and for this Megler's first, which finds what every app's start would.)
+     */
+    if (battery.temperature() >= (made(m_toCompile.first()).isEmpty() || recordsOf() != version() ? 48 : m_compileRests ? 40 : 43)) {
+        if (!m_compileRests) log(QString("library: compile: the battery is at %1 degrees: %2 to be compiled once it is under 40").arg(battery.temperature()).arg(m_toCompile.size()));
+        m_compileRests = true;
+        m_compileWait->start(60000);
+        return;
+    }
+    m_compileRests = false;
     const QString front = inFront();
     if (!front.isEmpty() && !m_front && m_askedBy.value(m_toCompile.first()) != front) {
         if (m_compileWaitsFor != front) log(QString("library: compile: %1 is in front: %2 to be compiled after it").arg(front).arg(m_toCompile.size()));
@@ -110,8 +147,16 @@ void Library::compileNext()
         return;
     }
     m_compileWaitsFor.clear();
+    /*
+     * One that has code, and asked for other by what it ran here, is not begun as Megler has just come to the screen: an app is opened from here as a rule, that one
+     * as likely as any, and it would find its code taken apart. After half a minute, then.
+     */
+    if (m_frontFor.elapsed() < 30000 && made(m_toCompile.first()) == codeOf(m_toCompile.first()) && wanted(m_toCompile.first())) {
+        m_compileWait->start(int(30500 - m_frontFor.elapsed()));
+        return;
+    }
     const QString pkg = m_toCompile.takeFirst();
-    if (!app(pkg).value("home").toBool() || (made(pkg) == codeOf(pkg) && !wanted(pkg))) {
+    if (!app(pkg).value("home").toBool() || (made(pkg) == codeOf(pkg) && !wanted(pkg) && recordsOf() == version())) {
         compileNext();
         return;
     }
@@ -128,6 +173,7 @@ void Library::compileNext()
     connect(m_compileProc, SIGNAL(readyRead()), this, SLOT(onCompileOutput()));
     connect(m_compileProc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onCompiled(int, QProcess::ExitStatus)));
     log(QString("library: compile %1 (%2 more after it)").arg(pkg).arg(m_toCompile.size()));
+    nothingOfOurs();
     m_compileProc->start(player(), args);
     emit statusChanged();
 }
@@ -159,8 +205,8 @@ void Library::onCompiled(int code, QProcess::ExitStatus status)
         /* (Compiled; or it cannot be: not tried again until the app or Megler is another.) */
         /* (An app without code of its own has no such folder, and was asked for at every look.) */
         QDir().mkpath(sharedPath("aot/" + pkg));
-        QFile f(sharedPath("aot/" + pkg + "/made"));
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(codeOf(pkg).toUtf8());
+        textTo(sharedPath("aot/" + pkg + "/made"), codeOf(pkg));
+        textTo(sharedPath("aot/records.txt"), version());
         QFile::remove(sharedPath("aot/" + pkg + ".wanted"));
         m_askedBy.remove(pkg);
     } else if (status == QProcess::NormalExit && code == 6) {
@@ -185,6 +231,7 @@ void Library::compileAgain()
 void Library::onFront()
 {
     m_front = true;
+    m_frontFor.start();
     if (m_compileWait->isActive()) {
         m_compileWait->stop();
         compileNext();
@@ -196,6 +243,15 @@ void Library::onBehind() { m_front = false; }
 /* The library is closed: the compile ends with it, by its own hand -- one that is killed counts as one that failed. */
 void Library::compileLeave()
 {
+    /*
+     * The step under way is left to itself: QProcess's destructor ends its process and waits for it. The system closes Megler to put a new one in its
+     * place (its own update, or the kit's) while a step may be waiting for that same installer.
+     */
+    if (m_proc) {
+        disconnect(m_proc, 0, this, 0);
+        m_proc->setParent(0);
+        m_proc = 0;
+    }
     if (!m_compileProc) return;
     disconnect(m_compileProc, 0, this, 0);
     m_compileProc->terminate();

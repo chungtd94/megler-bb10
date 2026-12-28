@@ -39,6 +39,7 @@ void player_once(player_once_t *o, void (*fn)(void));
 
 /* The main loop woken from any thread: what was just asked of it (the player_*_apply) is done now, not with its next turn. */
 void player_wake(void);
+void player_put_away(void);                  /* the app's window behind the others, as the phone's own apps put away theirs; any thread */
 
 /* egl.c: the core's EGL and OpenGL ES, BB10's own but for the ANGLE calls it makes of a shell (mg_egl_set_provider). */
 void *player_egl_resolve(const char *name);
@@ -119,6 +120,17 @@ void player_omx_flush(void *dec);
 bool player_omx_failed(void *dec);       /* it takes nothing more: another is to be made */
 void player_omx_end(void);               /* the process ends: the decoders still open are the phone's again */
 void player_omx_close(void *dec);
+/* omxenc.c: the phone's own H.264 encoder, as megler_codec_host has an encoder. */
+bool player_omxenc_limits(megler_codec_limits *l);
+void *player_omxenc_open(const megler_codec_want *want);
+bool player_omxenc_put(void *enc, const megler_codec_picture *p, bool key);
+void player_omxenc_end(void *enc);
+bool player_omxenc_pull(void *enc, megler_codec_unit *u);
+void player_omxenc_bits(void *enc, int bits);
+void player_omxenc_close(void *enc);
+bool player_omxenc_any(void);
+void player_omxenc_give_back(void);
+int player_omxenc_try(int w, int h, int pictures, const char *file);   /* --tool encode */
 /* wifi.c: the phone's Wi-Fi (WifiManager). */
 megler_wifi_host player_wifi_host(void);
 /* bluetooth.c: Bluetooth Low Energy, the central's side (android.bluetooth). */
@@ -136,6 +148,7 @@ void player_phonewatch(const char *package, const char *report);
 megler_media_session_host player_nowplaying_host(const char *name);
 void player_nowplaying_apply(void);
 bool player_nowplaying_event(bps_event_t *ev);
+bool player_nowplaying_has(void);                /* the app is the phone's player: BB10's Now Playing tells of it */
 
 /* devices.c: a place set by hand in Megler's settings instead of the phone's location. */
 void player_location_place(double latitude, double longitude);
@@ -177,10 +190,12 @@ void player_keyboard_apply(void);
 bool player_keyboard_event(bps_event_t *ev);
 bool player_keyboard_back(void);
 void player_keyboard_screen(screen_event_t sev);
+bool player_keyboard_arrow(int key);
 /* input.c: a mouse, a game controller, a keyboard of keys. */
 void player_input_begin(void);
 bool player_input_screen(screen_event_t sev, int type);
 bool player_input_key(screen_event_t sev);
+int player_key_norm(int sym, int cap);
 /* keyboard.c: the screen kept on while the app asks (megler_display_host), or under the flag keep-awake. */
 megler_display_host player_display_host(void);
 void player_awake_apply(void);
@@ -216,5 +231,7 @@ megler_gfx_host player_gpu_host(megler_gfx_host base);
 bool player_gpu_shows(void);
 /* The GPU made ready for a window of that size beside the app's start (gpu.c). */
 void player_gpu_ahead(int width, int height);
+/* The phone is short of memory: the pictures kept in the GPU's memory and not drawn lately go, at the next frame. Any thread. */
+void player_gpu_trim(void);
 
 #endif

@@ -4,7 +4,8 @@
  * Pictures and Videos where an Android app looks for them. On BB10 they are folders of the shared area every app with
  * access_shared reads and writes, so a link is the folder itself, opened by path with the host layer's own functions (the
  * core's tests do the same with their stand-in, core/tests/mg_storage_tests.c); the layer's flags, kinds and errors are
- * megler.h's (run/mg_run.c checks so).
+ * megler.h's (run/mg_run.c checks so). The memory card is one more, "SD Card", while there is one: a file moved between it
+ * and the others is copied by the app, as between two disks.
  *
  * Which of them an app sees: Megler's setting megler.folders, the names joined by commas ("Download,Pictures"), else all;
  * an app's own app.<package>.folders over it, "none" for none.
@@ -31,6 +32,7 @@ static const folder k_folders[] = {
     { "DCIM", "/accounts/1000/shared/camera" },
     { "Books", "/accounts/1000/shared/books" },
     { "Podcasts", "/accounts/1000/shared/voice" },
+    { "SD Card", "/accounts/1000/removable/sdcard" },
 };
 #define NFOLDERS ((int)(sizeof(k_folders) / sizeof(k_folders[0])))
 

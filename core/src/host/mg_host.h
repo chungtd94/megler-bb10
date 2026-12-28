@@ -133,9 +133,10 @@ MG_HOSTAPI bool mg_mem_can_read(const void *p, size_t size);
 #endif
 MG_HOSTAPI void mg_mem_set_before_system_write(void (MG_HOSTCB *fn)(void *p, size_t size));
 /*
- * And with memory the system is about to read from (a file's or a socket's bytes written from the app's buffer): the
- * loader fills pages of a library's code and read-only data not filled yet (ld/mg_ld_text.c), which the system would
- * otherwise find no-access -- the call failing -- where the app's own code faults and has them filled.
+ * And with memory the system could not read from (a file's or a socket's bytes written from the app's buffer): pages of it
+ * that nobody has touched since they were mapped, or that were given back, are made there, zero, as the app's own first
+ * touch makes them, and the call is made once more. Asked after the call has failed, not before each: it is rare, and it
+ * costs a walk of the mappings.
  */
 MG_HOSTAPI void mg_mem_set_before_system_read(void (MG_HOSTCB *fn)(const void *p, size_t size));
 /* Whether the page at `p` is committed, and its access (MG_PROT_*, -1 for any other): false where the host cannot say (POSIX). */
@@ -164,6 +165,17 @@ MG_HOSTAPI void *mg_mem_alloc_watched(size_t size);
  * not walked): the caller makes it as before. Released with mg_mem_release.
  */
 MG_HOSTAPI void *mg_mem_alloc_fit(size_t size, bool watched);
+/*
+ * mg_mem_alloc's memory, zero to begin with, behind a file of the process's own in the folder `dir`, whose name is gone as
+ * soon as it is made (so its room on the disk is given back however the process ends): the system writes such pages out
+ * where memory runs short, and reads them back when they are next used. For what is made once, lasts, and is seldom looked
+ * at: iOS has no swap, so anonymous memory stays in memory for good there (host/mg_host_darwin.c). NULL on a host whose
+ * system does that for any memory, or that was not tried on (Windows, POSIX), and where the file could not be made or grown:
+ * the caller makes it as before. Released with mg_mem_release (its part of the file stays).
+ */
+MG_HOSTAPI void *mg_mem_alloc_paged(size_t size, const char *dir);
+/* How much of it there is, in bytes, and how much of that is in memory now. */
+MG_HOSTAPI void mg_mem_paged_stats(u64 *bytes, u64 *in_memory);
 /* For the tests: the free stretches looked at only within [lo, hi), on any host (NULL, NULL: the whole space, a 32-bit host's alone), and those known forgotten. */
 MG_HOSTAPI void mg_mem_fit_window(void *lo, void *hi);
 /* Why the host's last call on this thread failed, as the host numbers it (GetLastError, errno): for the log. */
@@ -288,6 +300,14 @@ MG_HOSTAPI u64 mg_mem_available(void);
  */
 MG_HOSTAPI u64 mg_mem_physical(void);
 MG_HOSTAPI void mg_mem_set_available_probe(u64 (MG_HOSTCB *available)(void));
+/*
+ * How much more memory may be taken before the system ends an app for want of it, where all programs share the machine's and the
+ * system does that by a mark of its own: BlackBerry 10's home screen, with less than 150 MB of the phone's available, whoever took
+ * them. ~0 where no such thing is known, and the app's own limit is all there is (mg_mem_limit). One question to the system, some
+ * tens of microseconds. A test may set what it says.
+ */
+MG_HOSTAPI u64 mg_mem_room(void);
+MG_HOSTAPI void mg_mem_set_room_probe(u64 (MG_HOSTCB *room)(void));
 /* The page faults the process has taken so far, the soft and the hard together; 0 where the host does not say. */
 MG_HOSTAPI u64 mg_mem_page_faults(void);
 /*
@@ -358,6 +378,8 @@ MG_HOSTAPI bool mg_thread_set_priority_of_app(mg_thread *t, int level);
  */
 #if defined(__QNXNTO__)
 MG_HOSTAPI void mg_thread_waits_for(mg_thread *owner);
+/* And for `t` beside it, one of several of which any may do what the caller waits for (the threads of a pool); till mg_thread_waits_over, which is for all of them. */
+MG_HOSTAPI void mg_thread_waits_for_too(mg_thread *t);
 MG_HOSTAPI void mg_thread_waits_over(void);
 MG_HOSTAPI bool mg_thread_can_lend(void);          /* whether the caller's priority is above normal */
 /*
@@ -370,6 +392,7 @@ MG_HOSTAPI void mg_thread_hurry(mg_thread *t);
 MG_HOSTAPI void mg_thread_before_all(bool begins);
 #else
 #define mg_thread_waits_for(owner) ((void)(owner))
+#define mg_thread_waits_for_too(t) ((void)(t))
 #define mg_thread_waits_over() ((void)0)
 #define mg_thread_can_lend() false
 #define mg_thread_stops_others(begins) ((void)(begins))
@@ -383,9 +406,12 @@ MG_HOSTAPI void mg_thread_before_all(bool begins);
 #if defined(__QNXNTO__)
 MG_HOSTAPI bool mg_thread_doing(u32 id, char *out, size_t size);
 MG_HOSTAPI u32 mg_thread_number(const mg_thread *t);        /* its mg_thread_self_id */
+/* The same of every thread whose name has what thread `id`'s has from its last '-' on ("AOutle2-V0": all the "-V0" there are), a line of the log each: the others of a player's. */
+MG_HOSTAPI void mg_threads_doing_beside(u32 id);
 #else
 #define mg_thread_doing(id, out, size) ((void)(id), (out)[0] = 0, false)
 #define mg_thread_number(t) ((void)(t), 0u)
+#define mg_threads_doing_beside(id) ((void)(id))
 #endif
 /* The name the system's own tools show a thread by (QNX: pidin, the kernel's trace); NULL for the caller. Nothing elsewhere. */
 MG_HOSTAPI void mg_thread_told(mg_thread *t, const char *name);
@@ -488,7 +514,8 @@ MG_HOSTAPI bool mg_thread_interrupt(mg_thread *t);
  * mg_thread_interrupt has it land. As Linux sets up a signal's frame. Nothing of the landing then goes below the stack the
  * thread was on: a goroutine's of Go's, two to eight kilobytes cut from its heap, had the landing's frames, the handler's
  * and the dispatch of the landing's exception written below it. On the POSIX host, whose interruption is a signal of its
- * own, the stack is not looked at (the core moves the guest's handler itself: bionic/mg_libc_misc.c, call_handler).
+ * own, the stack is not looked at: the kernel's frame and the host's handler's go below the thread's stack pointer, wherever
+ * that is (the core moves the guest's handler itself: bionic/mg_libc_misc.c, call_handler).
  */
 MG_HOSTAPI bool mg_thread_interrupt_on(mg_thread *t, mg_addr stack_lo, mg_addr stack_hi);
 /*
@@ -496,6 +523,12 @@ MG_HOSTAPI bool mg_thread_interrupt_on(mg_thread *t, mg_addr stack_lo, mg_addr s
  * code it interrupted, MG_REG_COUNT of them in mg_fault's order, and its flags. False on a thread in no interruption.
  */
 MG_HOSTAPI bool mg_thread_interrupted_regs(mg_addr *regs, u32 *flags);
+/*
+ * The registers the interrupted code is to go on with instead, once the function has returned, in the same order: what a
+ * signal's handler left in its ucontext, which Linux's sigreturn takes back (bionic/mg_libc_misc.c, handler_run). The flags
+ * are taken whole. False on a thread in no interruption, and where the host cannot (the ARM64 translator).
+ */
+MG_HOSTAPI bool mg_thread_interrupted_set(const mg_addr *regs, u32 flags);
 /* What has become of the interruptions asked for so far, in a line: for the tests and the log. */
 MG_HOSTAPI void mg_thread_interrupt_report(char *out, size_t size);
 /*
@@ -711,14 +744,28 @@ typedef struct mg_cond { void *cv; } mg_cond;         /* CONDITION_VARIABLE */
 #else
 typedef struct mg_lock { pthread_mutex_t m; const mg_thread *volatile owner; const char *name; } mg_lock;
 typedef struct mg_cond { pthread_cond_t c; bool monotonic; } mg_cond;
-#define MG_LOCK_INIT { PTHREAD_MUTEX_INITIALIZER, 0, 0 }
-#define MG_LOCK_NAMED(n) { PTHREAD_MUTEX_INITIALIZER, 0, n }
+/*
+ * iOS's own mutex is a fair one: let go of, it is handed to the thread that has waited longest, and a thread that comes for it
+ * meanwhile waits behind them though nobody runs with it -- each taking of a lock several threads want is a switch of threads.
+ * Twelve threads at one took it 53,000 times a second on the iPad 2 with 51,000 switches, a first-fit one -- whoever is there
+ * first has it, as elsewhere -- 332,000 times with 800; and the Java heap's lock in Play Store was so, 25,000 switches a
+ * second. This is Apple's PTHREAD_FIRSTFIT_MUTEX_INITIALIZER, there since iOS 5, which its public headers leave out.
+ */
+#if defined(__APPLE__)
+#define MG_MUTEX_INIT { 0x32AAABA3, { 0 } }
+#else
+#define MG_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#endif
+#define MG_LOCK_INIT { MG_MUTEX_INIT, 0, 0 }
+#define MG_LOCK_NAMED(n) { MG_MUTEX_INIT, 0, n }
 #define MG_COND_INIT { PTHREAD_COND_INITIALIZER, false }
 #endif
 
 MG_HOSTAPI void mg_lock_init(mg_lock *l);
 MG_HOSTAPI void mg_lock_acquire(mg_lock *l);
 MG_HOSTAPI bool mg_lock_try(mg_lock *l);
+/* Waited for until `deadline` (mg_time_monotonic_ns): false when it was not to be had by then. On QNX in the lock's own queue, by the thread's priority. */
+MG_HOSTAPI bool mg_lock_acquire_by(mg_lock *l, u64 deadline);
 MG_HOSTAPI void mg_lock_release(mg_lock *l);
 MG_HOSTAPI void mg_cond_init(mg_cond *c);
 MG_HOSTAPI void mg_cond_wait(mg_cond *c, mg_lock *l);
@@ -1823,6 +1870,8 @@ MG_HOSTAPI void mg_host_d3d11_texture_free(void *texture, void *mutex);
  * process has two gigabytes, and it is the largest free stretch, not the
  * total, that decides whether the next big allocation -- anyone's, the
  * system's included -- can be made. False where it cannot be walked.
+ * With `free_mb` NULL: how much there is in all, in *committed_mb alone; on Windows without the walk, which takes 25 ms of an
+ * app's start on an HP Elite x3.
  */
 MG_HOSTAPI bool mg_host_address_space(u32 *free_mb, u32 *largest_free_mb, u32 *reserved_mb, u32 *committed_mb);
 /*
@@ -1878,10 +1927,10 @@ typedef struct mg_host_address_kinds {
      */
     u32 others_1mb, others_1mb_reserved_mb;
     /*
-     * The stacks of the size the program's header gives a thread that asks for none (1 MB), grown a page at a time, that no
-     * owner has: the threads the core did not make -- Windows' own pools', the graphics driver's, XAML's. How many, the
-     * kilobytes committed of all of them and of the one that went deepest: what a smaller size in the header would spare, and
-     * whether it would do. 0 on other hosts.
+     * The stacks of the size the program's header gives a thread that asks for none (tools/build-appx.sh: 512 KB in a 32-bit
+     * program, 1 MB else), grown a page at a time, that no owner has: the threads the core did not make -- Windows' own
+     * pools', the graphics driver's, XAML's. How many, the kilobytes committed of all of them and of the one that went
+     * deepest: whether that size does. 0 on other hosts.
      */
     u32 program_stacks, program_stack_kb, program_stacks_committed_kb, program_stacks_most_kb;
     int nsizes;

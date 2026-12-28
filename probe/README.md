@@ -132,7 +132,7 @@ mapping counts for; `discard`, `madvcost` memory given back with its addresses k
 `physleft`, `physcount` memory in one piece (above).
 
 **Files.** `filecost`, `opcpu`, `statcost`, `statbench`, `userstat`, `statgrain` names, times and what an app's user pays more than root;
-`dircost`, `dirextra` listings; `smallwrites` a small file written over and over; `readbench`, `readfresh`, `coldfile`, `viewbench`,
+`dircost`, `dirextra` listings; `depthcost` what each folder of a path adds; `smallwrites` a small file written over and over; `readbench`, `readfresh`, `coldfile`, `viewbench`,
 `mapbench`, `viewwrite`, `textbusy`, `resident` reading, mapping, and what one sees of the other; `faultlock` who waits while a page
 comes in; `renamedir` whether a renamed folder is found by its old name; `shmcow`, `shmperm` shared memory mapped for one process,
 and who may open whose.
@@ -149,6 +149,13 @@ as its file has it, and Linux's system calls in it.
 
 **Looking at a running app from outside.** `threadprof` where a thread is, every 2 ms; `stackof` its stack; `whocpu`, `whoruns` who has
 the processors; `vmtime` the kernel's page faults in time.
+
+**A stream of sound** (`qsastart`, `qsadelay`; the preferred device, block mode, fragments of 21 ms of the hardware's). It goes one of two ways: evenly,
+with nothing for the writer to wait for but its turn; or with the queue running empty every 128 ms, the writer standing still for all of it. Begun at the first data (SND_PCM_START_DATA)
+2 starts of 8 are even, begun with the queue full or when told to (START_FULL, START_GO with three fragments in it) all; one that has run dry is even again only if it is begun anew.
+What was played (`scount` of the status) goes on by the clock, also with nothing to play; the queue is short where less than 64 ms are ahead by it, two fragments of which the
+hardware has already. A status is a message, and with a busy app takes up to 80 ms; a write goes by shared memory and takes none. And `snd_pcm_plugin_write` leaves d8 to d15,
+which are its caller's, other than they were.
 
 **The rest.** `dnsprobe` its resolver's errors; `printfprobe` its printf against bionic's; `execthreads` whether a
 process of several threads may become another program (it may).

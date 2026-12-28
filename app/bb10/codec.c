@@ -596,6 +596,15 @@ static bool MEGLER_CB c_limits(void *user, int kind, megler_codec_limits *l)
     return true;
 }
 
+/* Encoders: H.264, the phone's own (omxenc.c); of any other kind there is none. */
+static bool MEGLER_CB c_encode_limits(void *user, int kind, megler_codec_limits *l) { (void)user; return kind == MEGLER_CODEC_H264 && player_omxenc_limits(l); }
+static void *MEGLER_CB c_encode_open(void *user, int kind, const megler_codec_want *want) { (void)user; return kind == MEGLER_CODEC_H264 ? player_omxenc_open(want) : NULL; }
+static bool MEGLER_CB c_encode(void *user, void *enc, const megler_codec_picture *p, bool key) { (void)user; return player_omxenc_put(enc, p, key); }
+static void MEGLER_CB c_encode_end(void *user, void *enc) { (void)user; player_omxenc_end(enc); }
+static bool MEGLER_CB c_encode_pull(void *user, void *enc, megler_codec_unit *u) { (void)user; return player_omxenc_pull(enc, u); }
+static void MEGLER_CB c_encode_close(void *user, void *enc) { (void)user; player_omxenc_close(enc); }
+static void MEGLER_CB c_encode_bits(void *user, void *enc, int bits) { (void)user; player_omxenc_bits(enc, bits); }
+
 megler_codec_host player_codec_host(void)
 {
     megler_codec_host h;
@@ -613,6 +622,13 @@ megler_codec_host player_codec_host(void)
     h.flush = c_flush;
     h.close = c_close;
     h.limits = c_limits;
+    h.encode_limits = c_encode_limits;
+    h.encode_open = c_encode_open;
+    h.encode = c_encode;
+    h.encode_end = c_encode_end;
+    h.encode_pull = c_encode_pull;
+    h.encode_close = c_encode_close;
+    h.encode_bits = c_encode_bits;
     h.reorder = 0;
     return h;
 }

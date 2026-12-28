@@ -201,6 +201,8 @@ void player_nowplaying_apply(void)
     free(art);
 }
 
+bool player_nowplaying_has(void) { return g_acquired; }
+
 static void media_key(int key)
 {
     megler_key(key, true);

@@ -10,6 +10,8 @@ import org.xmlpull.v1.XmlPullParser;
 public final class Manifest {
     public static final class Component {
         public String name, kind, authorities, process, permission, readPermission, writePermission, parentActivity;
+        /** android:authorities when it is a string resource of the app's (resolved by authorities()); 0 for a literal. */
+        public int authoritiesResource;
         /** An activity's android:taskAffinity (affinity() says how it is read); null when it has none. */
         public String taskAffinity;
         public int theme, label, icon, screenOrientation = -1, configChanges, launchMode, windowSoftInputMode, uiOptions, initOrder;
@@ -39,6 +41,8 @@ public final class Manifest {
     }
     public static String packageName, applicationClass, versionName, appComponentFactory, appTaskAffinity;
     public static int versionCode, minSdk = 21, targetSdk = 34, appTheme, appLabel, appIcon, appFlags;
+    /** android:supportsRtl, false where it does not say: without it an app has no layout from the right to the left. */
+    public static boolean supportsRtl;
     public static boolean debuggable, largeHeap, hardwareAccelerated = true, extractNativeLibs = true, isGame;
     /** android:enableOnBackInvokedCallback of <application> (megler.BackDispatcher); an activity's own is Component.backCallbacks. */
     public static boolean backCallbacks;
@@ -62,6 +66,15 @@ public final class Manifest {
     private static String sSplit;
 
     private static final String NS = "http://schemas.android.com/apk/res/android";
+    /** A component's android:authorities, with a string resource reference resolved from the app's resources. */
+    public static String authorities(Component c) {
+        if (c == null) return null;
+        if (c.authoritiesResource != 0) {
+            try { return ContextImpl.app().getResources().getString(c.authoritiesResource); }
+            catch (RuntimeException e) { }
+        }
+        return c.authorities;
+    }
     private static String full(String n) {
         if (n == null) return null;
         if (n.startsWith(".")) return packageName + n;
@@ -70,6 +83,21 @@ public final class Manifest {
     }
     /** The first of the app's split APKs among Native's APKs (mg_java.c FIRST_SPLIT_APK): the base is 0, framework-res 1. */
     private static final int FIRST_SPLIT_APK = 2;
+
+    /**
+     * The base manifest's android:isolatedSplits alone, of its first element: for the app's class loader, which a thread of its own makes while read() is at the rest
+     * (megler.AppRunner). It waits for no lock of read()'s.
+     */
+    static boolean isolatedAtOnce() {
+        if (sDone) return isolatedSplits;
+        try {
+            XmlBlock.Parser p = new XmlBlock(Native.readApkFile(0, "AndroidManifest.xml"), "AndroidManifest.xml").newParser();
+            int t;
+            while ((t = p.next()) != XmlPullParser.END_DOCUMENT) if (t == XmlPullParser.START_TAG) return p.getAttributeBooleanValue(NS, "isolatedSplits", false);
+        } catch (Exception e) { /* (one that cannot be read: read() says so) */ }
+        return false;
+    }
+    private static volatile boolean sDone;
 
     public static synchronized void read() {
         if (sRead) return;
@@ -89,6 +117,7 @@ public final class Manifest {
             if (m != null) parse(m, true);
         }
         sSplit = null;
+        sDone = true;
     }
 
     private static void parse(byte[] d, boolean split) {
@@ -158,6 +187,7 @@ public final class Manifest {
                     appIcon = p.getAttributeResourceValue(NS, "icon", 0);
                     debuggable = p.getAttributeBooleanValue(NS, "debuggable", false);
                     largeHeap = p.getAttributeBooleanValue(NS, "largeHeap", false);
+                    supportsRtl = p.getAttributeBooleanValue(NS, "supportsRtl", false);
                     isGame = p.getAttributeBooleanValue(NS, "isGame", false);
                     appCategory = p.getAttributeIntValue(NS, "appCategory", -1);
                     extractNativeLibs = p.getAttributeBooleanValue(NS, "extractNativeLibs", true);
@@ -191,6 +221,7 @@ public final class Manifest {
                     exportedGiven = p.getAttributeValue(NS, "exported") != null;
                     cur.enabled = p.getAttributeBooleanValue(NS, "enabled", true);
                     cur.enabledResource = p.getAttributeResourceValue(NS, "enabled", 0);
+                    cur.authoritiesResource = p.getAttributeResourceValue(NS, "authorities", 0);
                     cur.authorities = p.getAttributeValue(NS, "authorities");
                     cur.grantUriPermissions = p.getAttributeBooleanValue(NS, "grantUriPermissions", false);
                     cur.process = p.getAttributeValue(NS, "process");

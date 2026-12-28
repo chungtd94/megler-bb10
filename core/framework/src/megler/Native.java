@@ -15,6 +15,8 @@ public final class Native {
     public static native byte[] readApkFile(int apk, String path);
     /** The APK's resources.arsc cut down to the resources of no language and of these languages; whole if it cannot be. */
     public static native byte[] readApkResourceTable(int apk, String[] languages);
+    /** The same as it was kept at an earlier start, where it lies in its file; null where none is kept: read then (readApkResourceTable). */
+    public static native java.nio.ByteBuffer viewApkResourceTable(int apk, String[] languages);
     public static native long apkFileFd(int apk, String path);
     public static native long apkFileLength(int apk, String path);
     public static native String apkPath();
@@ -55,7 +57,6 @@ public final class Native {
     public static native void setOrientation(int androidOrientation);
     public static native int[] insets();
     public static native boolean nightMode();                // the phone is in dark mode                     // left, top, right, bottom of the screen the app must keep clear
-    public static native void vibrate(long ms);
     /** Whether the screen is to stay on while the app runs (megler.h, megler_display_host.keep_awake; megler.PhoneSettings). */
     public static native void keepScreenAwake(boolean awake);
     public static native void openUrl(String url);

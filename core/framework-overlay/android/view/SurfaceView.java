@@ -1,6 +1,6 @@
 // Overlay of core/framework/src/android/view/SurfaceView.java (tools/build-framework.sh).
 // It differs in when the view clears its area of the window -- "punches the hole" through which a surface under the window
-// shows: only once there is something under it to see, as Android's does. Two statements of onDraw. And in that the
+// shows: only once there is something under it to see, as Android's does. Two statements of draw(). And in that the
 // surface has its size when surfaceCreated is called, so that a canvas can be had in it (sizeChanged).
 //
 // Why. Android's SurfaceView clears its area only when mDrawFinished is set, which happens when the surface's first frame
@@ -18,7 +18,7 @@
 // for every surface, EGL or not, since native code's windows of it (ANativeWindow_fromSurface) are no longer valid from then on.
 // And a frame that is a whole bitmap already, which the camera's preview posts (android.hardware.Camera, the overlay's):
 // meglerPostBitmap makes it the front buffer as it is, without drawing it into a canvas of the surface's, which on the
-// graphics processor would cost a canvas's read-back for every picture; onDraw scales it to the view as it does any frame.
+// graphics processor would cost a canvas's read-back for every picture; draw() scales it to the view as it does any frame.
 // meglerFrameDrawn says whether the window has drawn the last one, so that a camera faster than the window skips pictures
 // the window would never show.
 // And the surface's place among the window's views, as Android orders a SurfaceView's surface (its sublayer): under the
@@ -31,7 +31,7 @@
 // again when shown, as Android's is.
 // Everything else is the original's, unchanged.
 // And MediaCodec's pictures decoded on the graphics processor (meglerGpuId, meglerGpuFrame): the surface has an id the shell
-// keeps them under, as a TextureView's texture has, and onDraw draws the newest from there (Canvas.meglerDrawTexture),
+// keeps them under, as a TextureView's texture has, and draw() draws the newest from there (Canvas.meglerDrawTexture),
 // scaled to the view or cropped to it as the codec's scaling mode says, where the shell lays it under the views as it
 // does a TextureView's. The codec drew each picture read back into a bitmap into this surface's canvas, and the window
 // drew that canvas's bitmap, read back and sent up again: three 1920x1080 copies through the memory a picture, and
@@ -63,7 +63,7 @@ public class SurfaceView extends View {
        (0: the newest frame is a bitmap, or none), its size, and the codec's scaling mode. */
     private int mGpuId;
     private volatile long mGpuAt;
-    private volatile int mGpuW, mGpuH, mGpuScaling;
+    private volatile int mGpuW, mGpuH, mGpuScaling, mGpuTurn;
     private final Paint mClear = new Paint(), mBlit = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final SurfaceHolder mHolder = new SurfaceHolder() {
         public void addCallback(Callback c) { synchronized (mCallbacks) { if (!mCallbacks.contains(c)) mCallbacks.add(c); } }
@@ -73,7 +73,11 @@ public class SurfaceView extends View {
         public void setFixedSize(int w, int h) { mFixed = true; mFixedW = w; mFixedH = h; post(() -> sizeChanged()); }
         public void setSizeFromLayout() { mFixed = false; post(() -> sizeChanged()); }
         public void setFormat(int f) { if (f != mFormat) { mFormat = f; if (mGL) invalidate(); } }
-        public void setKeepScreenOn(boolean b) { SurfaceView.this.setKeepScreenOn(b); }
+        /* (From a player's thread too.) */
+        public void setKeepScreenOn(boolean b) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) SurfaceView.this.setKeepScreenOn(b);
+            else SurfaceView.this.post(() -> SurfaceView.this.setKeepScreenOn(b));
+        }
         public Canvas lockCanvas() { return lock(null); }
         public Canvas lockCanvas(Rect dirty) { return lock(dirty); }
         public void unlockCanvasAndPost(Canvas c) { post(c); }
@@ -245,30 +249,55 @@ public class SurfaceView extends View {
      * VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING). `shown`: the shell has composed the window with it already, the video
      * lying under the views, and the view is not drawn again for it.
      */
-    public void meglerGpuFrame(int w, int h, int scaling, boolean shown) {
+    public void meglerGpuFrame(int w, int h, int scaling, boolean shown) { meglerGpuFrame(w, h, scaling, shown, 0); }
+    /** And one that is to be turned as it is shown (megler.media.Turn). */
+    public void meglerGpuFrame(int w, int h, int scaling, boolean shown, int turn) {
+        // (Shown as the view last drew it: turned otherwise than that, it is to be drawn again.)
+        if (mGpuTurn != turn) shown = false;
+        mGpuTurn = turn;
         mGpuW = w;
         mGpuH = h;
         mGpuScaling = scaling;
         mGpuAt = System.nanoTime();
         if (!shown) postInvalidate();
     }
-    /** For PixelCopy: the newest frame where it is a bitmap; or null, and into gpu the id and the size of one on the graphics processor. */
+    /** For PixelCopy: the newest frame where it is a bitmap; or null, and into gpu the id, the size and the turn of one on the graphics processor. */
     Bitmap meglerFrame(int[] gpu) {
         synchronized (mLock) {
             if (!mCreated || mGL) return null;
-            if (mGpuId != 0 && mGpuAt != 0) { gpu[0] = mGpuId; gpu[1] = mGpuW; gpu[2] = mGpuH; return null; }
+            if (mGpuId != 0 && mGpuAt != 0) { gpu[0] = mGpuId; gpu[1] = mGpuW; gpu[2] = mGpuH; gpu[3] = mGpuTurn; return null; }
             return mHasFrame ? mFront : null;
         }
     }
     /** Whether the window has drawn the last frame posted as a bitmap (true when none waits). */
     public boolean meglerFrameDrawn() { synchronized (mLock) { return mDrawn || !mCreated; } }
+    /**
+     * The surface's frame, or its hole, and then the view's own drawing over it, as Android has them: SurfaceFlinger shows the
+     * surface, and draw() clears its place in the window before the view draws. It was drawn by onDraw, which an app's view may
+     * have for itself without asking for this one's: Cool Reader's page (ReaderView.ReaderSurface, whose onDraw draws the page
+     * on the surface with lockCanvas and no more) was never seen, the wooden table behind it alone (an iPad 2, 0.1.0.0-105).
+     * A surface over the window (setZOrderOnTop) is over what its view draws too, a background among it.
+     */
     @Override public void draw(Canvas c) {
+        final boolean over = mSubLayer > 0;
+        if (!over) meglerDrawSurface(c);
         super.draw(c);
+        if (over) meglerDrawSurface(c);
     }
-    @Override protected void onDraw(Canvas c) {
+    private void meglerDrawSurface(Canvas c) {
+        final int x = getScrollX(), y = getScrollY();
+        if (x != 0 || y != 0) c.translate(x, y);
+        meglerDrawFrame(c);
+        if (x != 0 || y != 0) c.translate(-x, -y);
+    }
+    private void meglerDrawFrame(Canvas c) {
         int gpu = mGpuId;
         if (gpu != 0 && mGpuAt != 0 && !mGLHole) {
-            int w = getWidth(), h = getHeight(), vw = mGpuW, vh = mGpuH;
+            int turn = mGpuTurn, all = c.save(), w = getWidth(), h = getHeight(), vw = mGpuW, vh = mGpuH;
+            if (turn != 0) {
+                megler.media.Turn.canvas(c, turn, w, h);
+                if (megler.media.Turn.aside(turn)) { int side = w; w = h; h = side; }
+            }
             if (mGpuScaling == android.media.MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING && vw > 0 && vh > 0) {
                 float sc = Math.max((float) w / vw, (float) h / vh), sw = vw * sc, sh = vh * sc;
                 int save = c.save();
@@ -278,6 +307,7 @@ public class SurfaceView extends View {
             } else {
                 c.meglerDrawTexture(gpu, 0, 0, w, h, 255);
             }
+            c.restoreToCount(all);
             synchronized (mLock) { mDrawn = true; }
             return;
         }

@@ -13,11 +13,15 @@
  *     the texture drawn the right way up and in R, G, B, A, then swapped. The app's window under it keeps what it had (the
  *     starting picture), and the child is hidden if the GPU's drawing is given up.
  *   - Drawn on the processor: draw_color, filled rectangles, round rectangles and ovals with no shader (the round ones
- *     smoothed at their edges), filled paths (stencil, then cover: either fill rule), bitmaps (a texture kept for each id
+ *     smoothed at their edges), the outlines of round ones (a ring: ring_native), paths filled or stroked with a colour (a mask
+ *     of how much of each pixel they cover, made once by raster.c and kept in the glyphs' atlas: path_mask; one too large for
+ *     that by the stencil, then a cover: either fill rule, its edges in steps), bitmaps (a texture kept for each id
  *     and version; the paint's alpha, filtering, and a colour filter of SRC_IN, Android's tint), text that is upright and
  *     filled with a colour (the masks gfx.c's FreeType makes, kept in an atlas), and layers (a texture each, put on at the
  *     restore by their alpha and blend mode: OpenGL's blending for Porter-Duff's, the others as SRC_OVER). A clip that is
- *     more than a rectangle of pixels (a path, a turned or cut-out rectangle) is the stencil's; the rectangle, the scissor's.
+ *     more than a rectangle of pixels (a path, a turned or cut-out rectangle) is the stencil's; the rectangle, the scissor's;
+ *     and an upright one with round corners -- a card's, a button's, a round picture's: most of them -- every program's own
+ *     (program, st_round): its edge smooth, no pass of the stencil, and the batch goes on where the clip is the same.
  *   - Drawings of a kind in a row are one draw (a batch): each vertex carries its colour and its shape; the glyphs' atlas
  *     on a texture unit of its own; an unturned drawing cut to the clip's rectangle here, so that the scissor stays the
  *     whole canvas. A batch ends at another kind, another bitmap, a clip more than a rectangle, a turned drawing, a layer.
@@ -34,14 +38,17 @@
  *     the picture's own pixels read back, and put in their place. `base`'s canvas over the same memory follows the
  *     canvas's saves, matrix and clips (a layer is a save and a clip to its bounds there: the layer itself is a texture),
  *     so that it draws as it would have.
- *   - A blurred layer (save_layer_blur) is a plain layer here: its blur is not done (said once).
+ *   - A blurred layer (save_layer_blur) is made small, blurred across and down, and put on large again (layer_blurred).
  *
  * One EGL context, current on the thread that draws the window (the render thread), and kept so: letting it go at every
  * present made the driver finish the frame's work there (20 to 50 ms a frame on the Leap). It is made, with the child window and the
  * programs, by a thread at the app's start (player_gpu_ahead), and taken up at the first present.
  */
 #include "player.h"
+#include "raster.h"
+#include "smooth.h"
 #include "video.h"
+#include "../../core/tests/mg_gfx_standin.h"
 bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, int32_t width, int32_t height, int32_t stride);   /* core/src/drivers/mg_java_media.c */
 
 #include <EGL/egl.h>
@@ -175,7 +182,10 @@ typedef struct gstate {
     float m[6];
     int clip[4];                             /* left, top, right, bottom, in pixels within the canvas */
     bool complex;                            /* the clip is more than that rectangle (a path, a cut, a turn): the stencil's */
-    int nclips;                              /* the clip operations in force (g_clips[0, nclips)) */
+    int nclips;                              /* the clip operations in force (g_clips[from, nclips)) */
+    int from;                                /* ... those before are of what a blurred layer is put on, and cut that */
+    bool rounded;                            /* the clip is less than all that by an upright rectangle with round corners too: */
+    float rc[8];                             /* ... its centre, half its size, and its corners' radii: bottom right, top right, bottom left, top left */
     int layer;                               /* the layer this save opened, -1 none */
     int target;                              /* what is drawn into: 0 the canvas's picture, n the layer n - 1 */
 } gstate;
@@ -184,8 +194,8 @@ typedef struct gstate {
  * A clip that is more than a rectangle of pixels is kept in the stencil: its top bit set where the clip lets a drawing
  * through (the low seven count a path's windings as it is filled). Each such clip (a path, a turned or cut-out rectangle)
  * is an operation of the canvas's: its triangles (a fan of each figure, in OpenGL's coordinates), its fill rule, and
- * whether it intersects or cuts out, with the box of pixels it was made in. The stencil holds the first g_clips_made of
- * them; a restore to fewer has it made again, from nothing, at the next drawing that needs it.
+ * whether it intersects or cuts out, with the box of pixels it was made in. The stencil holds those of them from
+ * g_clips_from up to g_clips_made; a restore to fewer has it made again, from nothing, at the next drawing that needs it.
  */
 typedef struct clipop {
     float *tri;
@@ -193,7 +203,7 @@ typedef struct clipop {
     int box[4];
 } clipop;
 static clipop *g_clips;
-static int g_nclips, g_clips_cap, g_clips_made = -1;
+static int g_nclips, g_clips_cap, g_clips_made = -1, g_clips_from;
 
 /*
  * A paint's colour filter as the programs k_fs_matrix and k_fs_filter take it (filter_of): a colour matrix (its four rows of
@@ -211,6 +221,8 @@ typedef struct glayer {
     int box[4];
     int alpha, blend;
     gfilter filter;                          /* what its pixels go through as it is put on (save_layer_paint) */
+    float sx, sy;                            /* its blur (save_layer_blur): the standard deviation in pixels, both ways; 0: none */
+    bool clamp;                              /* ... and what lies outside its box is the box's edge, not nothing */
 } glayer;
 
 #define MAX_LAYERS 12
@@ -244,9 +256,8 @@ static bool g_failed;                        /* the GPU's drawing given up for t
 static gcan *g_window;                       /* the canvas on the GPU */
 
 /* Programs: a colour; a bitmap (the paint's alpha); a tinted bitmap; a glyph; a round shape; the window's present. */
-static GLuint g_prog_color, g_prog_tex, g_prog_tint, g_prog_mask, g_prog_round, g_prog_present, g_prog_radial, g_prog_matrix, g_prog_filter;
+static GLuint g_prog_color, g_prog_tex, g_prog_tint, g_prog_mask, g_prog_round, g_prog_ring, g_prog_present, g_prog_radial, g_prog_matrix, g_prog_filter;
 static GLuint g_prog_video, g_prog_present_holes;   /* 0: the driver has no such texture, and videos are bitmaps */
-static GLint g_loc_matrix, g_loc_filter;
 #define PATCHES 16
 static GLuint g_patch[PATCHES];              /* what base drew, uploaded: a ring, each upload a new texture of its size */
 static int g_patch_at;
@@ -257,7 +268,7 @@ static size_t g_rows_cap;
 
 /* What the GPU did and what base did for it, said every 10 s. */
 static struct {
-    unsigned native, patched, kept, read_back, layers, bitmaps_made, bitmaps_gone, glyphs_made, frames, draws;
+    unsigned native, patched, kept, read_back, layers, bitmaps_made, bitmaps_gone, glyphs_made, masks_made, frames, draws;
     double base_ms, show_ms, swap_ms, gpu_ms, blit_ms;
 } g_said;
 static size_t g_bitmap_bytes;                /* of the bitmaps made textures (bitmap_tex) */
@@ -335,6 +346,24 @@ static struct {
     bool scissor, valid;
 } S;
 
+/* Each program as it is, and the same through a clip with round corners (g_round), with that clip as the program last had it. */
+typedef struct gprog {
+    GLuint plain, cut;
+    GLint u_c, u_r, u_f, cut_f;              /* the clip's place and radii; a filter's numbers in the one and in the other */
+    float rc[8];
+} gprog;
+static gprog g_progs[16];
+static int g_nprogs;
+static bool g_round_on, g_round_ok;          /* what is drawn goes through g_round; the programs for it are there */
+static float g_round[8];
+
+/* What is drawn from now on is cut to that rectangle with round corners (gstate.rc); NULL: is not. */
+static void st_round(const float *rc)
+{
+    g_round_on = rc != NULL;
+    if (rc) memcpy(g_round, rc, sizeof(g_round));
+}
+
 /* Nothing of it known: every setter calls the driver next time. */
 /*
  * The tiled pass over the window's picture: open while drawing into it, its region the frame's (the clip the window's
@@ -389,9 +418,26 @@ static void st_box(const int *box)
 
 static void st_prog(GLuint p)
 {
-    if (S.prog == p) return;
-    p_glUseProgram(p);
-    S.prog = p;
+    gprog *g = NULL;
+    int i;
+    for (i = 0; g_round_on && !g && i < g_nprogs; i++) if (g_progs[i].plain == p && g_progs[i].cut) g = &g_progs[i], p = g->cut;
+    if (S.prog != p) {
+        p_glUseProgram(p);
+        S.prog = p;
+    }
+    if (g && memcmp(g->rc, g_round, sizeof(g_round))) {
+        p_glUniform4fv(g->u_c, 1, g_round);
+        p_glUniform4fv(g->u_r, 1, g_round + 4);
+        memcpy(g->rc, g_round, sizeof(g_round));
+    }
+}
+
+/* Where a filter's numbers go in the program in use, which is `p` or the same through a round clip. */
+static GLint filter_at(GLuint p)
+{
+    int i;
+    for (i = 0; i < g_nprogs; i++) if (g_progs[i].plain == p) return S.prog == p ? g_progs[i].u_f : g_progs[i].cut_f;
+    return -1;
 }
 
 static void st_tex(GLuint t)
@@ -462,7 +508,7 @@ static void st_stencil(int mode)
  */
 #define VF 14
 enum { A_POS, A_UV, A_COLOR, A_EXTRA, A_SCALE, A_KIND };
-enum { K_COLOR = 0, K_BITMAP = 1, K_TINTED = 2, K_GLYPH = 3, K_ROUND = 4, K_RADIAL = 5, K_VIDEO = 6 };
+enum { K_COLOR = 0, K_BITMAP = 1, K_TINTED = 2, K_GLYPH = 3, K_ROUND = 4, K_RADIAL = 5, K_VIDEO = 6, K_RING = 7 };
 
 static const char *k_vs =
     "attribute vec2 a_pos; attribute vec2 a_uv; attribute vec4 a_color; attribute vec4 a_extra; attribute float a_scale; attribute float a_kind;\n"
@@ -498,6 +544,15 @@ static const char *k_fs_round =
     "  vec2 e = max(q, 0.0) / v_extra.zw;\n"
     "  float d = (length(e) - 1.0) * min(v_extra.z, v_extra.w);\n"
     "  gl_FragColor = v_color * clamp(0.5 - d * v_scale, 0.0, 1.0);\n"
+    "}\n";
+
+/* The outline of a round rectangle or a circle, in the same units: v_extra its half size, its corners' radius and half the line's width; by the distance from the line's middle. */
+static const char *k_fs_ring =
+    "precision highp float; varying vec2 v_uv; varying vec4 v_color; varying vec4 v_extra; varying float v_scale;\n"
+    "void main() {\n"
+    "  vec2 q = abs(v_uv) - v_extra.xy + v_extra.z;\n"
+    "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - v_extra.z;\n"
+    "  gl_FragColor = v_color * clamp(0.5 + (v_extra.w - abs(d)) * v_scale, 0.0, 1.0);\n"
     "}\n";
 
 /*
@@ -560,7 +615,7 @@ static GLuint shader(GLenum kind, const char *src)
     return s;
 }
 
-static GLuint program(const char *fs)
+static GLuint program_one(const char *fs)
 {
     static GLuint v;                         /* one for all of them */
     GLuint p, f = shader(GL_FRAGMENT_SHADER, fs);
@@ -586,22 +641,61 @@ static GLuint program(const char *fs)
     return p;
 }
 
+/*
+ * A program, and the same with what it draws cut to an upright rectangle with round corners (st_round): so much of each pixel left as its middle is within half a
+ * pixel of the edge. `keep`: it draws through clips.
+ */
+static GLuint program(const char *fs, bool keep)
+{
+    static const char *const cut =
+        "\nuniform highp vec4 u_c; uniform highp vec4 u_r;\n"
+        "void main() {\n"
+        "  paint();\n"
+        "  highp vec2 p = gl_FragCoord.xy - u_c.xy;\n"
+        "  highp vec2 s = p.x > 0.0 ? u_r.xy : u_r.zw;\n"
+        "  highp float r = p.y > 0.0 ? s.x : s.y;\n"
+        "  highp vec2 q = abs(p) - u_c.zw + r;\n"
+        "  gl_FragColor *= clamp(0.5 - (length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r), 0.0, 1.0);\n"
+        "}\n";
+    const GLuint plain = program_one(fs);
+    const char *at = strstr(fs, "void main()");
+    gprog *g;
+    char src[3000];
+    if (!plain || !keep || !at || g_nprogs == 16 || strlen(fs) + strlen(cut) + 16 > sizeof(src)) return plain;
+    g = &g_progs[g_nprogs++];
+    memset(g, 0, sizeof(*g));
+    g->plain = plain;
+    snprintf(src, sizeof(src), "%.*svoid paint()%s%s", (int)(at - fs), fs, at + 11, cut);
+    g->cut = program_one(src);
+    g->u_f = p_glGetUniformLocation(plain, "u_f");
+    if (!g->cut) {
+        g_round_ok = false;
+        return plain;
+    }
+    g->u_c = p_glGetUniformLocation(g->cut, "u_c");
+    g->u_r = p_glGetUniformLocation(g->cut, "u_r");
+    g->cut_f = p_glGetUniformLocation(g->cut, "u_f");
+    return plain;
+}
+
 static bool programs_make(void)
 {
-    g_prog_color = program(k_fs_color);
-    g_prog_tex = program(k_fs_tex);
-    g_prog_tint = program(k_fs_tint);
-    g_prog_mask = program(k_fs_mask);
-    g_prog_round = program(k_fs_round);
-    g_prog_present = program(k_fs_present);
-    g_prog_radial = program(k_fs_radial);
-    g_prog_matrix = program(k_fs_matrix);
-    g_prog_filter = program(k_fs_filter);
+    struct stat st;
+    g_nprogs = 0;
+    g_round_ok = stat("/accounts/1000/shared/misc/megler/flags/gfx-gpu-stencil-rounds", &st) != 0;
+    g_prog_color = program(k_fs_color, true);
+    g_prog_tex = program(k_fs_tex, true);
+    g_prog_tint = program(k_fs_tint, true);
+    g_prog_mask = program(k_fs_mask, true);
+    g_prog_round = program(k_fs_round, true);
+    g_prog_ring = program(k_fs_ring, true);
+    g_prog_present = program(k_fs_present, false);
+    g_prog_radial = program(k_fs_radial, true);
+    g_prog_matrix = program(k_fs_matrix, true);
+    g_prog_filter = program(k_fs_filter, true);
     p_glEGLImageTargetTexture2DOES = (void (*)(GLenum, GLeglImageOES))player_egl_resolve("glEGLImageTargetTexture2DOES");
-    if (p_glEGLImageTargetTexture2DOES && (g_prog_present_holes = program(k_fs_present_holes))) g_prog_video = program(k_fs_video);
-    if (g_prog_matrix) g_loc_matrix = p_glGetUniformLocation(g_prog_matrix, "u_f");
-    if (g_prog_filter) g_loc_filter = p_glGetUniformLocation(g_prog_filter, "u_f");
-    return g_prog_color && g_prog_tex && g_prog_tint && g_prog_mask && g_prog_round && g_prog_present && g_prog_radial && g_prog_matrix && g_prog_filter;
+    if (p_glEGLImageTargetTexture2DOES && (g_prog_present_holes = program(k_fs_present_holes, false))) g_prog_video = program(k_fs_video, true);
+    return g_prog_color && g_prog_tex && g_prog_tint && g_prog_mask && g_prog_round && g_prog_ring && g_prog_present && g_prog_radial && g_prog_matrix && g_prog_filter;
 }
 
 /* ------------------------------------------------------------------------------------------------------- batches */
@@ -614,6 +708,8 @@ static struct {
     GLuint fbo, prog, tex;
     int w, h, blend, stencil;
     int box[4];
+    bool rounded;
+    float rc[8];
 } K;
 static float *g_bv;
 static int g_bn, g_bcap;
@@ -625,6 +721,7 @@ static void batch_flush(void)
     st_box(K.box);
     st_blend(K.blend);
     st_stencil(K.stencil);
+    st_round(K.rounded ? K.rc : NULL);
     st_prog(K.prog);
     if (K.prog == g_prog_video && K.prog) {
         /* (Bound each time, whatever is: a picture written into the same buffer since is seen by the driver only then.) */
@@ -963,6 +1060,7 @@ static void bind(gcan *c, const int *box)
     st_fbo(target_of(c)->fbo, c->w, c->h);
     st_box(box);
     st_stencil(0);
+    st_round(NULL);
 }
 
 /* A canvas point to OpenGL's: x and y in [-1, 1], row 0 at y -1 (the memory's order). */
@@ -1085,7 +1183,7 @@ static void draw_filtered(GLuint tex, const float *pos, const float *uv, float a
     const bool matrix = f->kind == FILTER_MATRIX;
     float col[4] = { 1, 1, 1, alpha };
     st_prog(matrix ? g_prog_matrix : g_prog_filter);
-    p_glUniform4fv(matrix ? g_loc_matrix : g_loc_filter, matrix ? 5 : 2, f->v);
+    p_glUniform4fv(filter_at(matrix ? g_prog_matrix : g_prog_filter), matrix ? 5 : 2, f->v);
     st_tex(tex);
     direct_attribs(pos, uv, col, K_BITMAP);
     step_begin();
@@ -1149,13 +1247,6 @@ static void box_whole(gcan *c, float l, float t, float r, float b, float pad, in
     box[3] = y1 + pad > 1e6f ? 1000000 : (int)ceilf(y1 + pad);
 }
 
-/* The same within the clip. */
-static void box_of(gcan *c, float l, float t, float r, float b, float pad, int *box)
-{
-    box_whole(c, l, t, r, b, pad, box);
-    box_and(box, top(c)->clip);
-}
-
 /*
  * What base draws for the GPU, kept. It is mostly the same from frame to frame -- over TikTok's videos four texts with their
  * shadows, two paths with a gradient and an outline: 5.3 ms of base's drawing a frame on the Leap and seven textures put into
@@ -1188,6 +1279,8 @@ static unsigned g_asked_at;
 static bool rect_cut(gcan *c, GLuint tex, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, const float *col,
                      const float *ex, float sc);
 static bool native_ok(gcan *c);
+static void clip_make(gcan *c);
+static void round_solid(gcan *c);
 
 static uint64_t mix(uint64_t h, const void *data, size_t n)
 {
@@ -1375,7 +1468,12 @@ static void patch_end(gcan *c, const int *box, bool over, GLuint kept)
     s[1] = 0;
     s[2] = (float)w;
     s[3] = (float)h;
+    /* (Base cuts it to the clip's box; what is cut off that by a shape is the stencil's.) */
+    if (!over) round_solid(c);
+    if (top(c)->complex) clip_make(c);
     bind(c, box);
+    if (top(c)->complex) st_stencil(1);
+    if (top(c)->rounded) st_round(top(c)->rc);
     st_blend(over ? 1 : 0);
     draw_tex_box(c, tex, w, h, s, box, 1.0f, NULL);
     g_said.patched++;
@@ -1393,11 +1491,11 @@ static void said_maybe(void)
     if (now - g_said_at < 10000000) return;
     player_log("gpu: 10 s: %u frames, %.1f ms showing each (%.1f of it the swap; waited for: the frame's drawing %.1f, the window's %.1f); "
                "%u drawn on the GPU in %u draws, %u by base laid on "
-               "(%u of them read back first, %.1f ms of base's drawing), %u of base's as they were kept (%.1f MB); %u layers; %u bitmaps and %u glyphs made textures, %u bitmaps' let go "
+               "(%u of them read back first, %.1f ms of base's drawing), %u of base's as they were kept (%.1f MB); %u layers; %u bitmaps, %u glyphs and %u shapes made textures, %u bitmaps' let go "
                "(%.0f MB of them now)",
                g_said.frames, g_said.frames ? g_said.show_ms / g_said.frames : 0, g_said.frames ? g_said.swap_ms / g_said.frames : 0,
                g_said.frames ? g_said.gpu_ms / g_said.frames : 0, g_said.frames ? g_said.blit_ms / g_said.frames : 0, g_said.native,
-               g_said.draws, g_said.patched, g_said.read_back, g_said.base_ms, g_said.kept, (double)g_kept_bytes / 1048576, g_said.layers, g_said.bitmaps_made, g_said.glyphs_made,
+               g_said.draws, g_said.patched, g_said.read_back, g_said.base_ms, g_said.kept, (double)g_kept_bytes / 1048576, g_said.layers, g_said.bitmaps_made, g_said.glyphs_made, g_said.masks_made,
                g_said.bitmaps_gone, (double)g_bitmap_bytes / 1048576);
     {
         char line[900];
@@ -1437,6 +1535,8 @@ static bool to_gpu(gcan *c)
     g->st[0].clip[3] = c->h;
     g->st[0].layer = -1;
     upload(c, g->pic.tex, all, 0, 0);
+    /* (Base follows the canvas's clips by their boxes: their shapes are the stencil's, base's own parts among what it cuts.) */
+    mg_gfx_standin_box_clips(c->soft);
     g_tile_fbo = g->pic.fbo;
     g_frame_new = true;
     while (g_nclips > 0) free(g_clips[--g_nclips].tri);
@@ -1640,9 +1740,9 @@ static void clip_make(gcan *c)
 {
     gstate *s = top(c);
     int i, from;
-    if (g_clips_made == s->nclips) return;
+    if (g_clips_made == s->nclips && g_clips_from == s->from) return;
     batch_flush();
-    if (g_clips_made < 0 || g_clips_made > s->nclips) {
+    if (g_clips_made < 0 || g_clips_made > s->nclips || g_clips_from != s->from) {
         /* From nothing: the top bit everywhere (everything let through), the windings none. */
         st_fbo(target_of(c)->fbo, c->w, c->h);
         p_glDisable(GL_SCISSOR_TEST);
@@ -1652,12 +1752,108 @@ static void clip_make(gcan *c)
         p_glClear(GL_STENCIL_BUFFER_BIT);
         step_end(P_CLEAR);
         st_forget();
-        from = 0;
+        from = g_clips_from = s->from;
     } else {
         from = g_clips_made;
     }
     for (i = from; i < s->nclips; i++) clip_apply(c, &g_clips[i]);
     g_clips_made = s->nclips;
+}
+
+static void clip_add(gcan *c, const float *path, int count, int fill, int op);
+
+/*
+ * An upright rectangle with round corners (or none) that the path is, through the matrix: its centre, half its size and its corners' radii, in pixels (gstate.rc).
+ * Told by its points: straight lines along the edges of their box, and at each corner a quarter of a circle as a cubic. False for any other path.
+ */
+static bool round_of(const float *path, int count, const float *m, float *rc)
+{
+    float l = 1e30f, t = 1e30f, r = -1e30f, b = -1e30f, x = 0, y = 0, radius[2][2] = { { 0, 0 }, { 0, 0 } }, near_;
+    int i, pass, lines = 0, curves = 0;
+    if (m[1] != 0 || m[3] != 0 || !(m[0] > 0) || !(m[4] > 0) || fabsf(m[0] - m[4]) > 0.001f * m[0] || count < 13 || count > 60 || path[0] != MEGLER_GFX_PATH_MOVE) return false;
+    for (pass = 0; pass < 2; pass++) {
+        near_ = pass ? 0.002f * ((r - l) + (b - t)) : 0;
+        if (pass && (!(r > l) || !(b > t))) return false;
+        for (i = 0; i < count;) {
+            const int verb = (int)path[i++], need = verb == MEGLER_GFX_PATH_CUBIC ? 6 : verb == MEGLER_GFX_PATH_CLOSE ? 0 : 2;
+            const float *p = path + i;
+            float nx, ny;
+            if (verb == MEGLER_GFX_PATH_QUAD || verb < 0 || verb > 4 || i + need > count || (verb == MEGLER_GFX_PATH_MOVE && i > 1) || (verb == MEGLER_GFX_PATH_CLOSE && i != count)) return false;
+            i += need;
+            if (!need) continue;
+            nx = p[need - 2], ny = p[need - 1];
+            if (!pass) {
+                if (nx < l) l = nx;
+                if (nx > r) r = nx;
+                if (ny < t) t = ny;
+                if (ny > b) b = ny;
+                continue;
+            }
+            if (verb == MEGLER_GFX_PATH_LINE) {
+                /* (Along an edge.) */
+                if (!((fabsf(nx - x) <= near_ && (fabsf(nx - l) <= near_ || fabsf(nx - r) <= near_)) || (fabsf(ny - y) <= near_ && (fabsf(ny - t) <= near_ || fabsf(ny - b) <= near_)))) return false;
+                lines++;
+            } else if (verb == MEGLER_GFX_PATH_CUBIC && (fabsf(nx - x) > near_ || fabsf(ny - y) > near_)) {
+                /* (From one edge to the next: the corner is where the two meet.) */
+                const bool from_side = fabsf(x - l) <= near_ || fabsf(x - r) <= near_, to_flat = fabsf(ny - t) <= near_ || fabsf(ny - b) <= near_;
+                const bool side_first = from_side && to_flat && !((fabsf(y - t) <= near_ || fabsf(y - b) <= near_) && (fabsf(nx - l) <= near_ || fabsf(nx - r) <= near_) && fabsf(p[0] - x) > near_);
+                const float cx = side_first ? x : nx, cy = side_first ? ny : y, rx = fabsf(side_first ? nx - cx : x - cx), ry = fabsf(side_first ? y - cy : ny - cy);
+                const int right = fabsf(cx - r) <= near_, low = fabsf(cy - b) <= near_;
+                if ((!right && fabsf(cx - l) > near_) || (!low && fabsf(cy - t) > near_)) return false;
+                if (fabsf(rx - ry) > 0.05f * (rx + ry) + near_) return false;
+                if (fabsf(p[0] - (x + (cx - x) * 0.5523f)) > 0.03f * rx + near_ || fabsf(p[1] - (y + (cy - y) * 0.5523f)) > 0.03f * ry + near_ ||
+                    fabsf(p[2] - (nx + (cx - nx) * 0.5523f)) > 0.03f * rx + near_ || fabsf(p[3] - (ny + (cy - ny) * 0.5523f)) > 0.03f * ry + near_) return false;
+                if (radius[right][low] > 0) return false;
+                radius[right][low] = (rx + ry) / 2;
+                curves++;
+            }
+            x = nx, y = ny;
+        }
+    }
+    if (curves > 4 || lines > 5 || (!curves && lines < 3)) return false;
+    rc[0] = m[0] * (l + r) / 2 + m[2], rc[1] = m[4] * (t + b) / 2 + m[5], rc[2] = m[0] * (r - l) / 2, rc[3] = m[4] * (b - t) / 2;
+    rc[4] = m[0] * radius[1][1], rc[5] = m[0] * radius[1][0], rc[6] = m[0] * radius[0][1], rc[7] = m[0] * radius[0][0];
+    return true;
+}
+
+/* The state's clip with round corners as the stencil's, for what the programs' own does not do: a drawing that is not laid over what is there. */
+static void round_solid(gcan *c)
+{
+    gstate *s = top(c);
+    const float *q = s->rc, l = q[0] - q[2], t = q[1] - q[3], r = q[0] + q[2], b = q[1] + q[3], keep[6] = { s->m[0], s->m[1], s->m[2], s->m[3], s->m[4], s->m[5] };
+    static const float same[6] = { 1, 0, 0, 0, 1, 0 };
+    const float k = 0.4477153f, br = q[4], tr = q[5], bl = q[6], tl = q[7];
+    const float path[] = { MEGLER_GFX_PATH_MOVE, l + tl, t, MEGLER_GFX_PATH_LINE, r - tr, t, MEGLER_GFX_PATH_CUBIC, r - tr * k, t, r, t + tr * k, r, t + tr,
+                           MEGLER_GFX_PATH_LINE, r, b - br, MEGLER_GFX_PATH_CUBIC, r, b - br * k, r - br * k, b, r - br, b, MEGLER_GFX_PATH_LINE, l + bl, b,
+                           MEGLER_GFX_PATH_CUBIC, l + bl * k, b, l, b - bl * k, l, b - bl, MEGLER_GFX_PATH_LINE, l, t + tl, MEGLER_GFX_PATH_CUBIC, l, t + tl * k, l + tl * k, t, l + tl, t,
+                           MEGLER_GFX_PATH_CLOSE };
+    if (!s->rounded) return;
+    s->rounded = false;
+    memcpy(s->m, same, sizeof(same));
+    clip_add(c, path, (int)(sizeof(path) / sizeof(path[0])), MEGLER_GFX_WINDING, MEGLER_GFX_CLIP_INTERSECT);
+    memcpy(s->m, keep, sizeof(keep));
+}
+
+/* A clip by an upright rectangle with round corners or none kept as the state's own, for the programs; false: the stencil's to do. */
+static bool round_clip(gcan *c, const float *path, int count)
+{
+    gstate *s = top(c);
+    float rc[8];
+    if (!g_round_ok || !round_of(path, count, s->m, rc)) return false;
+    if (rc[4] + rc[5] + rc[6] + rc[7] < 0.5f) {
+        int box[4];
+        box[0] = (int)ceilf(rc[0] - rc[2] - 0.5f), box[1] = (int)ceilf(rc[1] - rc[3] - 0.5f), box[2] = (int)ceilf(rc[0] + rc[2] - 0.5f), box[3] = (int)ceilf(rc[1] + rc[3] - 0.5f);
+        box_and(s->clip, box);
+        if (s->clip[2] < s->clip[0]) s->clip[2] = s->clip[0];
+        if (s->clip[3] < s->clip[1]) s->clip[3] = s->clip[1];
+        return true;
+    }
+    if (s->rounded && !memcmp(s->rc, rc, sizeof(rc))) return true;
+    /* (One within another: the inner one, whose edge is seen, is the programs'.) */
+    if (s->rounded) round_solid(c);
+    s->rounded = true;
+    memcpy(s->rc, rc, sizeof(rc));
+    return true;
 }
 
 /* A clip operation of the canvas's: its triangles kept, the state's clip more than a rectangle from now on. */
@@ -1728,6 +1924,7 @@ static bool path_native(gcan *c, const float *path, int count, int fill, const m
     }
     if (s->complex) clip_make(c);
     bind(c, box);
+    if (s->rounded) st_round(s->rc);
     st_blend(0);
     stencil_count(&t, fill);
     premul(paint->color, col);
@@ -1760,10 +1957,11 @@ static float *room_box(gcan *c, GLuint prog, GLuint tex, int blend, int n, bool 
     GLuint fbo = target_of(c)->fbo;
     int stencil = s->complex ? 1 : 0, whole[4] = { 0, 0, c->w, c->h };
     const int *box = scissored || stencil ? s->clip : whole;
-    if (stencil && g_clips_made != s->nclips) clip_make(c);
+    if (stencil) clip_make(c);
     /* (No texture asked: the batch's own stays, a colour or a glyph needing none.) */
     if (!tex && g_bn && K.prog != g_prog_video) tex = K.tex;
-    if (g_bn && (K.fbo != fbo || K.prog != prog || K.tex != tex || K.blend != blend || K.stencil != stencil || memcmp(K.box, box, sizeof(K.box))))
+    if (g_bn && (K.fbo != fbo || K.prog != prog || K.tex != tex || K.blend != blend || K.stencil != stencil || memcmp(K.box, box, sizeof(K.box)) ||
+                 K.rounded != s->rounded || (s->rounded && memcmp(K.rc, s->rc, sizeof(K.rc)))))
         batch_flush();
     K.fbo = fbo;
     K.prog = prog;
@@ -1773,6 +1971,8 @@ static float *room_box(gcan *c, GLuint prog, GLuint tex, int blend, int n, bool 
     K.w = c->w;
     K.h = c->h;
     memcpy(K.box, box, sizeof(K.box));
+    K.rounded = s->rounded;
+    if (s->rounded) memcpy(K.rc, s->rc, sizeof(K.rc));
     if (g_bn + n > g_bcap) {
         int cap = (g_bn + n) * 2 + 1024;
         float *v = (float *)realloc(g_bv, sizeof(float) * VF * (size_t)cap);
@@ -1810,7 +2010,7 @@ static bool rect_cut(gcan *c, GLuint tex, float x0, float y0, float x1, float y1
     if (y0 < cy0) v0 += (v1 - v0) * (cy0 - y0) / (y1 - y0), y0 = cy0;
     if (y1 > cy1) v1 -= (v1 - v0) * (y1 - cy1) / (y1 - y0), y1 = cy1;
     {
-        GLuint prog = g_kind == K_BITMAP ? g_prog_tex : g_kind == K_TINTED ? g_prog_tint : g_kind == K_GLYPH ? g_prog_mask : g_kind == K_ROUND ? g_prog_round : g_kind == K_RADIAL ? g_prog_radial : g_kind == K_VIDEO ? g_prog_video : g_prog_color;
+        GLuint prog = g_kind == K_BITMAP ? g_prog_tex : g_kind == K_TINTED ? g_prog_tint : g_kind == K_GLYPH ? g_prog_mask : g_kind == K_ROUND ? g_prog_round : g_kind == K_RING ? g_prog_ring : g_kind == K_RADIAL ? g_prog_radial : g_kind == K_VIDEO ? g_prog_video : g_prog_color;
         if (!(v = room_box(c, prog, tex, 1, 6, false))) return false;
     }
     to_gl(c, x0, y0, pos);
@@ -1827,6 +2027,13 @@ static bool plain_fill(const megler_gfx_paint *p, void *shader)
 {
     return !shader && p->style == MEGLER_GFX_FILL && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
 }
+
+/* The same but for its style: a line's too, smooth. */
+static bool plain_smooth(const megler_gfx_paint *p, void *shader)
+{
+    return !shader && (p->flags & MEGLER_GFX_ANTI_ALIAS) && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
+}
+static bool path_mask(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint);
 
 /* Why a call is base's: the first reason that holds. */
 static const char *reason(gcan *c, const megler_gfx_paint *p, void *shader, const char *what, char *buf, size_t cap)
@@ -1912,6 +2119,56 @@ static void round_native(gcan *c, float l, float t, float r, float b, float rx, 
 }
 
 /*
+ * The outline of a round rectangle whose corners are quarters of a circle, or of a circle, in a colour: by its distance from the line's middle, on the four
+ * strips it lies in where there is something to be left out between them (a card's outline over the screen: nearly all of its box). False: not such a one.
+ */
+static bool ring_native(gcan *c, float l, float t, float r, float b, float rx, float ry, const megler_gfx_paint *paint)
+{
+    gstate *s = top(c);
+    const float *m = s->m, hw = (r - l) / 2, hh = (b - t) / 2, scale = sqrtf(fabsf(m[0] * m[4] - m[1] * m[3])), wide = sqrtf(m[0] * m[0] + m[3] * m[3]);
+    float col[4], ex[4], half, out, in, px, box[4][4];
+    int i, k, n = 1;
+    if (rx > hw) rx = hw;
+    if (ry > hh) ry = hh;
+    if (!(scale > 1e-6f) || fabsf(wide - scale) > 0.001f * scale || fabsf(rx - ry) > 0.02f * (rx + ry) || !(rx * scale > 0.5f)) return false;
+    px = 1.0f / scale;
+    half = paint->stroke_width > 0 ? paint->stroke_width / 2 : px / 2;
+    premul(paint->color, col);
+    if (half * scale < 0.5f) {
+        /* (Less than a pixel wide: a pixel's line, so much fainter.) */
+        for (i = 0; i < 4; i++) col[i] *= half * scale * 2;
+        half = px / 2;
+    }
+    out = half + px;
+    in = (rx > out ? rx : out) + px;
+    ex[0] = hw, ex[1] = hh, ex[2] = rx, ex[3] = half;
+    box[0][0] = -hw - out, box[0][1] = -hh - out, box[0][2] = hw + out, box[0][3] = hh + out;
+    if ((hw - in) * scale > 6 && (hh - out - px) * scale > 6 && (hh - in) * scale > 2) {
+        const float top_ = -(hh - in), side = hw - out - px;
+        n = 4;
+        box[1][0] = box[0][0], box[1][1] = -top_, box[1][2] = box[0][2], box[1][3] = box[0][3];
+        box[2][0] = box[0][0], box[2][1] = top_, box[2][2] = -side, box[2][3] = -top_;
+        box[3][0] = side, box[3][1] = top_, box[3][2] = box[0][2], box[3][3] = -top_;
+        box[0][3] = top_;
+    }
+    g_kind = K_RING;
+    g_said.native++;
+    for (i = 0; i < n; i++) {
+        const float *q = box[i], x0 = l + hw + q[0], y0 = t + hh + q[1], x1 = l + hw + q[2], y1 = t + hh + q[3];
+        if (m[1] == 0 && m[3] == 0) {
+            rect_cut(c, 0, m[0] * x0 + m[2], m[4] * y0 + m[5], m[0] * x1 + m[2], m[4] * y1 + m[5], q[0], q[1], q[2], q[3], col, ex, scale);
+        } else {
+            float pos[8], uv[8], *v = room(c, g_prog_ring, 0, 1, 6);
+            if (!v) return true;
+            quad_mapped(c, m, x0, y0, x1, y1, pos);
+            for (k = 0; k < 4; k++) uv[2 * k] = q[k & 1 ? 2 : 0], uv[2 * k + 1] = q[k & 2 ? 3 : 1];
+            quad_vtx(v, pos, uv, col, ex, scale);
+        }
+    }
+    return true;
+}
+
+/*
  * Gradients (shaders.c's) on the GPU: a rectangle filled with a linear or a radial one that clamps, its table a texture
  * of 256 x 1 kept by the gradient's serial. A linear one's t is the same function of the canvas's x and y everywhere (the
  * matrices are affine), so the vertices carry it and the bitmaps' program draws it; a radial one's point from its centre
@@ -1959,8 +2216,42 @@ static GLuint grad_tex(const player_gradient *pg)
     return g_grads[slot].tex;
 }
 
-/* A gradient's paint the GPU draws: ours, linear or radial, clamped, filled, SRC_OVER, no filter, no shadow. */
-static bool grad_fill(const megler_gfx_paint *p, void *shader, player_gradient *pg)
+/* The rectangle through the matrix: its corners' own where that turns it. */
+static void rect_mapped(const float *m, float l, float t, float r, float b, float *out)
+{
+    const float x[4] = { l, r, l, r }, y[4] = { t, t, b, b };
+    int i;
+    out[0] = out[1] = 1e6f;
+    out[2] = out[3] = -1e6f;
+    for (i = 0; i < 4; i++) {
+        const float px = m[0] * x[i] + m[1] * y[i] + m[2], py = m[3] * x[i] + m[4] * y[i] + m[5];
+        out[0] = fminf(out[0], px), out[1] = fminf(out[1], py), out[2] = fmaxf(out[2], px), out[3] = fmaxf(out[3], py);
+    }
+    out[0] = fmaxf(out[0], -1e6f), out[1] = fmaxf(out[1], -1e6f), out[2] = fminf(out[2], 1e6f), out[3] = fminf(out[3], 1e6f);
+}
+
+/* The pixels a rectangle to draw in is: each edge at ceil(x - 0.5), as the stand-in has it (pixel_box). */
+static void box_exact(const float *m, float l, float t, float r, float b, int *box)
+{
+    float f[4];
+    int i;
+    rect_mapped(m, l, t, r, b, f);
+    for (i = 0; i < 4; i++) box[i] = (int)ceilf(f[i] - 0.5f);
+}
+
+/* The pixels a shape within it touches, no more: a layer's box is cut to that, and what is blurred begins at it. */
+static void box_touched(const float *m, float l, float t, float r, float b, int *box)
+{
+    float f[4];
+    rect_mapped(m, l, t, r, b, f);
+    box[0] = (int)floorf(f[0] + 0.004f);
+    box[1] = (int)floorf(f[1] + 0.004f);
+    box[2] = (int)ceilf(f[2] - 0.004f);
+    box[3] = (int)ceilf(f[3] - 0.004f);
+}
+
+/* A gradient the GPU has a program for: ours, linear or radial, clamped. */
+static bool grad_ours(void *shader, player_gradient *pg)
 {
     if (!shader || !player_shader_gradient(shader, pg)) return false;
     if (pg->tile != MEGLER_GFX_TILE_CLAMP) return false;
@@ -1969,7 +2260,13 @@ static bool grad_fill(const megler_gfx_paint *p, void *shader, player_gradient *
     } else if (pg->kind != PLAYER_GRADIENT_RADIAL || !(pg->c > 0)) {
         return false;
     }
-    return p->style == MEGLER_GFX_FILL && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
+    return true;
+}
+
+/* A paint that fills with it and does nothing else: SRC_OVER, no filter, no shadow. */
+static bool grad_fill(const megler_gfx_paint *p, void *shader, player_gradient *pg)
+{
+    return grad_ours(shader, pg) && p->style == MEGLER_GFX_FILL && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
 }
 
 /* The gradient's uv at a point of the drawing's coordinates. */
@@ -2021,6 +2318,55 @@ static bool grad_native(gcan *c, float l, float t, float r, float b, const megle
     }
     if (!(v = room(c, g_kind == K_RADIAL ? g_prog_radial : g_prog_tex, tex, 1, 6))) return false;
     quad_vtx(v, pos, uv, col, NULL, 1);
+    return true;
+}
+
+/*
+ * A rectangle filled with a colour or a gradient by one of the blend modes OpenGL has (blend_funcs), alone: the edge of a list that fades (a gradient put on a layer by DST_OUT or
+ * DST_IN), a hole cut out (CLEAR). base drew them, over the pixels read back from the GPU first, a wait for all it was given: 150 in ten seconds of Reddit's feed. False: not such a one.
+ */
+static bool rect_blended(gcan *c, float l, float t, float r, float b, const megler_gfx_paint *p, void *shader)
+{
+    static const float none[8] = { 0 };
+    gstate *s = top(c);
+    const float *m = s->m;
+    player_gradient pg;
+    GLenum bs, bd;
+    float pos[8], uv[8], col[4] = { 1, 1, 1, 1 };
+    GLuint tex = 0;
+    int box[4], i;
+    if (p->style != MEGLER_GFX_FILL || p->blend == MEGLER_GFX_BLEND_SRC_OVER || p->filter_mode >= 0 || p->filter_matrix || p->shadow_radius > 0 || m[1] != 0 || m[3] != 0 ||
+        !(m[0] != 0 && m[4] != 0) || !blend_funcs(p->blend, &bs, &bd) || (shader && !grad_ours(shader, &pg)))
+        return false;
+    box_exact(m, l, t, r, b, box);
+    for (i = 0; i < 4; i++) {
+        const float X = (float)box[i & 1 ? 2 : 0], Y = (float)box[i & 2 ? 3 : 1];
+        to_gl(c, X, Y, pos + 2 * i);
+        if (shader) grad_uv(&pg, (X - m[2]) / m[0], (Y - m[5]) / m[4], uv + 2 * i);
+    }
+    box_and(box, s->clip);
+    if (box[2] <= box[0] || box[3] <= box[1]) return true;
+    if (shader && !(tex = grad_tex(&pg))) return false;
+    /* (A clip's soft corners would be a colour laid on in part, which only SRC_OVER takes for that: the stencil's, then.) */
+    round_solid(c);
+    if (s->complex) clip_make(c);
+    bind(c, box);
+    if (s->complex) st_stencil(1);
+    st_blend(2 + p->blend);
+    if (shader) {
+        col[3] = (float)((p->color >> 24) & 255) / 255.0f;
+        st_prog(pg.kind == PLAYER_GRADIENT_RADIAL ? g_prog_radial : g_prog_tex);
+        st_tex(tex);
+    } else {
+        premul(p->color, col);
+        st_prog(g_prog_color);
+    }
+    direct_attribs(pos, shader ? uv : none, col, shader ? K_BITMAP : K_COLOR);
+    step_begin();
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    step_end(P_BATCH);
+    g_said.draws++;
+    g_said.native++;
     return true;
 }
 
@@ -2136,40 +2482,53 @@ static void MEGLER_CB w_save(void *user, void *canvas)
     }
 }
 
-static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int blend)
+/*
+ * `reach`: how many pixels round what is seen of it the layer has to hold too, for it is blurred before the clip cuts it (megler.h, save_layer_blur): a part of the screen drawn again
+ * is the whole's part then, and shows no seam where it ends. The clip is that much wider in the layer, and a box; what it is, w_restore puts the layer on through.
+ */
+static void layer_open(void *user, gcan *c, const float *bounds, int alpha, int blend, int reach)
 {
     gpu_canvas *g = c->g;
     gstate *s;
     glayer *l;
     int box[4];
-    /* base's canvas: a save and a clip to the bounds, the layer itself the GPU's. */
+    bool fits;
+    /* base's canvas: a save and a clip to the bounds, the layer itself the GPU's. (Without a layer, base draws at once what is drawn from here on: its clip stays what it is then.) */
     B.save(user, c->soft);
+    fits = !g->lost && g->depth + 1 < MAX_DEPTH && g->nlayers < MAX_LAYERS && gpu_ready(c) && (g->layers[g->nlayers].t.fbo || target_make(&g->layers[g->nlayers].t, c->w, c->h));
+    if (fits && reach > 0) mg_gfx_standin_widen(c->soft, reach);
     if (bounds) B.clip_rect(user, c->soft, bounds[0], bounds[1], bounds[2], bounds[3], MEGLER_GFX_CLIP_INTERSECT);
-    if (g->lost || g->depth + 1 >= MAX_DEPTH || g->nlayers >= MAX_LAYERS || !gpu_ready(c)) {
+    if (!fits) {
         g->lost++;
         return;
     }
     g->st[g->depth + 1] = g->st[g->depth];
     g->depth++;
     s = &g->st[g->depth];
+    if (reach > 0) {
+        if (s->clip[2] > s->clip[0] && s->clip[3] > s->clip[1]) {
+            const int whole[4] = { 0, 0, c->w, c->h };
+            s->clip[0] -= reach, s->clip[1] -= reach, s->clip[2] += reach, s->clip[3] += reach;
+            box_and(s->clip, whole);
+        }
+        s->complex = false;
+        s->from = s->nclips;
+    }
     if (bounds) {
-        box_of(c, bounds[0], bounds[1], bounds[2], bounds[3], 0, box);
+        box_exact(s->m, bounds[0], bounds[1], bounds[2], bounds[3], box);
         box_and(s->clip, box);
     }
     if (s->clip[2] < s->clip[0]) s->clip[2] = s->clip[0];
     if (s->clip[3] < s->clip[1]) s->clip[3] = s->clip[1];
     l = &g->layers[g->nlayers];
-    if (!l->t.fbo && !target_make(&l->t, c->w, c->h)) {
-        g->depth--;
-        g->lost++;
-        return;
-    }
     memcpy(l->box, s->clip, sizeof(l->box));
     l->alpha = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
     l->blend = blend;
     l->filter.kind = FILTER_NONE;
+    l->sx = l->sy = 0;
     s->layer = g->nlayers;
     s->target = ++g->nlayers;
+    s->rounded = false;                      /* (What is drawn into it is cut as it is put on, once.) */
     /* Transparent to begin with, in its box. */
     if (l->box[2] > l->box[0] && l->box[3] > l->box[1]) {
         bind(c, l->box);
@@ -2188,7 +2547,7 @@ static void MEGLER_CB w_save_layer(void *user, void *canvas, const float *bounds
         B.save_layer(user, c->soft, bounds, alpha, blend);
         return;
     }
-    layer_open(user, c, bounds, alpha, blend);
+    layer_open(user, c, bounds, alpha, blend, 0);
 }
 
 /* A layer put on through the paint's colour filter (a whole screen shown in grey): kept with the layer until its restore. */
@@ -2201,7 +2560,7 @@ static void MEGLER_CB w_save_layer_paint(void *user, void *canvas, const float *
         return;
     }
     lost = c->g->lost;
-    layer_open(user, c, bounds, (int)(paint->color >> 24), paint->blend);
+    layer_open(user, c, bounds, (int)(paint->color >> 24), paint->blend, 0);
     if (c->g->lost == lost && top(c)->layer >= 0 && !filter_of(paint, &c->g->layers[top(c)->layer].filter)) {
         static bool said;
         if (!said) player_log("gpu: a layer's colour filter by the blend mode %d is left out", paint->filter_mode);
@@ -2212,17 +2571,231 @@ static void MEGLER_CB w_save_layer_paint(void *user, void *canvas, const float *
 static void MEGLER_CB w_save_layer_blur(void *user, void *canvas, const float *bounds, int alpha, float rx, float ry, bool clamp)
 {
     gcan *c = C;
-    static bool said;
+    const float *m;
+    float scale, sx, sy;
+    int lost;
     if (!c->g) {
         if (B.save_layer_blur) B.save_layer_blur(user, c->soft, bounds, alpha, rx, ry, clamp);
         else B.save_layer(user, c->soft, bounds, alpha, MEGLER_GFX_BLEND_SRC_OVER);
         return;
     }
-    if (!said) {
-        said = true;
-        player_log("gpu: a blurred layer is drawn without its blur on the GPU");
+    lost = c->g->lost;
+    m = top(c)->m;
+    scale = sqrtf(fabsf(m[0] * m[4] - m[1] * m[3]));
+    if (!(scale > 0)) scale = 1;
+    /* (Android's radius to a standard deviation as Skia has it: megler.h.) */
+    sx = rx > 0 && rx < 1e6f ? fminf((0.57735f * rx + 0.5f) * scale, 250) : 0;
+    sy = ry > 0 && ry < 1e6f ? fminf((0.57735f * ry + 0.5f) * scale, 250) : 0;
+    layer_open(user, c, bounds, alpha, MEGLER_GFX_BLEND_SRC_OVER, sx > 0 || sy > 0 ? (int)ceilf(3 * fmaxf(sx, sy)) + 1 : 0);
+    if (c->g->lost == lost && top(c)->layer >= 0) {
+        glayer *l = &c->g->layers[top(c)->layer];
+        l->sx = sx;
+        l->sy = sy;
+        l->clamp = clamp;
     }
-    layer_open(user, c, bounds, alpha, MEGLER_GFX_BLEND_SRC_OVER);
+}
+
+/* ---------------------------------------------------------------------------------------------- a layer blurred */
+
+/*
+ * A blurred layer's passes: its box made small, for what a standard deviation of more than three texels blurs has nothing finer in it; blurred across and then down by a Gaussian,
+ * two of its texels to each read by the texture's own filter; and put on (w_restore) made large again by that filter. What lies outside the box is nothing, or the box's edge
+ * where it is clamped: each read of the texture sees to it (k_fs_at), as the read of two texels at once does at the edge between them. What making it small and large blurs of its
+ * own is taken off the Gaussian's.
+ */
+static const char *const k_fs_at =
+    "precision highp float; varying vec2 v_uv; uniform sampler2D u_tex; uniform vec4 u_f[10];\n"
+    "vec4 at(vec2 p) {\n"
+    "  vec2 i = clamp(min(p - u_f[1].xy, u_f[1].zw - p) * u_f[2].xy + 1.0, 0.0, 1.0);\n"
+    "  return texture2D(u_tex, clamp(p, u_f[1].xy, u_f[1].zw)) * mix(1.0, i.x * i.y, u_f[2].z);\n"
+    "}\n";
+static const char *const k_fs_small =
+    "void main() { vec2 d = u_f[0].xy, e = vec2(d.x, -d.y); gl_FragColor = (at(v_uv + d) + at(v_uv - d) + at(v_uv + e) + at(v_uv - e)) * 0.25; }\n";
+static const char *const k_fs_blur =
+    "void main() {\n"
+    "  vec4 c = at(v_uv) * u_f[0].z;\n"
+    "  for (int k = 3; k < 10; k++) { vec2 o = u_f[0].xy * u_f[k].x; c += (at(v_uv + o) + at(v_uv - o)) * u_f[k].y; }\n"
+    "  gl_FragColor = c;\n"
+    "}\n";
+#define BLUR_PAIRS 7
+#define BLUR_FLOATS 40                       /* u_f's */
+static GLuint g_prog_small, g_prog_blur;
+static GLint g_small_f, g_blur_f;
+
+typedef struct gblur {
+    gtarget t;
+    int w, h;
+    long long used;
+} gblur;
+static gblur g_blur[2];
+
+static bool blur_programs(void)
+{
+    static int made = -1;
+    char src[1600];
+    if (made >= 0) return made > 0;
+    made = 0;
+    snprintf(src, sizeof(src), "%s%s", k_fs_at, k_fs_small);
+    g_prog_small = program_one(src);
+    snprintf(src, sizeof(src), "%s%s", k_fs_at, k_fs_blur);
+    g_prog_blur = program_one(src);
+    st_forget();
+    if (!g_prog_small || !g_prog_blur) {
+        player_log("gpu: no programs for a blurred layer: it is drawn sharp");
+        return false;
+    }
+    g_small_f = p_glGetUniformLocation(g_prog_small, "u_f");
+    g_blur_f = p_glGetUniformLocation(g_prog_blur, "u_f");
+    made = 1;
+    return true;
+}
+
+static void blur_forget(gblur *b)
+{
+    if (b->t.fbo || b->t.tex) target_free(&b->t);
+    memset(b, 0, sizeof(*b));
+}
+
+/* A texture of w x h or more to draw a pass into. */
+static bool blur_target(gblur *b, int w, int h)
+{
+    b->used = now_us();
+    if (b->t.fbo && b->w >= w && b->h >= h) return true;
+    w = (w + 31) & ~31;
+    h = (h + 31) & ~31;
+    if (w < b->w) w = b->w;
+    if (h < b->h) h = b->h;
+    blur_forget(b);
+    p_glGenTextures(1, &b->t.tex);
+    p_glBindTexture(GL_TEXTURE_2D, b->t.tex);
+    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    p_glGenFramebuffers(1, &b->t.fbo);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, b->t.fbo);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->t.tex, 0);
+    st_forget();
+    b->w = w;
+    b->h = h;
+    b->used = now_us();
+    if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) return true;
+    blur_forget(b);
+    return false;
+}
+
+/* What a pass reads: a texture, how large it is, and what of it is the picture's (left, top, right, bottom, in its texels). */
+typedef struct gblurred {
+    GLuint tex;
+    int w, h;
+    float in[4];
+} gblurred;
+
+/* `from` into the w x h first texels of `to`, whose first one's middle is at (x, y) of `from`, each `step` of its texels on. `v`: the program's numbers, its own ones filled in. */
+static void blur_pass(bool small, const gblurred *from, const gblur *to, int w, int h, float x, float y, float step, float *v, bool clamp)
+{
+    static const float white[4] = { 1, 1, 1, 1 };
+    const int box[4] = { 0, 0, w, h };
+    const float r = 2.0f * (float)w / (float)to->w - 1, b = 2.0f * (float)h / (float)to->h - 1;
+    const float u0 = (x - step / 2) / (float)from->w, v0 = (y - step / 2) / (float)from->h;
+    const float u1 = (x + ((float)w - 0.5f) * step) / (float)from->w, v1 = (y + ((float)h - 0.5f) * step) / (float)from->h;
+    const float pos[8] = { -1, -1, r, -1, -1, b, r, b }, uv[8] = { u0, v0, u1, v0, u0, v1, u1, v1 };
+    v[4] = (from->in[0] + 0.5f) / (float)from->w;
+    v[5] = (from->in[1] + 0.5f) / (float)from->h;
+    v[6] = (from->in[2] - 0.5f) / (float)from->w;
+    v[7] = (from->in[3] - 0.5f) / (float)from->h;
+    v[8] = (float)from->w;
+    v[9] = (float)from->h;
+    v[10] = clamp ? 0 : 1;
+    st_fbo(to->t.fbo, to->w, to->h);
+    st_box(box);
+    st_stencil(0);
+    st_round(NULL);
+    st_blend(0);
+    st_prog(small ? g_prog_small : g_prog_blur);
+    p_glUniform4fv(small ? g_small_f : g_blur_f, BLUR_FLOATS / 4, v);
+    st_tex(from->tex);
+    direct_attribs(pos, uv, white, K_BITMAP);
+    step_begin();
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    step_end(P_LAYER);
+    g_said.draws++;
+}
+
+/* A Gaussian's weights (its standard deviation in texels): the middle's, then of each two texels on one side what both weigh and where between them one read has them so. */
+static void blur_weights(float *v, float s)
+{
+    float w[2 * BLUR_PAIRS + 1], total;
+    int i;
+    for (i = 0, total = 0; i <= 2 * BLUR_PAIRS; i++) {
+        w[i] = s > 0.05f ? expf(-(float)(i * i) / (2 * s * s)) : i == 0;
+        total += i ? 2 * w[i] : w[i];
+    }
+    v[2] = w[0] / total;
+    for (i = 0; i < BLUR_PAIRS; i++) {
+        const float a = w[2 * i + 1] / total, b = w[2 * i + 2] / total;
+        v[12 + 4 * i] = (float)(2 * i + 1) + (a + b > 1e-9f ? b / (a + b) : 0);
+        v[13 + 4 * i] = a + b;
+    }
+}
+
+/* The layer's box blurred: where it is then, and which of that texture's texels are the box (`src`: left, top, right, bottom). False: no memory or no programs for it, and it stays sharp. */
+static bool layer_blurred(gcan *c, glayer *l, gblurred *out, float *src)
+{
+    const float most = l->sx > l->sy ? l->sx : l->sy;
+    float x0 = (float)l->box[0], y0 = (float)l->box[1], scale = 1, v[BLUR_FLOATS], own;
+    int w = l->box[2] - l->box[0], h = l->box[3] - l->box[1], small = 1, left, n = 0, k;
+    gblurred at = { l->t.tex, c->w, c->h, { (float)l->box[0], (float)l->box[1], (float)l->box[2], (float)l->box[3] } };
+    bool ok = true;
+    if (!blur_programs()) return false;
+    while (small == 1 ? most > 2 : most > 3 * (float)small) small *= 2;
+    batch_flush();
+    st_tex(l->t.tex);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    for (left = small; ok && left > 1;) {
+        /* (A texel more on each side: what the blur carries out of the box there is seen between it and the box's own. And the first begins at a multiple of all the pixels a texel
+           is to stand for in the end, wherever the box does: a part of the layer drawn again has the very texels the whole had.) */
+        const int step = left >= 4 ? 4 : 2;
+        const float fx = scale > 1 ? -(float)step : (float)(l->box[0] / small * small - step), fy = scale > 1 ? -(float)step : (float)(l->box[1] / small * small - step);
+        w = (int)ceilf((at.in[2] - fx) / (float)step) + 1;
+        h = (int)ceilf((at.in[3] - fy) / (float)step) + 1;
+        if (!(ok = blur_target(&g_blur[n], w, h))) break;
+        memset(v, 0, sizeof(v));
+        v[0] = (float)step / 4 / (float)at.w;
+        v[1] = (float)step / 4 / (float)at.h;
+        blur_pass(true, &at, &g_blur[n], w, h, fx + (float)step / 2, fy + (float)step / 2, (float)step, v, l->clamp);
+        x0 = scale > 1 ? x0 + fx * scale : fx;
+        y0 = scale > 1 ? y0 + fy * scale : fy;
+        scale *= (float)step;
+        left /= step;
+        at.tex = g_blur[n].t.tex, at.w = g_blur[n].w, at.h = g_blur[n].h;
+        at.in[0] = at.in[1] = 0, at.in[2] = (float)w, at.in[3] = (float)h;
+        n ^= 1;
+    }
+    /* (A mean of `small` pixels, and a straight line between two texels as it is made large.) */
+    own = small > 1 ? ((float)(small * small) - 1) / 12 + (float)(small * small) / 6 : 0;
+    for (k = 0; ok && k < 2; k++) {
+        const float s = k ? l->sy : l->sx;
+        if (!(ok = blur_target(&g_blur[n], w, h))) break;
+        memset(v, 0, sizeof(v));
+        v[k] = 1 / (float)(k ? at.h : at.w);
+        blur_weights(v, s * s > own ? sqrtf(s * s - own) / (float)small : 0);
+        blur_pass(false, &at, &g_blur[n], w, h, at.in[0] + 0.5f, at.in[1] + 0.5f, 1, v, l->clamp);
+        at.tex = g_blur[n].t.tex, at.w = g_blur[n].w, at.h = g_blur[n].h;
+        at.in[0] = at.in[1] = 0, at.in[2] = (float)w, at.in[3] = (float)h;
+        n ^= 1;
+    }
+    st_tex(l->t.tex);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    *out = at;
+    src[0] = ((float)l->box[0] - x0) / scale;
+    src[1] = ((float)l->box[1] - y0) / scale;
+    src[2] = ((float)l->box[2] - x0) / scale;
+    src[3] = ((float)l->box[3] - y0) / scale;
+    return ok;
 }
 
 static void MEGLER_CB w_restore(void *user, void *canvas)
@@ -2243,13 +2816,28 @@ static void MEGLER_CB w_restore(void *user, void *canvas)
             glayer *l = &g->layers[s->layer];
             float src[4];
             GLenum bs, bd;
+            int seen[4];
             static bool said;
             g->depth--;
             if (g_clips_made > g->st[g->depth].nclips) g_clips_made = -1;
-            if (l->box[2] > l->box[0] && l->box[3] > l->box[1]) {
+            memcpy(seen, l->box, sizeof(seen));
+            box_and(seen, g->st[g->depth].clip);
+            if (seen[2] > seen[0] && seen[3] > seen[1]) {
+                gblurred from = { l->t.tex, c->w, c->h, { 0, 0, 0, 0 } };
+                src[0] = (float)l->box[0];
+                src[1] = (float)l->box[1];
+                src[2] = (float)l->box[2];
+                src[3] = (float)l->box[3];
+                if (l->sx > 0 || l->sy > 0) {
+                    gblurred made;
+                    float there[4];
+                    if (layer_blurred(c, l, &made, there)) from = made, memcpy(src, there, sizeof(there));
+                }
+                if (l->blend != MEGLER_GFX_BLEND_SRC_OVER) round_solid(c);
                 if (g->st[g->depth].complex) clip_make(c);
-                bind(c, l->box);
+                bind(c, seen);
                 if (g->st[g->depth].complex) st_stencil(1);
+                if (g->st[g->depth].rounded) st_round(g->st[g->depth].rc);
                 if (!blend_funcs(l->blend, &bs, &bd)) {
                     if (!said) {
                         said = true;
@@ -2259,11 +2847,7 @@ static void MEGLER_CB w_restore(void *user, void *canvas)
                 } else {
                     st_blend(2 + l->blend);
                 }
-                src[0] = (float)l->box[0];
-                src[1] = (float)l->box[1];
-                src[2] = (float)l->box[2];
-                src[3] = (float)l->box[3];
-                draw_tex_box(c, l->t.tex, c->w, c->h, src, l->box, (float)l->alpha / 255.0f, &l->filter);
+                draw_tex_box(c, from.tex, from.w, from.h, src, l->box, (float)l->alpha / 255.0f, &l->filter);
             }
             g->nlayers--;
             return;
@@ -2290,19 +2874,14 @@ static void MEGLER_CB w_clip_rect(void *user, void *canvas, float l, float t, fl
     if (c->g && !c->g->lost) {
         gstate *s = top(c);
         if (op == MEGLER_GFX_CLIP_INTERSECT && s->m[1] == 0 && s->m[3] == 0) {
-            /* The stand-in's own rounding (pixel_box): each edge at ceil(x - 0.5). */
-            float x0 = s->m[0] * l + s->m[2], x1 = s->m[0] * r + s->m[2], y0 = s->m[4] * t + s->m[5], y1 = s->m[4] * b + s->m[5];
             int box[4];
-            box[0] = (int)ceilf((x0 < x1 ? x0 : x1) - 0.5f);
-            box[2] = (int)ceilf((x0 < x1 ? x1 : x0) - 0.5f);
-            box[1] = (int)ceilf((y0 < y1 ? y0 : y1) - 0.5f);
-            box[3] = (int)ceilf((y0 < y1 ? y1 : y0) - 0.5f);
+            box_exact(s->m, l, t, r, b, box);
             box_and(s->clip, box);
         } else {
             float rp[] = { MEGLER_GFX_PATH_MOVE, l, t, MEGLER_GFX_PATH_LINE, r, t, MEGLER_GFX_PATH_LINE, r, b, MEGLER_GFX_PATH_LINE, l, b, MEGLER_GFX_PATH_CLOSE };
             if (op == MEGLER_GFX_CLIP_INTERSECT) {
                 int box[4];
-                box_of(c, l, t, r, b, 0, box);
+                box_touched(s->m, l, t, r, b, box);
                 box_and(s->clip, box);
             }
             if (s->clip[2] < s->clip[0]) s->clip[2] = s->clip[0];
@@ -2341,12 +2920,12 @@ static void MEGLER_CB w_clip_path(void *user, void *canvas, const float *path, i
             float pb[4];
             int box[4];
             path_bounds(path, count, pb);
-            box_of(c, pb[0], pb[1], pb[2], pb[3], 0, box);
+            box_touched(s->m, pb[0], pb[1], pb[2], pb[3], box);
             box_and(s->clip, box);
         }
         if (s->clip[2] < s->clip[0]) s->clip[2] = s->clip[0];
         if (s->clip[3] < s->clip[1]) s->clip[3] = s->clip[1];
-        clip_add(c, path, count, fill, op);
+        if (op != MEGLER_GFX_CLIP_INTERSECT || !round_clip(c, path, count)) clip_add(c, path, count, fill, op);
     }
 }
 
@@ -2372,7 +2951,7 @@ static void MEGLER_CB w_draw_color(void *user, void *canvas, uint32_t color, int
         s = top(c);
         if (s->clip[2] <= s->clip[0] || s->clip[3] <= s->clip[1]) return;
         premul(blend == MEGLER_GFX_BLEND_CLEAR ? 0 : color, col);
-        if (!s->complex && (blend == MEGLER_GFX_BLEND_SRC || blend == MEGLER_GFX_BLEND_CLEAR)) {
+        if (!s->complex && !s->rounded && (blend == MEGLER_GFX_BLEND_SRC || blend == MEGLER_GFX_BLEND_CLEAR)) {
             bind(c, s->clip);
             p_glClearColor(col[0], col[1], col[2], col[3]);
             step_begin();
@@ -2416,6 +2995,7 @@ static void MEGLER_CB w_draw_rect(void *user, void *canvas, float l, float t, fl
             return;
         }
         if (native_ok(c) && grad_fill(paint, shader, &pg) && grad_native(c, l, t, r, b, paint, &pg)) return;
+        if (native_ok(c) && rect_blended(c, l, t, r, b, paint, shader)) return;
         key = kept_key(c, KEPT_RECT, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "rect", rb, sizeof(rb)));
@@ -2436,6 +3016,11 @@ static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float
             round_native(c, l, t, r, b, rx, ry, paint);
             return;
         }
+        if (native_ok(c) && plain_smooth(paint, shader) && r > l && b > t) {
+            float path[PLAYER_ROUND_FLOATS];
+            if (paint->style == MEGLER_GFX_STROKE && ring_native(c, l, t, r, b, rx, ry, paint)) return;
+            if (path_mask(c, path, player_smooth_round(path, l, t, r, b, rx, ry), MEGLER_GFX_WINDING, paint)) return;
+        }
         key = kept_key(c, KEPT_ROUND, paint, shader, NULL, (const float[]){ l, t, r, b, rx, ry }, 6, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "round", rb, sizeof(rb)));
@@ -2455,6 +3040,11 @@ static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, fl
             round_native(c, l, t, r, b, (r - l) / 2, (b - t) / 2, paint);
             return;
         }
+        if (native_ok(c) && plain_smooth(paint, shader) && r > l && b > t) {
+            float path[PLAYER_ROUND_FLOATS];
+            if (paint->style == MEGLER_GFX_STROKE && fabsf((r - l) - (b - t)) < 0.01f * (r - l) && ring_native(c, l, t, r, b, (r - l) / 2, (b - t) / 2, paint)) return;
+            if (path_mask(c, path, player_smooth_round(path, l, t, r, b, (r - l) / 2, (b - t) / 2), MEGLER_GFX_WINDING, paint)) return;
+        }
         key = kept_key(c, KEPT_OVAL, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "oval", rb, sizeof(rb)));
@@ -2471,6 +3061,7 @@ static void MEGLER_CB w_draw_path(void *user, void *canvas, const float *path, i
         float pb[4];
         char rb[48];
         uint64_t key;
+        if (native_ok(c) && plain_smooth(paint, shader) && path_mask(c, path, count, fill, paint)) return;
         if (native_ok(c) && plain_fill(paint, shader) && path_native(c, path, count, fill, paint)) return;
         key = kept_key(c, KEPT_PATH, paint, shader, NULL, (const float[]){ (float)fill }, 1, path, (size_t)count * sizeof(float));
         if (kept_draw(c, key)) return;
@@ -2591,10 +3182,35 @@ static void MEGLER_CB w_bitmap_gone(void *user, uint32_t id)
     if (B.bitmap_gone) B.bitmap_gone(user, id);
 }
 
+/* The phone is short of memory: what no frame of the last second drew goes, before the next one. */
+static volatile int g_trim;
+void player_gpu_trim(void) { g_trim = 1; }
+
+static void trim(void)
+{
+    const long long old = now_us() - 1000000;
+    const size_t before = g_bitmap_bytes + g_kept_bytes;
+    int i;
+    for (i = 0; i < BITMAPS; i++) {
+        if (!g_bitmaps[i].tex || g_bitmaps[i].used >= old) continue;
+        p_glDeleteTextures(1, &g_bitmaps[i].tex);
+        g_bitmap_bytes -= g_bitmaps[i].bytes;
+        memset(&g_bitmaps[i], 0, sizeof(g_bitmaps[i]));
+    }
+    for (i = 0; i < KEPT; i++)
+        if (g_kept[i].key && g_kept[i].used < old) kept_drop(&g_kept[i]);
+    for (i = 0; i < 2; i++)
+        if (g_blur[i].t.fbo && g_blur[i].used < old) blur_forget(&g_blur[i]);
+    player_log("gpu: the phone is short of memory: %.1f MB of pictures given back, %.1f kept", (double)(before - g_bitmap_bytes - g_kept_bytes) / 1048576,
+               (double)(g_bitmap_bytes + g_kept_bytes) / 1048576);
+    st_forget();
+}
+
 /* What other threads let go of, deleted: with the context current, between two frames. */
 static void gone_settle(void)
 {
     int i, k;
+    if (__sync_lock_test_and_set(&g_trim, 0)) trim();
     if (!g_ngone && !g_ngone_targets) return;
     pthread_mutex_lock(&g_gone_lock);
     for (i = 0; i < g_ngone_targets; i++) target_free(&g_gone_targets[i]);
@@ -2650,9 +3266,10 @@ static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_i
                 }
                 if (through.kind) {
                     /* (By a program of its own, whose numbers no batch has: drawn at once, within the clip.) */
-                    if (s->complex && g_clips_made != s->nclips) clip_make(c);
+                    if (s->complex) clip_make(c);
                     bind(c, s->clip);
                     if (s->complex) st_stencil(1);
+                    if (s->rounded) st_round(s->rc);
                     st_blend(1);
                     draw_filtered(b->tex, pos, uv, (float)((paint->color >> 24) & 255) / 255.0f, &through);
                     g_said.native++;
@@ -2678,8 +3295,12 @@ static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_i
 
 /* -------------------------------------------------------------------------------------------------------- text */
 
-/* The glyphs' masks, in an atlas of alpha (rows of glyphs, shelf by shelf); emptied when full or when gfx.c's masks go. */
+/*
+ * The glyphs' masks, in an atlas of alpha (rows of glyphs, shelf by shelf); emptied when full or when gfx.c's masks go. Its lower half has the paths' (path_mask),
+ * by shelves of its own: what is drawn of the two is one batch.
+ */
 #define ATLAS 1024
+#define ATLAS_ROWS 2048
 static GLuint g_atlas;
 static unsigned g_atlas_gen;
 static int g_shelf_x, g_shelf_y, g_shelf_h;
@@ -2706,6 +3327,131 @@ static gglyph *glyph_find(const void *key)
         if (!g->key || g->key == key) return g;
     }
     return NULL;
+}
+
+/* The paths' masks: each known by all that says how it looks (path_mask), and where it is in the atlas and from the whole pixel the matrix moves by. */
+typedef struct gmask {
+    uint64_t key;                            /* 0: none */
+    short x, y, w, h;
+    int left, top;
+} gmask;
+#define MASKS 2048
+static gmask g_masks[MASKS];
+static int g_nmasks, g_mask_x, g_mask_y = ATLAS, g_mask_h;
+
+static void masks_empty(void)
+{
+    g_mask_x = g_mask_h = g_nmasks = 0;
+    g_mask_y = ATLAS;
+    memset(g_masks, 0, sizeof(g_masks));
+}
+
+static gmask *mask_find(uint64_t key)
+{
+    unsigned h = (unsigned)(key >> 20), i;
+    for (i = 0;; i++) {
+        gmask *g = &g_masks[(h + i) & (MASKS - 1)];
+        if (!g->key || g->key == key) return g;
+    }
+}
+
+static void atlas_ready(void)
+{
+    if (!g_atlas) {
+        batch_flush();
+        p_glGenTextures(1, &g_atlas);
+        /* (On texture unit 1, there for good: the drawings' program reads the glyphs there, bitmaps on unit 0.) */
+        p_glActiveTexture(GL_TEXTURE1);
+        p_glBindTexture(GL_TEXTURE_2D, g_atlas);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ATLAS, ATLAS_ROWS, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        p_glActiveTexture(GL_TEXTURE0);
+        st_forget();
+        atlas_empty();
+        masks_empty();
+    }
+}
+
+#define MASK_SIDE 720
+#define MASK_AREA (192 * 1024)
+
+/*
+ * A path in a colour, its edges smooth: filled, stroked, or both. Its mask is made by the processor once (raster.c), to a quarter of a pixel, and is one more
+ * glyph of the atlas from then on: an app's icons are the same from frame to frame, and each was two passes of the stencil and a batch's end before. One that
+ * changes as it is drawn -- a spinner's arc -- is made anew each time, some hundredths of a millisecond for an icon's size. False: too large, not to be made.
+ */
+static bool path_mask(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint)
+{
+    static int off = -1;
+    gstate *s = top(c);
+    const float x = s->m[2], y = s->m[5];
+    float m[6], b[4], col[4];
+    int px = (int)floorf(x), py = (int)floorf(y), qx = (int)((x - (float)px) * 4 + 0.5f), qy = (int)((y - (float)py) * 4 + 0.5f), box[4], w, h;
+    const bool line = paint->style != MEGLER_GFX_FILL;
+    const int how[6] = { count, fill, paint->style, line ? paint->cap : 0, line ? paint->join : 0, 0 };
+    uint64_t key = 0xCBF29CE484222325ull;
+    gmask *g;
+    if (off < 0) {
+        struct stat st;
+        off = stat("/accounts/1000/shared/misc/megler/flags/gfx-gpu-stencil-paths", &st) == 0;
+    }
+    if (off || !(fabsf(x) < 100000) || !(fabsf(y) < 100000)) return false;
+    if (qx == 4) qx = 0, px++;
+    if (qy == 4) qy = 0, py++;
+    memcpy(m, s->m, sizeof(m));
+    m[2] = (float)qx / 4;
+    m[5] = (float)qy / 4;
+    player_raster_bounds(path, count, paint, m, b);
+    if (!(b[0] > -100000 && b[1] > -100000 && b[2] < 100000 && b[3] < 100000)) return false;
+    box[0] = (int)floorf(b[0]), box[1] = (int)floorf(b[1]), box[2] = (int)ceilf(b[2]), box[3] = (int)ceilf(b[3]);
+    w = box[2] - box[0];
+    h = box[3] - box[1];
+    if (w <= 0 || h <= 0) return true;
+    if (box[0] + px >= s->clip[2] || box[2] + px <= s->clip[0] || box[1] + py >= s->clip[3] || box[3] + py <= s->clip[1]) return true;
+    if (w > MASK_SIDE || h > MASK_SIDE || w * h > MASK_AREA) return false;
+    key = mix(key, how, sizeof(how));
+    key = mix(key, m, sizeof(m));
+    if (line) key = mix(mix(key, &paint->stroke_width, sizeof(float)), &paint->miter_limit, sizeof(float));
+    key = mix(key, path, (size_t)count * sizeof(float));
+    if (!key) key = 1;
+    atlas_ready();
+    g = mask_find(key);
+    if (!g->key) {
+        uint8_t *r;
+        bool made;
+        if (g_mask_x + w + 1 > ATLAS) g_mask_x = 0, g_mask_y += g_mask_h + 1, g_mask_h = 0;
+        if (g_mask_y + h + 1 > ATLAS_ROWS || g_nmasks > MASKS * 3 / 4) {
+            /* (Full: begun again, what is drawn from it drawn first.) */
+            batch_flush();
+            masks_empty();
+            g = mask_find(key);
+        }
+        if (!(r = rows_buf((size_t)w * (size_t)h))) return false;
+        memset(r, 0, (size_t)w * (size_t)h);
+        made = player_raster_mask(path, count, fill, paint, m, box, r, w);
+        if (!made) return false;
+        g->key = key;
+        g->x = (short)g_mask_x, g->y = (short)g_mask_y, g->w = (short)w, g->h = (short)h;
+        g->left = box[0], g->top = box[1];
+        g_nmasks++;
+        g_mask_x += w + 1;
+        if (h > g_mask_h) g_mask_h = h;
+        p_glActiveTexture(GL_TEXTURE1);
+        step_begin();
+        p_glTexSubImage2D(GL_TEXTURE_2D, 0, g->x, g->y, w, h, GL_ALPHA, GL_UNSIGNED_BYTE, r);
+        step_end(P_UPLOAD);
+        p_glActiveTexture(GL_TEXTURE0);
+        g_said.masks_made++;
+    }
+    premul(paint->color, col);
+    g_kind = K_GLYPH;
+    g_said.native++;
+    rect_cut(c, 0, (float)(g->left + px), (float)(g->top + py), (float)(g->left + px + g->w), (float)(g->top + py + g->h), (float)g->x / ATLAS, (float)g->y / ATLAS_ROWS,
+             (float)(g->x + g->w) / ATLAS, (float)(g->y + g->h) / ATLAS_ROWS, col, NULL, 1);
+    return true;
 }
 
 /* A run's glyphs: their quads (pixels, uv), drawn once all are in the atlas; and its pictures (emoji), textures as bitmaps are. */
@@ -2805,7 +3551,7 @@ static void glyph_put(void *user, const void *key, unsigned gen, const uint8_t *
     }
     q = t->q + 8 * t->n++;
     q[0] = (float)px, q[1] = (float)py, q[2] = (float)(px + w), q[3] = (float)(py + h);
-    q[4] = (float)g->x / ATLAS, q[5] = (float)g->y / ATLAS, q[6] = (float)(g->x + w) / ATLAS, q[7] = (float)(g->y + h) / ATLAS;
+    q[4] = (float)g->x / ATLAS, q[5] = (float)g->y / ATLAS_ROWS, q[6] = (float)(g->x + w) / ATLAS, q[7] = (float)(g->y + h) / ATLAS_ROWS;
 }
 
 static bool text_native(gcan *c, const uint16_t *text, int count, float x, float y, const megler_gfx_paint *paint, void *tf, void *shader)
@@ -2816,21 +3562,7 @@ static bool text_native(gcan *c, const uint16_t *text, int count, float x, float
     bool ok;
     int i;
     if (shader || paint->blend != MEGLER_GFX_BLEND_SRC_OVER || paint->filter_mode >= 0 || paint->filter_matrix || paint->shadow_radius > 0) return false;
-    if (!g_atlas) {
-        batch_flush();
-        p_glGenTextures(1, &g_atlas);
-        /* (On texture unit 1, there for good: the drawings' program reads the glyphs there, bitmaps on unit 0.) */
-        p_glActiveTexture(GL_TEXTURE1);
-        p_glBindTexture(GL_TEXTURE_2D, g_atlas);
-        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, ATLAS, ATLAS, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        p_glActiveTexture(GL_TEXTURE0);
-        st_forget();
-        atlas_empty();
-    }
+    atlas_ready();
     memset(&t, 0, sizeof(t));
     t.c = c;
     premul(paint->color, col);
@@ -2978,7 +3710,7 @@ static void MEGLER_CB w_draw_texture(void *user, void *canvas, int id, float l, 
             player_video_release(f);
             return;
         }
-        if (upright && alpha >= 255 && !s->complex && s->target == 0 && c == g_window && (v = video_of(id))) {
+        if (upright && alpha >= 255 && !s->complex && !s->rounded && s->target == 0 && c == g_window && (v = video_of(id))) {
             const int place[4] = { (int)lroundf(x0), (int)lroundf(y0), (int)lroundf(x1), (int)lroundf(y1) };
             int open[4];
             memcpy(open, place, sizeof(open));
@@ -3235,6 +3967,7 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
         }
         /* The picture the right way up (its row 0 at the window's top) and in R, G, B, A. */
         st_fbo(0, g_cw, g_ch);
+        st_round(NULL);
         p_glDisable(GL_SCISSOR_TEST);
         S.scissor = false;
         st_stencil(0);

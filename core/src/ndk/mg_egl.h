@@ -93,6 +93,12 @@ bool mg_egl_gpu_is_adreno(const char *name, u32 vendor);
 /* Whether the process's OpenGL ES is Mesa's freedreno rather than ANGLE: a NativeActivity's frames are read back, not shared. */
 bool mg_egl_is_mesa(void);
 /*
+ * The time the next frame of a window's surface is of, as Java's EGLExt.eglPresentationTimeANDROID gives it: for whoever reads the window's
+ * frames with their times (an encoder's surface, an image reader's). Native code is told of no such function, as before: an engine that
+ * finds it paces its frames by it (Unity's Swappy), which has not been looked at here.
+ */
+void mg_egl_presentation_time(void *surface, i64 ns);
+/*
  * The Direct3D feature level ANGLE is to draw at in this process (D3D_FEATURE_LEVEL's numbers: 0x9300 for 9_3), known before
  * OpenGL ES loads: 0x9300 where the flag egl-level-9_3 holds the display there, else the graphics processor's own level.
  * 0 where it is not ANGLE on a graphics processor -- Mesa's freedreno asked for (the app's setting Graphics), another OpenGL
@@ -259,13 +265,23 @@ bool mg_egl_external_upload(u32 external, u32 *helper, void **image, int *helper
  */
 bool mg_egl_external_upload_flushed(u32 external, u32 *helper, void **image, int *helper_w, int *helper_h, const u8 *rgba, int w, int h);
 void mg_egl_external_forget(u32 *helper, void **image);
+/*
+ * The same with a picture that is in a hardware buffer (an image reader's: ndk/mg_image_reader.h), on the graphics processor or
+ * in the memory: the app's external texture is made an EGL image of the buffer's, nothing copied. The buffer is the caller's to
+ * keep until the texture shows another picture. False where there can be no image of it on the display the context is of.
+ */
+struct mg_ahb;
+bool mg_egl_external_picture(u32 external, struct mg_ahb *b);
+/* The display the calling thread's context is of (0 the app's, 1 the WebView's: mg_egl_ahb_picture's `which`), 0 with none current. */
+int mg_egl_current_which(void);
+/* Whether the shell's pictures can be copied into textures ANGLE shares with it: not on Mesa, with a test's stand-in, or once refused. */
+bool mg_egl_pictures_shared(void);
 
 /*
  * Hardware buffers' textures (ndk/mg_ahb.c): an EGL image of a buffer's texture, made with the buffer's pixels the first
  * time (NULL when none can be); the texture read back into the buffer's pixels; the pixels uploaded to it; the texture
  * deleted. Each on a thread of this layer's that keeps a context of its own current.
  */
-struct mg_ahb;
 void *mg_egl_ahb_image(struct mg_ahb *b, void *display);
 bool mg_egl_ahb_read(struct mg_ahb *b);
 bool mg_egl_ahb_upload(struct mg_ahb *b);
@@ -316,6 +332,8 @@ int mg_egl_sources_count(int *later);
 int mg_egl_contexts_held(void);
 /* mg_gltex.c: whether it gives ANGLE a texture's levels block-compressed (kept as DXT5 or BC1, or ETC sent so), by its name. */
 bool mg_gltex_block_compressed(u32 name);
+/* Materialize deferred 2D storage before an EGL image reads it, only in the current texture share group. */
+bool mg_gltex_prepare_image(u32 group, u32 name);
 
 /* mg_gltex.c: the wrapper a texture-making function goes through (or `host` itself for any other), and what has been asked for so far. */
 void *mg_gltex_wrap(const char *name, void *host);

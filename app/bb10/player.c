@@ -452,9 +452,32 @@ static char *apk_report_kept(const char *apk)
  * the surface's own, as it is.
  */
 static int g_touches_said;
+
+/*
+ * Whether a touch is of the phone's keys, not of its screen: the Passport's keyboard feels fingers, and tells of them by the same events with a place on it (its device is a keyboard).
+ * They would be taps on the app as its user types. (Written by the NDK's word; no Passport was at hand.)
+ */
+static bool of_keys(screen_event_t ev)
+{
+    static screen_device_t known[4];
+    static bool keys[4];
+    static int n;
+    screen_device_t device = NULL;
+    int i, type = 0;
+    if (screen_get_event_property_pv(ev, SCREEN_PROPERTY_DEVICE, (void **)&device) != 0 || !device) return false;
+    for (i = 0; i < n; i++) if (known[i] == device) return keys[i];
+    if (screen_get_device_property_iv(device, SCREEN_PROPERTY_TYPE, &type) != 0) type = 0;
+    i = n < 4 ? n++ : 3;
+    known[i] = device;
+    keys[i] = type == SCREEN_EVENT_KEYBOARD;
+    if (keys[i]) player_log("touch: the keyboard feels fingers too: they are not the app's");
+    return keys[i];
+}
+
 static void touch_event(screen_event_t ev, int type)
 {
     int id = 0, pos[2] = { 0, 0 }, at[2] = { 0, 0 }, phase;
+    if (of_keys(ev)) return;
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_TOUCH_ID, &id);
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, at);
@@ -490,10 +513,13 @@ static void heap_said(void)
     at = now;
 }
 
-/* Taps asked for in <data>/flags/tap ("x y" a line, in the surface's pixels), each down and up 80 ms apart. */
+/*
+ * Taps asked for in <data>/flags/tap ("x y" a line, in the surface's pixels), each down and up 80 ms apart; "type <text>" puts a text in the field that has the focus, as the phone's
+ * keyboard does, and "key <code>" presses one of Android's keys.
+ */
 static void flag_taps(void)
 {
-    char path[1100], line[128];
+    char path[1100], line[512];
     FILE *f;
     snprintf(path, sizeof(path), "%s/flags/tap", g_player.data_dir);
     f = fopen(path, "r");
@@ -517,7 +543,20 @@ static void flag_taps(void)
             }
             if (!strncmp(line, "back", 4)) {
                 player_log("flag: back");
-                megler_back(500, 3000);
+                if (megler_back(500, 3000) == MEGLER_BACK_LEAVE) player_put_away();
+            }
+            if (!strncmp(line, "type ", 5)) {
+                line[strcspn(line, "\r\n")] = 0;
+                player_log("flag: type %d bytes", (int)strlen(line + 5));
+                megler_text_commit(line + 5);
+                usleep(200000);
+            }
+            if (!strncmp(line, "key ", 4)) {
+                player_log("flag: the key %d", atoi(line + 4));
+                megler_key(atoi(line + 4), true);
+                usleep(60000);
+                megler_key(atoi(line + 4), false);
+                usleep(200000);
             }
             /* (A line "stacks": every Java thread's stack said in the log now.) */
             if (!strncmp(line, "stacks", 6)) {
@@ -820,10 +859,18 @@ static int display_size(screen_context_t ctx, int *w, int *h)
 }
 
 /*
+ * The density Android's phones have for a screen so many pixels across, upright: 360 to 480 of its units. BlackBerry 10's are 720 and 768 across for the most part, 320 dpi; the Passport's
+ * 1440 are 480, for at 320 an app took it for a tablet and drew everything small, and the Z3's 540 are 240.
+ */
+static int density_of(int across) { return across >= 1000 ? 480 : across >= 650 ? 320 : 240; }
+
+/*
  * The apps' code compiled ahead of time (ART) is in Megler's shared folder, aot/<package>: an app's own data folder is its sandbox's
  * alone, and it is the library that has the code compiled as it installs the app (--compile below). Whoever uses it holds a lock on
- * it: an app that runs one it shares with others of its kind, a compile the whole. An app started while its code is being compiled
- * runs without: false.
+ * it: an app that runs one it shares with others of its kind, a compile the whole. A compile gives way to an app that comes in front
+ * of its user (in_front), its own as well, within some three tenths of a second: the app waits for that, two seconds at the most, and
+ * where it does not come runs without its code: false. (It did so at once, and right after an update of Megler, when each app's code is
+ * looked at, two or three seconds an app, TikTok Lite's first video came after 35 s in place of 11.)
  */
 static int g_code_lock = -1;
 
@@ -831,6 +878,7 @@ static bool code_folder(const char *package, bool compile, char *out, size_t cap
 {
     char p[1100];
     struct flock l;
+    int turns;
     if (!package[0]) return false;
     snprintf(out, cap, "%s/%s", AOT_FOLDER, package);
     snprintf(p, sizeof(p), "%s/lock", out);
@@ -843,7 +891,14 @@ static bool code_folder(const char *package, bool compile, char *out, size_t cap
     memset(&l, 0, sizeof(l));
     l.l_type = compile ? F_WRLCK : F_RDLCK;
     l.l_whence = SEEK_SET;
-    if (fcntl(g_code_lock, F_SETLK, &l) == 0) return true;
+    for (turns = 0;; turns++) {
+        if (fcntl(g_code_lock, F_SETLK, &l) == 0) {
+            if (turns) player_log("code: the library was at it: its compile gave way after %d ms", turns * 20);
+            return true;
+        }
+        if (compile || g_background || turns >= 100) break;
+        usleep(20000);
+    }
     close(g_code_lock);
     g_code_lock = -1;
     return false;
@@ -920,13 +975,63 @@ static int compile_main(megler_run_config *run, const char *package, const char 
     return g_compile_result == MEGLER_COMPILED || g_compile_result == MEGLER_COMPILED_ALREADY ? 0 : g_compile_result == MEGLER_COMPILE_NONE ? 4 : 1;
 }
 
+/*
+ * The app's window put away, as the phone's own apps put away theirs (bb::Application::minimize of BB10's libbb is this one message to the navigator): the app went to the back, by Back on its
+ * root activity or by itself. The swipe down that is Back on the other phones left it in front, paused, until 0.1.0.52.
+ */
+static void put_away(void)
+{
+    static const char ask[] = "msg::minimizeWindow\n";
+    const bool asked = navigator_raw_write(ask, sizeof(ask) - 1) == BPS_SUCCESS;
+    player_log("navigator: asked to put the app's window away%s", asked ? "" : ": it did not take it");
+}
+static volatile bool g_away;
+void player_put_away(void)
+{
+    g_away = true;
+    player_wake();
+}
+
+/*
+ * The keys of a Classic's belt, which BlackBerry 10.3.1 brought: Back is Android's, Send and End stay the phone's. The navigator takes one answer for each press (a second one is ignored)
+ * and goes home when it is false or when none comes within some 150 ms: the app is asked first, and the navigator told once, as soon as the app answers, what it did with
+ * the key -- taken (a page or a dialog went), or not (the app went to the back, and the navigator goes home as Android 12's Back on a task's root activity does). Send and End are the
+ * phone's at once (Alex Nguyen, on a Classic). One that is slow is said to have taken it before the navigator goes home over its head (BELT_BY_MS), and put away
+ * (put_away) if it went to the back after all. The calls are asked for by name, for an older system has none, and the player is to start there too.
+ */
+#define BELT_BY_MS 110
+static int (*g_belt_answer)(const char *, bool);
+static char g_belt_id[64];
+static bool g_belt_home;                                   /* the navigator was told that the key is not the app's: it goes home itself */
+
+static bool belt_back(bps_event_t *ev)
+{
+    int (*key_of)(bps_event_t *) = (int (*)(bps_event_t *))dlsym(RTLD_DEFAULT, "navigator_event_get_syskey_key");
+    const char *(*id_of)(bps_event_t *) = (const char *(*)(bps_event_t *))dlsym(RTLD_DEFAULT, "navigator_event_get_syskey_id");
+    const char *id = id_of ? id_of(ev) : NULL;
+    const int key = key_of ? key_of(ev) : -1;
+    g_belt_answer = (int (*)(const char *, bool))dlsym(RTLD_DEFAULT, "navigator_syskey_press_response");
+    snprintf(g_belt_id, sizeof(g_belt_id), "%s", id ? id : "");
+    if (g_belt_id[0] && g_belt_answer && key != NAVIGATOR_SYSKEY_BACK) g_belt_answer(g_belt_id, false);
+    player_log("navigator: the belt's key %d%s", key, key == NAVIGATOR_SYSKEY_BACK ? ", the app's" : ", the phone's");
+    return key == NAVIGATOR_SYSKEY_BACK;
+}
+
+/* megler_back_answered: the app's answer to the belt's Back, told to the navigator at once (the navigator takes one answer for each press). */
+static void belt_answered(int verdict, void *user)
+{
+    (void)user;
+    g_belt_home = verdict != MEGLER_BACK_TAKEN && g_belt_id[0] && g_belt_answer;
+    if (g_belt_id[0] && g_belt_answer) g_belt_answer(g_belt_id, verdict == MEGLER_BACK_TAKEN);
+}
+
 int main(int argc, char **argv)
 {
     static megler_config cfg;
     static megler_run_config run;
     const char *apk = NULL, *root = NULL, *apps = NULL, *storage_arg = NULL, *splits = NULL, *beside = NULL;
     char log_path[1100], storage[1100];
-    int density = 320, i, quit = 0;
+    int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
     char *report, package[256], label[256], held[32];
     static char code[1100];
     bool java, compile = false;
@@ -987,7 +1092,7 @@ int main(int argc, char **argv)
         run.splits_dir = splits;
         run.width = 720;
         run.height = 1280;
-        run.density_dpi = density;
+        run.density_dpi = density ? density : 320;
         run.android_root = root;
         run.ld_records_dir = AOT_FOLDER "/ld-cache";
         player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path);
@@ -1002,6 +1107,7 @@ int main(int argc, char **argv)
         return 1;
     }
     display_size(g_player.ctx, &g_player.screen_w, &g_player.screen_h);
+    if (!density) density = density_of(g_player.screen_w);
     if (screen_create_window(&g_player.win, g_player.ctx) != 0) {
         player_log("no Screen window (errno %d)", errno);
         return 1;
@@ -1017,7 +1123,8 @@ int main(int argc, char **argv)
         if (screen_create_window_group(g_player.win, group) != 0) player_log("the window's group not made (errno %d): no card can be shown over it", errno);
     }
     screen_request_events(g_player.ctx);
-    if (navigator_request_events(0) != BPS_SUCCESS) player_log("no navigator events (started over SSH?): the app is ended by its own exit");
+    /* (With the extended data: navigator_raw_write is allowed so, put_away's.) */
+    if (navigator_request_events(NAVIGATOR_EXTENDED_DATA) != BPS_SUCCESS) player_log("no navigator events (started over SSH?): the app is ended by its own exit");
     phone_first(false);
     g_player.surface_w = g_player.screen_w;
     g_player.surface_h = g_player.screen_h;
@@ -1154,9 +1261,14 @@ int main(int argc, char **argv)
 
     phone_first(true);
     while (!quit) {
+        static long looked;
         bps_event_t *ev = NULL;
         player_devices_apply();
         player_keyboard_apply();
+        if (g_away) {
+            g_away = false;
+            put_away();
+        }
         player_permissions_apply();
         player_awake_apply();
         player_turn_apply();
@@ -1174,14 +1286,15 @@ int main(int argc, char **argv)
             quit = 1;
             continue;
         }
-        if (bps_get_event(&ev, 200) != BPS_SUCCESS) continue;
-        if (!ev) {
+        /* (By the clock and not where no event comes: an app that reads the phone's sensors has one every few tens of milliseconds, and no wait for one ends without.) */
+        if (since_start() - looked >= 200) {
+            looked = since_start();
             flag_taps();
             player_turn_flag();
             heap_said();
             player_window_flags();
-            continue;
         }
+        if (bps_get_event(&ev, 200) != BPS_SUCCESS || !ev) continue;
         if (g_wake_domain > 0 && bps_event_get_domain(ev) == g_wake_domain) {
             __sync_lock_release(&g_waking);          /* (before the loop's turn takes what was asked: what comes after wakes it again) */
             continue;
@@ -1223,11 +1336,17 @@ int main(int argc, char **argv)
                 player_log_flush();                     /* (the navigator waits a moment, and no longer) */
                 megler_stop();
                 quit = 1;
-            } else if (code == NAVIGATOR_SWIPE_DOWN || code == NAVIGATOR_BACK) {
-                /* BB10 has no Back key: the swipe down from the top edge is it here (the keyboard's while it is up). */
-                if (!player_keyboard_back()) {
-                    int r = megler_back(500, 3000);
+            } else if (code == NAVIGATOR_SWIPE_DOWN || code == NAVIGATOR_BACK || (code == NAVIGATOR_SYSKEY_PRESS && belt_back(ev))) {
+                /* BB10 has no Back key, but for a Classic's: the swipe down from the top edge is it here (the keyboard's while it is up). */
+                const bool belt = code == NAVIGATOR_SYSKEY_PRESS;
+                g_belt_home = false;
+                if (player_keyboard_back()) {
+                    if (belt) belt_answered(MEGLER_BACK_TAKEN, NULL);
+                } else {
+                    /* (The belt's: the navigator is answered within its short wait, belt_answered.) */
+                    const int r = belt ? megler_back_answered(500, 3000, BELT_BY_MS, belt_answered, NULL) : megler_back(500, 3000);
                     player_log("navigator: back (%d)", r);
+                    if (r == MEGLER_BACK_LEAVE && !g_belt_home) put_away();
                 }
             } else if (code == NAVIGATOR_WINDOW_STATE) {
                 g_win_state = (int)navigator_event_get_window_state(ev);
@@ -1235,6 +1354,10 @@ int main(int argc, char **argv)
             } else if (code == NAVIGATOR_DEVICE_LOCK_STATE) {
                 g_locked = navigator_event_get_device_lock_state(ev) != NAVIGATOR_DEVICE_LOCK_STATE_UNLOCKED;
                 win_shown();
+            } else if (code == NAVIGATOR_LOW_MEMORY) {
+                /* (The app itself is told by the core, which looks at the same twice a second: mg_mem_room.) */
+                player_log("navigator: the phone is short of memory (%d)", navigator_event_get_severity(ev));
+                player_gpu_trim();
             } else if (code == NAVIGATOR_APP_STATE) {
                 /* The scheduler's partitions: an app without run_when_backgrounded is stopped behind others (a frozen
                  * process, as Windows' suspended app): what it holds is let go first, and taken back as it runs again. */

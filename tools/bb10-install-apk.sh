@@ -42,7 +42,7 @@ barver="$(printf '%s' "${version:-1}" | tr -c '0-9.\n' '.' | sed 's/\.\.*/./g; s
 
 if [ "$MODE" = --uninstall ]; then
   # The installer takes the package's own id (testDev_... / testRel_...), which its registry lists after "<id>.<...>::".
-  "$SSH" "for P in \$(grep '^$id\.' /pps/system/installer/registeredapps/applications | sed 's/^[^:]*:://; s/,.*//'); do JF=/pps/system/installer/upd/current/job.un.\$P; echo 'action::uninstall' > \$JF; echo \"package_id::\$P\" >> \$JF; echo 'extras::' >> \$JF; chmod 666 \$JF; sleep 6; echo \$P; grep result \$JF; done; rm -f $SHARED/apks/$pkg.apk"
+  "$SSH" "for P in \$(cat /pps/system/installer/registeredapps/applications | grep '^$id\.' | sed 's/^[^:]*:://; s/,.*//'); do JF=/pps/system/installer/upd/current/job.un.\$P; echo 'action::uninstall' > \$JF; echo \"package_id::\$P\" >> \$JF; echo 'extras::' >> \$JF; chmod 666 \$JF; sleep 6; echo \$P; grep result \$JF; done; rm -f $SHARED/apks/$pkg.apk"
   exit 0
 fi
 

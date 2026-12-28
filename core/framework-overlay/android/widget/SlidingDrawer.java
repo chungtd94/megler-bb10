@@ -74,7 +74,7 @@ public class SlidingDrawer extends ViewGroup {
         mVelocityUnits = (int) (1000 * density + 0.5f);
         setAlwaysDrawnWithCacheEnabled(false);
     }
-    @Override public void onFinishInflate() {
+    @Override protected void onFinishInflate() {
         mHandle = findViewById(mHandleId);
         if (mHandle == null) throw new IllegalArgumentException("The handle attribute is must refer to an existing child.");
         /* (A click of a key's: the drawer's own touches never come to the handle.) */
@@ -124,7 +124,7 @@ public class SlidingDrawer extends ViewGroup {
         final long time = getDrawingTime();
         drawChild(c, mHandle, time);
         if (mTracking || mAnimating) {
-            final Bitmap cache = mContent.getDrawingCache();
+            final Bitmap cache = mContent.meglerSnapshot();
             if (cache != null) {
                 c.drawBitmap(cache, mVertical ? 0 : mHandle.getRight(), mVertical ? mHandle.getBottom() : 0, null);
             } else {

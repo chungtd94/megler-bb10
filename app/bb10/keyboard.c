@@ -1,7 +1,7 @@
 /*
  * Megler on BlackBerry 10: the touch keyboard for a Java app's text fields and the phone's clipboard
  * (megler_keyboard_host), and what a Java app asks of the phone (megler_system_host): a link opened, another Megler app
- * started, an app installed.
+ * started, an app installed, the phone's vibration.
  *
  * BB10's virtual keyboard is BPS's: shown and hidden from the thread BPS was set up on, its layout and Enter key chosen
  * for the field, its height in a BPS event; the keys it types come to the window as Screen's keyboard events, a
@@ -12,6 +12,7 @@
 
 #include <bps/navigator.h>
 #include <bps/navigator_invoke.h>
+#include <bps/vibration.h>
 #include <bps/virtualkeyboard.h>
 #include <clipboard/clipboard.h>
 #include <errno.h>
@@ -382,14 +383,64 @@ static bool MEGLER_CB s_install_folder(void *user, const char *host_path, const 
     return true;
 }
 
+/*
+ * android.os.Vibrator (megler_system_host.vibrate_at): the phone's motor, for up to five seconds at a time, which is all BB10 takes too; an app's
+ * patterns are the core's (megler.Vibration). As strongly as the app asks, of BB10's hundred (Alex Nguyen's), and at its full strength, as Android's
+ * is, where an app names none: a key's 20 ms are hardly felt with less. BPS is the main loop's, so it is asked there, a few milliseconds later.
+ */
+static int g_vibrate = -1;                /* milliseconds asked for and not yet begun, 0: to stop; -1: nothing. Under g_lock */
+static int g_vibrate_how;                 /* and how strongly, 1 to 100 */
+static volatile int g_vibrates = 1;       /* whether the phone has a motor, once asked */
+
+static int MEGLER_CB s_vibrate_at(void *user, int ms, int strength)
+{
+    const int how = strength < 0 || strength > 255 ? VIBRATION_INTENSITY_HIGH : (strength * VIBRATION_INTENSITY_HIGH + 127) / 255;
+    (void)user;
+    if (ms >= 0 && g_vibrates) {
+        pthread_mutex_lock(&g_lock);
+        g_vibrate = ms > 5000 ? 5000 : ms;
+        g_vibrate_how = how < 1 ? 1 : how;
+        pthread_mutex_unlock(&g_lock);
+        player_wake();
+    }
+    return g_vibrates;
+}
+
+static int MEGLER_CB s_vibrate(void *user, int ms) { return s_vibrate_at(user, ms, -1); }
+
+static void vibrate_apply(int ms, int how)
+{
+    static bool asked, said;
+    if (!asked) {
+        asked = true;
+        g_vibrates = vibration_is_supported() ? 1 : 0;
+        if (!g_vibrates) player_log("vibration: this phone has none");
+    }
+    if (ms < 0 || !g_vibrates) return;
+    if (vibration_request(ms ? how : 0, ms) != BPS_SUCCESS && !said) {
+        said = true;
+        player_log("vibration: refused (errno %d)", errno);
+    }
+}
+
+static void MEGLER_CB s_to_back(void *user)
+{
+    (void)user;
+    player_put_away();
+}
+
 megler_system_host player_system_host(void)
 {
     megler_system_host h;
     memset(&h, 0, sizeof(h));
     h.open_url = s_open_url;
+    h.to_back = s_to_back;
+    h.web_tabs = true;                     /* (BlackBerry 10's browser is of 2015, and knows no scheme of an app's here) */
     h.launch_app = s_launch;
     h.install_apk = s_install_apk;
     h.install_folder = s_install_folder;
+    h.vibrate = s_vibrate;
+    h.vibrate_at = s_vibrate_at;
     return h;
 }
 
@@ -437,11 +488,14 @@ static void invoke_megler_app(const char *package)
 
 void player_keyboard_apply(void)
 {
-    int want;
+    int want, vibrate, how;
     char url[2048], launch[512], install[700];
     pthread_mutex_lock(&g_lock);
     want = g_want;
     g_want = 0;
+    vibrate = g_vibrate;
+    how = g_vibrate_how;
+    g_vibrate = -1;
     snprintf(url, sizeof(url), "%s", g_url);
     g_url[0] = 0;
     snprintf(launch, sizeof(launch), "%s", g_launch);
@@ -465,9 +519,10 @@ void player_keyboard_apply(void)
     }
     if (launch[0]) invoke_megler_app(launch);
     if (install[0]) invoke_library_install(install);
+    vibrate_apply(vibrate, how);
 }
 
-/* BB10 has no Back key: the swipe down is Back. While the keyboard is up it is the keyboard's (megler_keyboard_host). */
+/* BB10 has no Back key but a Classic's: the swipe down is Back. While the keyboard is up it is the keyboard's (megler_keyboard_host). */
 bool player_keyboard_back(void)
 {
     if (!g_up) return false;
@@ -516,29 +571,47 @@ static void commit_codepoint(unsigned c)
     megler_text_commit(s);
 }
 
-/* A key typed on the virtual keyboard (or a Bluetooth one): Screen's keyboard event. */
+/* A key typed on the virtual keyboard (or a Bluetooth one, or the phone's own): Screen's keyboard event. */
 void player_keyboard_screen(screen_event_t sev)
 {
-    int flags = 0, sym = 0, mods = 0;
+    static const struct { int sym, key; } edits[] = {
+        { KEYCODE_BACKSPACE, MEGLER_TEXT_BACKSPACE }, { KEYCODE_RETURN, MEGLER_TEXT_ENTER }, { KEYCODE_KP_ENTER, MEGLER_TEXT_ENTER }, { KEYCODE_DELETE, MEGLER_TEXT_DELETE },
+        { KEYCODE_LEFT, MEGLER_TEXT_LEFT }, { KEYCODE_RIGHT, MEGLER_TEXT_RIGHT }, { KEYCODE_UP, MEGLER_TEXT_UP }, { KEYCODE_DOWN, MEGLER_TEXT_DOWN },
+        { KEYCODE_HOME, MEGLER_TEXT_HOME }, { KEYCODE_END, MEGLER_TEXT_END },
+    };
+    int flags = 0, sym = 0, cap = 0, mods = 0;
+    size_t i;
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_SYM, &sym);
+    screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_CAP, &cap);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_MODIFIERS, &mods);
+    sym = player_key_norm(sym, cap);
     /* (With no field to type in, or as a shortcut, it is a key: input.c.) */
     if (((!g_field && !g_up) || (mods & KEYMOD_CTRL)) && player_input_key(sev)) return;
-    if (!(flags & KEY_DOWN) || !(flags & KEY_SYM_VALID)) return;
-    switch (sym) {
-    case KEYCODE_BACKSPACE: megler_text_key(MEGLER_TEXT_BACKSPACE); return;
-    case KEYCODE_RETURN: case KEYCODE_KP_ENTER: megler_text_key(MEGLER_TEXT_ENTER); return;
-    case KEYCODE_DELETE: megler_text_key(MEGLER_TEXT_DELETE); return;
-    case KEYCODE_LEFT: megler_text_key(MEGLER_TEXT_LEFT); return;
-    case KEYCODE_RIGHT: megler_text_key(MEGLER_TEXT_RIGHT); return;
-    case KEYCODE_UP: megler_text_key(MEGLER_TEXT_UP); return;
-    case KEYCODE_DOWN: megler_text_key(MEGLER_TEXT_DOWN); return;
-    case KEYCODE_HOME: megler_text_key(MEGLER_TEXT_HOME); return;
-    case KEYCODE_END: megler_text_key(MEGLER_TEXT_END); return;
-    default: break;
+    if (!(flags & KEY_SYM_VALID)) return;
+    for (i = 0; i < sizeof(edits) / sizeof(edits[0]); i++)
+        if (edits[i].sym == sym) {
+            if (flags & KEY_DOWN) megler_text_key(edits[i].key);
+            return;
+        }
+    /*
+     * A key that is no text -- a Classic's menu, Escape, Tab, the volume's -- is the app's with a field in focus too, as Android's fields have it, pressed and let go. Not Shift, Alt and
+     * Sym: the letter comes with them in it, and a field told of Shift alone would hold it for the arrow that comes next, and select.
+     */
+    if (sym >= 0xF000 && sym < 0xF900) {
+        if (sym != 0xF0D3 && sym != KEYCODE_CAPS_LOCK && (sym < KEYCODE_LEFT_SHIFT || sym > KEYCODE_RIGHT_HYPER)) player_input_key(sev);
+        return;
     }
+    if (!(flags & KEY_DOWN)) return;
     if (sym >= 0x20 && (sym < 0xD800 || (sym > 0xDFFF && sym < 0xF000) || (sym >= 0xF900 && sym < 0x110000))) commit_codepoint((unsigned)sym);
+}
+
+/* A trackpad's arrow (Android's KEYCODE_DPAD_*, input.c): in a text field its cursor's. False: there is none, and it is a key. */
+bool player_keyboard_arrow(int key)
+{
+    if (!g_field && !g_up) return false;
+    megler_text_key(key == 19 ? MEGLER_TEXT_UP : key == 20 ? MEGLER_TEXT_DOWN : key == 21 ? MEGLER_TEXT_LEFT : MEGLER_TEXT_RIGHT);
+    return true;
 }
 
 /* -------------------------------------------------------------------------------------------- the screen kept on */

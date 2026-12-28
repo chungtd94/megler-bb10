@@ -63,7 +63,7 @@ public class Paint {
      * A new paint draws smooth edges (since Android 12) and smooth pictures (since 10, whatever flags it is made with): an app written for
      * those makes one and draws. It had neither here, and its circles were jagged and its stretched pictures squares.
      */
-    private static final int ALWAYS = FILTER_BITMAP_FLAG | EMBEDDED_BITMAP_TEXT_FLAG;
+    private static final int ALWAYS = FILTER_BITMAP_FLAG | EMBEDDED_BITMAP_TEXT_FLAG | 0x100 /* DEV_KERN_TEXT_FLAG, hidden */;
     public Paint() { this(ANTI_ALIAS_FLAG); }
     public Paint(int flags) {
         mP[P_COLOR] = 0xFF000000;
@@ -232,7 +232,7 @@ public class Paint {
         mLocales = l;
     }
     public float getTextSize() { return f(mP[P_TEXTSIZE]); }
-    public void setTextSize(float s) { if (s > 0) pf(P_TEXTSIZE, s); }
+    public void setTextSize(float s) { if (s >= 0) pf(P_TEXTSIZE, s); }
     public float getTextScaleX() { return f(mP[P_SCALEX]); }
     public void setTextScaleX(float s) { pf(P_SCALEX, s); }
     public float getTextSkewX() { return f(mP[P_SKEWX]); }

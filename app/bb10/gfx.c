@@ -18,6 +18,7 @@
  * Not done: kerning, text shadows.
  */
 #include "player.h"
+#include "smooth.h"
 #include "text.h"
 #include "../../core/tests/mg_gfx_standin.h"
 
@@ -720,8 +721,6 @@ static void outlines(const glyph_at *glyphs, int n, float width, float x, float 
  * FreeType's own grey masks, each glyph rendered once at its size in pixels -- its width, slant and fake bold with it --
  * and kept, then laid on the canvas by the stand-in (mg_gfx_standin_coverage) through its clip, layers and blend.
  */
-void mg_gfx_standin_coverage(void *canvas, const uint8_t *mask, int mw, int mh, int pitch, int x, int y, const megler_gfx_paint *paint, void *shader);
-bool mg_gfx_standin_matrix(void *canvas, float *m);
 
 typedef struct kept_glyph {
     face *f;
@@ -1231,6 +1230,8 @@ megler_gfx_host player_gfx_host(void)
 {
     megler_gfx_host h;
     g_base = *mg_gfx_standin();
+    /* (Its shapes, clips and pictures smooth -- smooth.c --, and so what the text asks of it: turned, stroked, very large.) */
+    player_smooth_host(&g_base);
     /* (The core flushes a canvas before its memory is read, as the contract says: a window's clear and the black under a
        video wait, and are not written where the video's opaque picture covers them -- TikTok Lite's every frame.) */
     mg_gfx_standin_defer_fills(true);

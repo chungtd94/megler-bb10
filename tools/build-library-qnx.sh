@@ -7,6 +7,9 @@
 #
 #   tools/build-library-qnx.sh            builds; the build number is app/bb10-library/build-number.txt, raised by one
 #   MEGLER_BB10_NO_ROOT=1                 leaves the Android root out (a small BAR, for a phone that has it already)
+#   MEGLER_BB10_GOOGLE=<folder>           Google's APKs for armeabi-v7a, unchanged, as the packages of Megler for Windows 10 Mobile have them: PrebuiltGmsCore.apk (Google Play
+#                                         services), Phonesky.apk (Google Play Store), GoogleServicesFramework.apk, and MicroGGmsCore.apk (microG's Google Play services);
+#                                         build/google by default. Without that folder: a BAR without Google Play, 280 MB smaller
 set -euo pipefail
 NDK="${BBNDK_ROOT:-C:/Users/User/bbndk-10.3.1}"
 export QNX_HOST="$NDK/host_10_3_1_12/win32/x86"
@@ -84,9 +87,20 @@ else
 	echo "(no $SETTINGS_APK: the BAR goes without Android Settings)"
 	NO_SETTINGS=1
 fi
+GOOGLE="${MEGLER_BB10_GOOGLE:-build/google}"
+if [ -d "$GOOGLE" ]; then
+	mkdir -p "$STAGE/google"
+	for a in PrebuiltGmsCore Phonesky GoogleServicesFramework MicroGGmsCore; do cp "$GOOGLE/$a.apk" "$STAGE/google/"; done
+	# (Each the app its name says, and for this processor: Google Play services come in a variant for each.)
+	python "${MEGLER_W10M:-../megler-w10m}/tools/bitgapps-check.py" armeabi-v7a "$STAGE/google" || exit 1
+else
+	echo "(no $GOOGLE: the BAR goes without Google Play)"
+	NO_GOOGLE=1
+fi
 echo "$VERSION.$BUILD" > "$STAGE/version.txt"
 sed "s/@VERSION@/$VERSION/; s/@BUILD@/$BUILD/" $SRC/bar-descriptor.xml > "$STAGE/bar-descriptor.xml"
 [ "${NO_SETTINGS:-0}" = 1 ] && sed -i '/platform-apps/d' "$STAGE/bar-descriptor.xml"
+[ "${NO_GOOGLE:-0}" = 1 ] && sed -i '/path="google"/d' "$STAGE/bar-descriptor.xml"
 if [ "${MEGLER_BB10_NO_ROOT:-0}" = 1 ] || [ ! -f build/android-root.tar ]; then
 	[ -f build/android-root.tar ] || echo "(no build/android-root.tar: the BAR goes without the Android root -- tools/bb10-android-root.sh makes it)"
 	sed -i '/android-root/d' "$STAGE/bar-descriptor.xml"

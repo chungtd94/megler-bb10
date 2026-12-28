@@ -1,25 +1,22 @@
 /*
- * Megler on BlackBerry 10: the pictures an app decodes (megler_gfx_host.image_size / image_decode: BitmapFactory,
- * ImageDecoder, a WebView's and Glide's pictures go there; WebP is the core's own), by the phone's own libraries where the
- * W10M shell has Windows' WIC: JPEG by libjpeg (8, the system's /lib/libjpeg.so.4), GIF's first picture by giflib, BMP
- * here; PNG and ICO stay the stand-in's (core/tests/mg_gfx_standin.c), as before. Until 2026-12-18 the player had only
- * the stand-in's: no JPEG at all -- the camera's photo came to the app as a picture of 0x0.
+ * Megler on BlackBerry 10: the pictures an app decodes and writes (megler_gfx_host.image_size, image_decode, image_encode:
+ * BitmapFactory, ImageDecoder, a WebView's and Glide's pictures go there, and Bitmap.compress; WebP is the core's own), by
+ * libraries where the W10M shell has Windows' WIC: JPEG by libjpeg-turbo (jpeg.c), PNG here (png.c), GIF's first picture by
+ * the phone's giflib, BMP here; ICO stays the stand-in's (core/tests/mg_gfx_standin.c).
  *
  * Pixels go out as the core takes them: 32-bit 0xAARRGGBB, premultiplied, `stride` bytes a row, at the size asked (the
- * picture's own divided by the app's inSampleSize): a JPEG is decoded at the libjpeg scale (1/1, 1/2, 1/4, 1/8) nearest
- * above that size, a row at a time, and each row taken where the size asked falls (as the stand-in samples a PNG).
- * Android's BitmapFactory turns nothing by EXIF either.
+ * picture's own divided by the app's inSampleSize). Android's BitmapFactory turns nothing by EXIF either.
  */
 #include "player.h"
+#include "jpeg.h"
+#include "png.h"
 
 #include <gif_lib.h>
-#include <jpeglib.h>
-#include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-static megler_gfx_host g_prev;          /* the stand-in's, for what is no JPEG, GIF or BMP */
+static megler_gfx_host g_prev;          /* the stand-in's, for what is none of these */
 
 static void put_px(void *pixels, int stride, int x, int y, unsigned a, unsigned r, unsigned g, unsigned b)
 {
@@ -27,153 +24,6 @@ static void put_px(void *pixels, int stride, int x, int y, unsigned a, unsigned 
     if (a < 255) r = r * a / 255, g = g * a / 255, b = b * a / 255;
     /* (little-endian 0xAARRGGBB: B, G, R, A in memory) */
     o[0] = (uint8_t)b, o[1] = (uint8_t)g, o[2] = (uint8_t)r, o[3] = (uint8_t)a;
-}
-
-/* ------------------------------------------------------------------------------------------------------------- JPEG */
-
-static bool is_jpeg(const uint8_t *d, size_t n) { return n > 4 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF; }
-
-typedef struct jerr {
-    struct jpeg_error_mgr mgr;
-    jmp_buf jump;
-} jerr;
-
-static void j_error_exit(j_common_ptr c)
-{
-    jerr *e = (jerr *)c->err;
-    longjmp(e->jump, 1);
-}
-
-static void j_quiet(j_common_ptr c, int level) { (void)c, (void)level; }
-
-/* The bytes as libjpeg's source (the system's libjpeg has no jpeg_mem_src). */
-static void j_init(j_decompress_ptr c) { (void)c; }
-static boolean j_fill(j_decompress_ptr c)
-{
-    static const JOCTET eoi[2] = { 0xFF, JPEG_EOI };
-    /* (a file cut short: an end marker, as libjpeg's own sources give, and the rest is grey) */
-    c->src->next_input_byte = eoi;
-    c->src->bytes_in_buffer = 2;
-    return TRUE;
-}
-static void j_skip(j_decompress_ptr c, long n)
-{
-    if (n <= 0) return;
-    if ((size_t)n > c->src->bytes_in_buffer) {
-        j_fill(c);
-        return;
-    }
-    c->src->next_input_byte += n;
-    c->src->bytes_in_buffer -= (size_t)n;
-}
-static void j_term(j_decompress_ptr c) { (void)c; }
-
-static void j_source(j_decompress_ptr c, struct jpeg_source_mgr *src, const uint8_t *d, size_t n)
-{
-    src->init_source = j_init;
-    src->fill_input_buffer = j_fill;
-    src->skip_input_data = j_skip;
-    src->resync_to_restart = jpeg_resync_to_restart;
-    src->term_source = j_term;
-    src->next_input_byte = d;
-    src->bytes_in_buffer = n;
-    c->src = src;
-}
-
-static bool jpeg_size(const uint8_t *d, size_t n, int *w, int *h)
-{
-    struct jpeg_decompress_struct c;
-    struct jpeg_source_mgr src;
-    jerr e;
-    memset(&c, 0, sizeof(c));
-    c.err = jpeg_std_error(&e.mgr);
-    e.mgr.error_exit = j_error_exit;
-    e.mgr.emit_message = j_quiet;
-    if (setjmp(e.jump)) {
-        jpeg_destroy_decompress(&c);
-        return false;
-    }
-    jpeg_create_decompress(&c);
-    j_source(&c, &src, d, n);
-    jpeg_read_header(&c, TRUE);
-    *w = (int)c.image_width;
-    *h = (int)c.image_height;
-    jpeg_destroy_decompress(&c);
-    return *w > 0 && *h > 0;
-}
-
-/*
- * The picture, or (`part`: left, top, right, bottom in its own pixels) a part of it, at w x h: libjpeg gives the rows from the
- * top, each into the same row's memory, so a map's or a comic's page of 100 MP costs no more of it than its width; those above
- * the part are gone over, those below never read.
- */
-static bool jpeg_decode(const uint8_t *d, size_t n, const int *part, void *pixels, int w, int h, int stride)
-{
-    struct jpeg_decompress_struct c;
-    struct jpeg_source_mgr src;
-    jerr e;
-    JSAMPLE *volatile row = NULL;
-    volatile int y = 0;
-    int denom, at[4];
-    memset(&c, 0, sizeof(c));
-    c.err = jpeg_std_error(&e.mgr);
-    e.mgr.error_exit = j_error_exit;
-    e.mgr.emit_message = j_quiet;
-    if (setjmp(e.jump)) {
-        jpeg_destroy_decompress(&c);
-        free(row);
-        /* (what was decoded before the fault stays: a picture cut short shows its top, as Android's does) */
-        return y > 0;
-    }
-    jpeg_create_decompress(&c);
-    j_source(&c, &src, d, n);
-    jpeg_read_header(&c, TRUE);
-    if (part) {
-        if (part[0] < 0 || part[1] < 0 || part[2] > (int)c.image_width || part[3] > (int)c.image_height || part[2] <= part[0] || part[3] <= part[1]) longjmp(e.jump, 1);
-        memcpy(at, part, sizeof(at));
-    } else {
-        at[0] = at[1] = 0, at[2] = (int)c.image_width, at[3] = (int)c.image_height;
-    }
-    /* The smallest of libjpeg's scales still at least the size asked: an 8 MP photo for a thumbnail costs an eighth. */
-    for (denom = 8; denom > 1; denom /= 2)
-        if ((at[2] - at[0] + denom - 1) / denom >= w && (at[3] - at[1] + denom - 1) / denom >= h) break;
-    c.scale_num = 1;
-    c.scale_denom = (unsigned)denom;
-    c.out_color_space = c.jpeg_color_space == JCS_CMYK || c.jpeg_color_space == JCS_YCCK ? JCS_CMYK : JCS_RGB;
-    c.dct_method = JDCT_IFAST;
-    c.do_fancy_upsampling = denom > 1 ? FALSE : TRUE;
-    jpeg_start_decompress(&c);
-    row = (JSAMPLE *)malloc((size_t)c.output_width * (size_t)c.output_components);
-    if (!row) longjmp(e.jump, 1);
-    {
-        const long long sw = c.output_width, sh = c.output_height, iw = c.image_width, ih = c.image_height, pw = at[2] - at[0], ph = at[3] - at[1];
-        int comps = c.output_components, sy = 0, x;
-        bool cmyk = c.out_color_space == JCS_CMYK, inverted = cmyk && c.saw_Adobe_marker;
-        for (y = 0; y < h; y++) {
-            int want = (int)((2LL * at[1] * h + (2LL * y + 1) * ph) * sh / (2LL * h * ih));
-            while (sy <= want) {
-                JSAMPROW r = row;
-                jpeg_read_scanlines(&c, &r, 1);
-                sy++;
-            }
-            for (x = 0; x < w; x++) {
-                const JSAMPLE *p = row + (size_t)((2LL * at[0] * w + (2LL * x + 1) * pw) * sw / (2LL * w * iw)) * comps;
-                if (cmyk) {
-                    unsigned cc = p[0], m = p[1], yy = p[2], k = p[3];
-                    if (!inverted) cc = 255 - cc, m = 255 - m, yy = 255 - yy, k = 255 - k;
-                    put_px(pixels, stride, x, y, 255, cc * k / 255, m * k / 255, yy * k / 255);
-                } else if (comps == 1) {
-                    put_px(pixels, stride, x, y, 255, p[0], p[0], p[0]);
-                } else {
-                    put_px(pixels, stride, x, y, 255, p[0], p[1], p[2]);
-                }
-            }
-        }
-    }
-    jpeg_abort_decompress(&c);
-    jpeg_destroy_decompress(&c);
-    free(row);
-    return true;
 }
 
 /* -------------------------------------------------------------------------------------------------------------- GIF */
@@ -301,7 +151,8 @@ static bool bmp_decode(const uint8_t *d, size_t n, void *pixels, int w, int h, i
 static MEGLER_CB bool i_size(void *user, const void *data, size_t size, int *width, int *height)
 {
     const uint8_t *d = (const uint8_t *)data;
-    if (is_jpeg(d, size)) return jpeg_size(d, size, width, height);
+    if (player_jpeg_is(d, size)) return player_jpeg_size(d, size, width, height);
+    if (player_png_is(d, size)) return player_png_size(d, size, width, height);
     if (is_gif(d, size)) return gif_size(d, size, width, height);
     if (is_bmp(d, size)) return bmp_size(d, size, width, height);
     return g_prev.image_size && g_prev.image_size(user, data, size, width, height);
@@ -311,7 +162,8 @@ static MEGLER_CB bool i_decode(void *user, const void *data, size_t size, void *
 {
     const uint8_t *d = (const uint8_t *)data;
     if (!pixels || width <= 0 || height <= 0) return false;
-    if (is_jpeg(d, size)) return jpeg_decode(d, size, NULL, pixels, width, height, stride);
+    if (player_jpeg_is(d, size)) return player_jpeg_decode(d, size, NULL, pixels, width, height, stride);
+    if (player_png_is(d, size)) return player_png_decode(d, size, pixels, width, height, stride);
     if (is_gif(d, size)) return gif_decode(d, size, pixels, width, height, stride);
     if (is_bmp(d, size)) return bmp_decode(d, size, pixels, width, height, stride);
     return g_prev.image_decode && g_prev.image_decode(user, data, size, pixels, width, height, stride);
@@ -321,8 +173,19 @@ static MEGLER_CB bool i_decode(void *user, const void *data, size_t size, void *
 static MEGLER_CB bool i_decode_part(void *user, const void *data, size_t size, const int *part, void *pixels, int width, int height, int stride)
 {
     (void)user;
-    return pixels && part && width > 0 && height > 0 && is_jpeg((const uint8_t *)data, size) &&
-           jpeg_decode((const uint8_t *)data, size, part, pixels, width, height, stride);
+    return pixels && part && width > 0 && height > 0 && player_jpeg_is((const uint8_t *)data, size) &&
+           player_jpeg_decode((const uint8_t *)data, size, part, pixels, width, height, stride);
+}
+
+/*
+ * Bitmap.compress. The stand-in's made a PNG of whatever was asked for: a photograph an app sent on as a JPEG was a PNG by
+ * that name, ten times its size, and the quality asked for meant nothing.
+ */
+static MEGLER_CB bool i_encode(void *user, const void *pixels, int width, int height, int stride, int format, int quality, megler_gfx_write write, void *sink)
+{
+    (void)user;
+    if (format == MEGLER_GFX_JPEG) return player_jpeg_encode(pixels, width, height, stride, quality, write, sink);
+    return player_png_encode(pixels, width, height, stride, write, sink);
 }
 
 void player_images_host(megler_gfx_host *h)
@@ -331,4 +194,5 @@ void player_images_host(megler_gfx_host *h)
     h->image_size = i_size;
     h->image_decode = i_decode;
     h->image_decode_part = i_decode_part;
+    h->image_encode = i_encode;
 }

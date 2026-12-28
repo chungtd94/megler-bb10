@@ -146,6 +146,16 @@ void *mg_artvm_direct_buffer(mg_jobj *o, i64 *capacity);
 void *mg_artvm_array_address(mg_jobj *o);
 /* A host thread as one of the app's (mg_dvm_thread_attach) and its end (mg_dvm_thread_detach); an object thrown. */
 bool mg_artvm_attach(const char *name, bool daemon);
+/*
+ * Native code's own call that C answers with Java's code (a function of libmediandk's: drivers/mg_java_nmedia.c), a scope as a native
+ * method is: the arrays C makes or is given in it are its own copies, written back and forgotten as it ends, and the handles let go of.
+ * Outside a native method there is no such end, and each array would be written back and read again by every later call of the thread's.
+ */
+typedef struct mg_artvm_call { void *arrays; int n, cap; } mg_artvm_call;
+void mg_artvm_call_begin(mg_artvm_call *c);
+void mg_artvm_call_end(mg_artvm_call *c);
+/* A thread of the app's ends: one that only the layer had made known to ART is made unknown to it. */
+void mg_artvm_thread_ends(void);
 void mg_artvm_detach(void);
 void mg_artvm_throw_object(mg_jobj *e);
 /* A shared library of the app's on its own class loader (megler.Native.appLibraryPaths), and those so far ("a:b"), or NULL. */
@@ -188,11 +198,13 @@ void mg_artvm_native_allocation(i64 bytes);
  */
 void mg_artvm_heap_bound(bool large_heap);
 void mg_artvm_heap_short(const char *why);
-void mg_artvm_heap_out(const char *why);
+void mg_artvm_heap_out(const char *why, u64 bytes);      /* (`bytes`: what it wanted, 0 where that is no matter) */
 void mg_artvm_heap_low(const char *why);
 bool mg_artvm_heap_await(void);
 void mg_artvm_heap_tick(void);
 bool mg_artvm_heap_give(const char *why);
+/* And nor did the picture after a collection: the last of what the heap may still grow into, but for 24 MB, where no reserve of addresses is left (heap_last). */
+bool mg_artvm_heap_give_last(const char *why);
 void mg_artvm_heap_said(char *out, size_t cap);
 /*
  * Whether that check has something to do: the limit still undecided, and the addresses said to run short or room made for an

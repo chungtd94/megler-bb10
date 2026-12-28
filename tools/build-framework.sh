@@ -78,7 +78,7 @@ fi
 
 if [ "$FORCE" = 0 ] && [ -f "$DEX" ] && [ "$(cat "$OUT/integrity-tools" 2> /dev/null)" = "$INTEGRITY" ] \
    && [ -z "$(find "$FW/src" "$FW/gen-src" "$FW/stubs" "$OVERLAY" "$0" "$ROOT/tools/framework-sources.py" -newer "$DEX" -type f -print -quit)" ]; then
-  echo "build/framework/megler-framework.dex is newer than its sources ($(( $(stat -c%s "$DEX") / 1024 )) KB), $INTEGRITY_SAID"
+  echo "build/framework/megler-framework.dex is newer than its sources ($(( $(wc -c < "$DEX" | tr -d " ") / 1024 )) KB), $INTEGRITY_SAID"
   exit 0
 fi
 
@@ -89,7 +89,7 @@ rm -rf "$OUT/stubs" "$OUT/classes" "$OUT/dex"
 mkdir -p "$OUT/stubs" "$OUT/classes" "$OUT/dex"
 # javac is a Windows program: it is given the lists as files, with drive letters and forward slashes.
 win() { sed -E 's|^/([a-zA-Z])/|\1:/|; s|.*|"&"|'; }
-m() { cygpath -m "$1"; }
+if command -v cygpath >/dev/null 2>&1; then m() { cygpath -m "$1"; }; else m() { printf "%s" "$1"; }; fi
 
 python "$ROOT/tools/framework-sources.py" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$OUT")" ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}
 
@@ -102,6 +102,10 @@ echo "framework: $(find "$OUT/classes" -name '*.class' | wc -l) classes compiled
 # The methods that are signatures alone, for the runtime to say when an app first calls one (tools/list-stubs.py).
 python "$ROOT/tools/list-stubs.py" "$(m "$OUT/classes")" "$(m "$OUT/sources.txt")" "$(m "$FW")" "$(m "$OVERLAY")" "$(m "$OUT/megler-stubs.txt")" \
   || { echo "tools/list-stubs.py failed" >&2; exit 1; }
+# Nothing narrower than Android has it: an app's call of TextView.onSaveInstanceState was an IllegalAccessError (tools/framework-access.py).
+for p in android-35 "$PLATFORM"; do [ -f "$SDK/platforms/$p/android.jar" ] && break; done
+python "$ROOT/tools/framework-access.py" "$(m "$SDK/platforms/$p/android.jar")" "$(m "$OUT/classes")" > "$OUT/access.txt" \
+  || { cat "$OUT/access.txt" >&2; echo "the framework has these narrower or otherwise than Android (tools/framework-access.py)" >&2; exit 1; }
 # --min-api 26 as the original: interfaces keep their default and static methods; lambdas become classes.
 "$JDK/bin/java" -cp "$(m "$D8")" com.android.tools.r8.D8 --release --min-api 26 --lib "$(m "$LIB")" --output "$(m "$OUT/dex")" "$(m "$OUT/classes.jar")" 2> "$OUT/d8.log" \
   || { head -40 "$OUT/d8.log" >&2; echo "d8 failed (build/framework/d8.log)" >&2; exit 1; }
@@ -122,11 +126,11 @@ rm -rf "$OUT/dex" "$OUT/classes" "$OUT/stubs" "$OUT/classes.jar"
   $(for n in $(seq 2 "$PARTS"); do m "$OUT/megler-framework-classes$n.dex"; done) || { echo "tools/framework-stub-bits.py failed" >&2; exit 1; }
 MORE=""
 if [ "$PARTS" = 2 ]; then
-  MORE=" and a second DEX file of it (megler-framework-classes2.dex, $(( $(stat -c%s "$OUT/megler-framework-classes2.dex") / 1024 )) KB)"
+  MORE=" and a second DEX file of it (megler-framework-classes2.dex, $(( $(wc -c < "$OUT/megler-framework-classes2.dex" | tr -d " ") / 1024 )) KB)"
 elif [ "$PARTS" -gt 2 ]; then
   MORE=" and $((PARTS - 1)) more DEX files of it (megler-framework-classes2.dex to classes$PARTS.dex, $(( $(cat "$OUT"/megler-framework-classes*.dex | wc -c) / 1024 )) KB)"
 fi
-echo "built build/framework/megler-framework.dex ($(( $(stat -c%s "$DEX") / 1024 )) KB)$MORE, $INTEGRITY_SAID"
+echo "built build/framework/megler-framework.dex ($(( $(wc -c < "$DEX" | tr -d " ") / 1024 )) KB)$MORE, $INTEGRITY_SAID"
 # Nothing final that Android leaves open: ART refuses an app's class that overrides it (tools/framework-finals.py).
 DEXDUMP="$SDK/build-tools/${MEGLER_BUILD_TOOLS_VERSION:-29.0.3}/dexdump.exe"; [ -x "$DEXDUMP" ] || DEXDUMP="${DEXDUMP%.exe}"
 SDKJAR="$SDK/platforms/android-35/android.jar"; [ -f "$SDKJAR" ] || SDKJAR="$SDK/platforms/android-29/android.jar"

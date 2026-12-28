@@ -9,10 +9,12 @@
 #ifndef MEGLER_BB10_LIBRARY_HPP
 #define MEGLER_BB10_LIBRARY_HPP
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QProcess>
 #include <QMap>
 #include <QStringList>
+#include <QTimer>
 #include <QVariant>
 #include <bb/system/SystemUiResult>
 
@@ -25,6 +27,7 @@ class Library : public QObject {
     Q_PROPERTY(QVariantList apps READ apps NOTIFY appsChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+    Q_PROPERTY(bool otaRuns READ otaRuns NOTIFY statusChanged)
     Q_PROPERTY(QString version READ version CONSTANT)
     Q_PROPERTY(QString otaState READ otaState NOTIFY otaChanged)
     Q_PROPERTY(int outdated READ outdated NOTIFY appsChanged)
@@ -34,8 +37,10 @@ public:
 
     QVariantList apps() const { return m_apps; }
     /* What the library is doing; and while it does nothing else, whose code is being compiled (Compile.cpp). */
-    QString status() const { return m_status.isEmpty() ? compileStatus() : m_status; }
-    bool busy() const { return m_proc != 0; }
+    QString status() const { return !m_status.isEmpty() ? m_status : otaRuns() ? m_otaState : compileStatus(); }
+    bool busy() const { return m_proc != 0 || otaRuns(); }
+    /* A newer Megler is being downloaded. */
+    bool otaRuns() const { return m_otaProc != 0 && m_otaTimer != 0 && m_otaTimer->isActive(); }
     QString version() const;
 
     /* Texts: the W10M shell's (strings/<language>.json) with BB10's own over them (strings/bb10.<language>.json). */
@@ -73,6 +78,7 @@ public:
     /* Google Play (the W10M shell's ui/GooglePlay): the question at the first start, where Megler has Google's APKs. */
     Q_INVOKABLE bool googlePlayBundled() const;
     Q_INVOKABLE void answerGooglePlay(bool wanted);
+    Q_INVOKABLE void chooseGoogleServices(const QString &chosen, const QString &before);
     Q_INVOKABLE bool googleServicesInstalled() const;
 
     /* An app's permissions (the W10M shell's PermissionsScreen): the groups its manifest asks for, and what is kept. */
@@ -187,10 +193,13 @@ private:
     QNetworkAccessManager *m_net;
     QProcess *m_otaProc;
     class QTimer *m_otaTimer;
+    void otaFailed(const QString &why);
     QString m_otaState, m_otaUrl, m_otaVersion, m_otaDigest, m_otaFile;
+    bool m_otaStopped;
     qint64 m_otaSize;
     void googlePlayTick();
     void keepAwake(bool on);
+    void nothingOfOurs();
     void readFlags();
     /* Update All by itself at the first start of a new Megler (LibraryMore.cpp), and whether one is under way. */
     void afterUpdateStart();
@@ -223,7 +232,9 @@ private:
     /* While an app is in front of its user nothing is compiled, but for the app that this one asked to have installed: which app each was asked for by. */
     class QTimer *m_compileWait;
     QString m_compileWaitsFor;
+    bool m_compileRests;                             /* till the phone has cooled */
     bool m_front;                                    /* the library itself is on the screen (once it came back to it): then no app is */
+    QElapsedTimer m_frontFor;                        /* since it came there, or was started */
     QMap<QString, QString> m_askedBy;
 };
 

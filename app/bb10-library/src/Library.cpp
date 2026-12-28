@@ -4,6 +4,7 @@
 #include <bb/cascades/ScreenIdleMode>
 #include <bb/cascades/Window>
 #include <bb/data/JsonDataAccess>
+#include <bb/device/DisplayInfo>
 #include <bb/system/InvokeManager>
 #include <bb/system/InvokeRequest>
 #include <bb/system/InvokeTargetReply>
@@ -17,6 +18,8 @@
 #include <QLocale>
 #include <QTextStream>
 #include <QTimer>
+
+#include <fcntl.h>
 
 static const char *const SHARED = "/accounts/1000/shared/misc/megler";
 
@@ -52,6 +55,13 @@ static void removeFromApps(const QString &path)
     QProcess::execute("rm", QStringList() << "-rf" << path << path + ".name");
 }
 
+/* What an app handed over and nobody took in, two days after: Play Store's own update of 74 MB lay there for eight. */
+static void forgottenRemoved()
+{
+    foreach (const QFileInfo &f, QDir(shared("from-apps")).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot))
+        if (!f.fileName().endsWith(".name") && f.lastModified().secsTo(QDateTime::currentDateTime()) > 2 * 86400) removeFromApps(f.filePath());
+}
+
 Library::Library(QObject *parent)
     : QObject(parent), m_proc(0), m_homeAll(false), m_updateAll(false), m_otaAtStart(false), m_net(0), m_otaProc(0), m_otaTimer(0), m_otaSize(0),
       m_invoke(new bb::system::InvokeManager(this)), m_settleTimer(0), m_settleHad(0), m_freed(0), m_freeFailed(0), m_freeing(false),
@@ -65,6 +75,9 @@ Library::Library(QObject *parent)
     m_compileWait->setSingleShot(true);
     connect(m_compileWait, SIGNAL(timeout()), this, SLOT(compileNext()));
     m_front = false;
+    m_otaStopped = false;
+    m_frontFor.start();
+    m_compileRests = false;
     connect(QCoreApplication::instance(), SIGNAL(fullscreen()), this, SLOT(onFront()));
     connect(QCoreApplication::instance(), SIGNAL(thumbnail()), this, SLOT(onBehind()));
     connect(QCoreApplication::instance(), SIGNAL(invisible()), this, SLOT(onBehind()));
@@ -73,6 +86,7 @@ Library::Library(QObject *parent)
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)), this, SLOT(onInvokedWith(const bb::system::InvokeRequest &)));
     QDir().mkpath(shared("logs"));
     QDir().mkpath(shared("inbox"));
+    forgottenRemoved();
     log(QString("library: Megler %1 started").arg(version()));
     loadStrings();
     reload();
@@ -412,6 +426,15 @@ void Library::queue(const QString &what, const QString &arg)
     if (!m_proc) next();
 }
 
+/* The dots an inch apps are told of, by which a bundle's splits are chosen: Megler's setting, else by the screen, as the player has it (app/bb10/player.c, density_of). */
+static int densityOf(const QString &set)
+{
+    const QSize screen = bb::device::DisplayInfo().pixelSize();
+    const int across = qMin(screen.width(), screen.height());
+    if (set.toInt() > 0) return set.toInt();
+    return across >= 1000 ? 480 : across >= 650 || across <= 0 ? 320 : 240;
+}
+
 void Library::next()
 {
     if (m_proc || m_queue.isEmpty()) {
@@ -437,14 +460,29 @@ void Library::next()
     QStringList env = QProcess::systemEnvironment();
     env << "MEGLER_PLAYER=" + appDir() + "/megler-player";
     env << "MEGLER_LANGS=" + phoneLocale().section('-', 0, 0) + ",en";
+    env << "MEGLER_DPI=" + QString::number(densityOf(setting("megler.density")));
     m_proc->setEnvironment(env);
     connect(m_proc, SIGNAL(readyRead()), this, SLOT(onOutput()));
     connect(m_proc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onFinished(int, QProcess::ExitStatus)));
     log(QString("library: %1 %2").arg(m_current.what, m_current.arg));
+    nothingOfOurs();
     m_proc->start("/bin/sh", QStringList() << appDir() + "/megler-lib.sh" << m_current.what << m_current.arg);
     m_status = stepText("step: " + m_current.what + " " + m_current.arg);
     emit statusChanged();
     keepAwake(true);
+}
+
+/*
+ * What this process has open is none of a child's: its windows', the home screen's, the keyboard service's. The last kept Megler from ending on 2026-12-28, as
+ * the system closed it for a new one while a child was installing an app: its one thread left stood in a message to that service, and only the phone's restart
+ * helped.
+ */
+void Library::nothingOfOurs()
+{
+    for (int fd = 3; fd < 1024; fd++) {
+        const int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0 && !(flags & FD_CLOEXEC)) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
 }
 
 /* The screen kept on while the library works (BB10 locks it, and stops an app that is not in front, in a minute). */

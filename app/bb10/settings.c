@@ -8,7 +8,7 @@
  *   megler.accent          the accent colour, RRGGBB in hex; none: Megler's own
  *   megler.timezone        the tzdata zone ("Europe/Moscow"); none: the phone's, as best it is known (local_zone)
  *   megler.location        "phone", or "place" for megler.location.place's "latitude,longitude"
- *   megler.density         the apps' density in dpi (320 when none)
+ *   megler.density         the apps' density in dpi (none: by the screen, player.c's density_of)
  *
  * and an app's own, which win over Megler's: app.<package>.locale, app.<package>.night, app.<package>.density.
  */

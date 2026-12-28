@@ -166,13 +166,9 @@ enum {
 };
 
 int *mg_errno_ptr(void);
-/* vsnprintf as bionic answers it (mg_printf.c), which a guest's printf family is given where the host's own will not do: QNX's. */
+/* vsnprintf as bionic answers it (mg_printf.c), which a guest's printf family is given on every host. */
 int mg_vsnprintf(char *out, size_t cap, const char *fmt, va_list ap);
-#if defined(__QNXNTO__)
 #define mg_guest_vsnprintf mg_vsnprintf
-#else
-#define mg_guest_vsnprintf vsnprintf
-#endif
 int mg_guest_snprintf(char *out, size_t cap, const char *fmt, ...);
 /* argv as the kernel lays it out for a process, envp (empty) and the auxiliary vector after it: what a library's init
    functions are given (mg_libc_misc.c). */
@@ -239,6 +235,8 @@ typedef struct mg_gthread {
     void *altstack_sp;
     u32 altstack_size;
     volatile i32 altstack_in;
+    /* The look it makes for signals next is that of a thread stopped in the middle of the app's code (mg_libc_misc.c, signals_interrupted). */
+    bool sig_cut;
     /* Signals sent to the thread (mg_libc_misc.c, "signals"). */
     volatile i32 sig_pending;          /* bit n-1: signal n is waiting for its handler */
     u32 sig_blocked;                   /* the thread's signal mask */
@@ -676,6 +674,8 @@ char *mg_fs_host_path(const char *guest_path);
  * files at /data/data/<package>, when they lie in a folder mounted at `at` too); NULL for a file that is not in it.
  */
 char *mg_fs_shared_path(const char *guest_path, const char *at);
+/* Whether native code of the app's has the file at this path of the host's open. */
+bool mg_fs_host_file_open(const char *host_path);
 const char *mg_fs_internal_dir(void);  /* guest paths */
 const char *mg_fs_external_dir(void);
 const char *mg_fs_package(void);
@@ -706,6 +706,10 @@ bool mg_mmap_fork_unsupported(void);
 bool mg_bionic_has_arm64_process_host(void);
 /* The same, waiting for each mapping's turn, for the mappings of up to `largest` bytes (0: all): every few seconds. */
 void mg_mem_write_back_all(size_t largest);
+/* For the tests: no write-back is begun until it is let go of again, and none is under way: the files stay as one left them. */
+void mg_mem_write_back_hold(bool on);
+/* For the tests: how many mappings were written back as they were found, not of one moment, as the app wrote into them at every look. */
+u32 mg_mem_write_back_unsteady(void);
 /* All of them, waiting for the lock no later than `deadline` (monotonic ns), false when it gave up: as the app is suspended. */
 bool mg_mem_write_back_all_until(u64 deadline);
 /* A look at who holds the mappings' lock (mg_holder_look), for the hang report: false when nobody does. */
@@ -721,6 +725,8 @@ extern void (*volatile mg_mem_write_back_io_hook)(void);
  */
 bool mg_mem_file_copies(void);
 void mg_mem_file_written(void *file, u64 at, const void *buf, size_t n);
+/* The file cut, or grown (ftruncate, an open with O_TRUNC): a mapping of it nobody wrote into since is to be written back all the same. */
+void mg_mem_file_cut(void *file);
 /* What madvise has given back to the host so far, and how much of it was touched (committed) again since. */
 void mg_mmap_given_back(u64 *given, u64 *again);
 /* The faults the mmap layer repaired, by kind, since the start: given back and touched again, repaired by another thread

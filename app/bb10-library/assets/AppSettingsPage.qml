@@ -105,7 +105,8 @@ Page {
                     Option { text: "280 dpi"; value: "280"; selected: density.cur == value },
                     Option { text: "320 dpi"; value: "320"; selected: density.cur == value },
                     Option { text: "360 dpi"; value: "360"; selected: density.cur == value },
-                    Option { text: "400 dpi"; value: "400"; selected: density.cur == value }
+                    Option { text: "400 dpi"; value: "400"; selected: density.cur == value },
+                    Option { text: "480 dpi"; value: "480"; selected: density.cur == value }
                 ]
                 onSelectedValueChanged: if (selectedValue) page.pick("density", selectedValue)
             }

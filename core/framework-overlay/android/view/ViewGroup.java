@@ -114,6 +114,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         public LayoutParams(int w, int h) { width = w; height = h; }
         public LayoutParams(LayoutParams o) { width = o.width; height = o.height; }
         LayoutParams() {}
+        protected void encodeProperties(android.view.ViewHierarchyEncoder encoder) {}
         protected void setBaseAttributes(TypedArray a, int wi, int hi) { width = a.getLayoutDimension(wi, "layout_width"); height = a.getLayoutDimension(hi, "layout_height"); }
         public void resolveLayoutDirection(int d) {}
         protected static String sizeToString(int s) { return s == WRAP_CONTENT ? "wrap-content" : s == MATCH_PARENT ? "match-parent" : String.valueOf(s); }
@@ -122,58 +123,449 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         public void onDebugDraw(android.view.View p0, android.graphics.Canvas p1, android.graphics.Paint p2) {}
         // ---- end of generated members (LayoutParams)
     }
-    public static class MarginLayoutParams extends LayoutParams {
-        public int leftMargin, topMargin, rightMargin, bottomMargin;
-        private int mStart = Integer.MIN_VALUE, mEnd = Integer.MIN_VALUE;
+    /* (Android 14's; less what draws and tells it to tools.) */
+    public static class MarginLayoutParams extends ViewGroup.LayoutParams {
+        /**
+         * The left margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        public int leftMargin;
+
+        /**
+         * The top margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        public int topMargin;
+
+        /**
+         * The right margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        public int rightMargin;
+
+        /**
+         * The bottom margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        public int bottomMargin;
+
+        /**
+         * The start margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        private int startMargin = DEFAULT_MARGIN_RELATIVE;
+
+        /**
+         * The end margin in pixels of the child. Margin values should be positive.
+         * Call {@link ViewGroup#setLayoutParams(LayoutParams)} after reassigning a new value
+         * to this field.
+         */
+        private int endMargin = DEFAULT_MARGIN_RELATIVE;
+
+        /**
+         * The default start and end margin.
+         * @hide
+         */
+        public static final int DEFAULT_MARGIN_RELATIVE = Integer.MIN_VALUE;
+
+        /**
+         * Bit  0: layout direction
+         * Bit  1: layout direction
+         * Bit  2: left margin undefined
+         * Bit  3: right margin undefined
+         * Bit  4: is RTL compatibility mode
+         * Bit  5: need resolution
+         *
+         * Bit 6 to 7 not used
+         *
+         * @hide
+         */
+        byte mMarginFlags;
+
+        private static final int LAYOUT_DIRECTION_MASK = 0x00000003;
+        private static final int LEFT_MARGIN_UNDEFINED_MASK = 0x00000004;
+        private static final int RIGHT_MARGIN_UNDEFINED_MASK = 0x00000008;
+        private static final int RTL_COMPATIBILITY_MODE_MASK = 0x00000010;
+        private static final int NEED_RESOLUTION_MASK = 0x00000020;
+
+        private static final int DEFAULT_MARGIN_RESOLVED = 0;
+        private static final int UNDEFINED_MARGIN = DEFAULT_MARGIN_RELATIVE;
+
+        /**
+         * Creates a new set of layout parameters. The values are extracted from
+         * the supplied attributes set and context.
+         *
+         * @param c the application environment
+         * @param attrs the set of attributes from which to extract the layout
+         *              parameters' values
+         */
         public MarginLayoutParams(Context c, AttributeSet attrs) {
-            TypedArray a = c.obtainStyledAttributes(attrs, megler.S.ViewGroup_MarginLayout);
-            setBaseAttributes(a, megler.S.ViewGroup_MarginLayout_layout_width, megler.S.ViewGroup_MarginLayout_layout_height);
-            int m = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_margin, -1);
-            if (m >= 0) leftMargin = topMargin = rightMargin = bottomMargin = m;
-            else {
-                int h = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginHorizontal, -1), v = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginVertical, -1);
-                if (h >= 0) leftMargin = rightMargin = h;
-                if (v >= 0) topMargin = bottomMargin = v;
-                if (h < 0) { leftMargin = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginLeft, 0); rightMargin = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginRight, 0); }
-                if (v < 0) { topMargin = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginTop, 0); bottomMargin = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginBottom, 0); }
-                mStart = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginStart, Integer.MIN_VALUE);
-                mEnd = a.getDimensionPixelSize(megler.S.ViewGroup_MarginLayout_layout_marginEnd, Integer.MIN_VALUE);
-                if (mStart != Integer.MIN_VALUE) leftMargin = mStart;
-                if (mEnd != Integer.MIN_VALUE) rightMargin = mEnd;
+            super();
+
+            TypedArray a = c.obtainStyledAttributes(attrs, com.android.internal.R.styleable.ViewGroup_MarginLayout);
+            setBaseAttributes(a,
+                    com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_width,
+                    com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_height);
+
+            int margin = a.getDimensionPixelSize(
+                    com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_margin, -1);
+            if (margin >= 0) {
+                leftMargin = margin;
+                topMargin = margin;
+                rightMargin= margin;
+                bottomMargin = margin;
+            } else {
+                int horizontalMargin = a.getDimensionPixelSize(
+                        com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginHorizontal, -1);
+                int verticalMargin = a.getDimensionPixelSize(
+                        com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginVertical, -1);
+
+                if (horizontalMargin >= 0) {
+                    leftMargin = horizontalMargin;
+                    rightMargin = horizontalMargin;
+                } else {
+                    leftMargin = a.getDimensionPixelSize(
+                            com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginLeft,
+                            UNDEFINED_MARGIN);
+                    if (leftMargin == UNDEFINED_MARGIN) {
+                        mMarginFlags |= LEFT_MARGIN_UNDEFINED_MASK;
+                        leftMargin = DEFAULT_MARGIN_RESOLVED;
+                    }
+                    rightMargin = a.getDimensionPixelSize(
+                            com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginRight,
+                            UNDEFINED_MARGIN);
+                    if (rightMargin == UNDEFINED_MARGIN) {
+                        mMarginFlags |= RIGHT_MARGIN_UNDEFINED_MASK;
+                        rightMargin = DEFAULT_MARGIN_RESOLVED;
+                    }
+                }
+
+                startMargin = a.getDimensionPixelSize(
+                        com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginStart,
+                        DEFAULT_MARGIN_RELATIVE);
+                endMargin = a.getDimensionPixelSize(
+                        com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginEnd,
+                        DEFAULT_MARGIN_RELATIVE);
+
+                if (verticalMargin >= 0) {
+                    topMargin = verticalMargin;
+                    bottomMargin = verticalMargin;
+                } else {
+                    topMargin = a.getDimensionPixelSize(
+                            com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginTop,
+                            DEFAULT_MARGIN_RESOLVED);
+                    bottomMargin = a.getDimensionPixelSize(
+                            com.android.internal.R.styleable.ViewGroup_MarginLayout_layout_marginBottom,
+                            DEFAULT_MARGIN_RESOLVED);
+                }
+
+                if (isMarginRelative()) {
+                   mMarginFlags |= NEED_RESOLUTION_MASK;
+                }
             }
+
+            if (View.isRtlCompatibilityMode()) {
+                mMarginFlags |= RTL_COMPATIBILITY_MODE_MASK;
+            }
+
+            // Layout direction is LTR by default
+            mMarginFlags |= LAYOUT_DIRECTION_LTR;
+
             a.recycle();
         }
-        public MarginLayoutParams(int w, int h) { super(w, h); }
-        public MarginLayoutParams(MarginLayoutParams o) { super(o); leftMargin = o.leftMargin; topMargin = o.topMargin; rightMargin = o.rightMargin; bottomMargin = o.bottomMargin; mStart = o.mStart; mEnd = o.mEnd; }
-        public MarginLayoutParams(LayoutParams o) { super(o); }
-        public void setMargins(int l, int t, int r, int b) { leftMargin = l; topMargin = t; rightMargin = r; bottomMargin = b; mStart = mEnd = Integer.MIN_VALUE; }
-        public void setMarginsRelative(int s, int t, int e, int b) { setMargins(s, t, e, b); mStart = s; mEnd = e; }
-        public void setMarginStart(int s) { mStart = s; leftMargin = s; }
-        public void setMarginEnd(int e) { mEnd = e; rightMargin = e; }
-        public int getMarginStart() { return mStart != Integer.MIN_VALUE ? mStart : leftMargin; }
-        public int getMarginEnd() { return mEnd != Integer.MIN_VALUE ? mEnd : rightMargin; }
-        public boolean isMarginRelative() { return mStart != Integer.MIN_VALUE || mEnd != Integer.MIN_VALUE; }
-        private int mLayoutDirection = View.LAYOUT_DIRECTION_LTR;
-        public void setLayoutDirection(int d) { mLayoutDirection = d == View.LAYOUT_DIRECTION_RTL ? d : View.LAYOUT_DIRECTION_LTR; }
-        public int getLayoutDirection() { return mLayoutDirection; }
-        public boolean isLayoutRtl() { return mLayoutDirection == View.LAYOUT_DIRECTION_RTL; }
-        /** Start and end margins to left and right, for the direction the view lays out in. */
-        @Override public void resolveLayoutDirection(int d) {
-            setLayoutDirection(d);
-            boolean rtl = isLayoutRtl();
-            if (mStart != Integer.MIN_VALUE) { if (rtl) rightMargin = mStart; else leftMargin = mStart; }
-            if (mEnd != Integer.MIN_VALUE) { if (rtl) leftMargin = mEnd; else rightMargin = mEnd; }
+
+        public MarginLayoutParams(int width, int height) {
+            super(width, height);
+
+            mMarginFlags |= LEFT_MARGIN_UNDEFINED_MASK;
+            mMarginFlags |= RIGHT_MARGIN_UNDEFINED_MASK;
+
+            mMarginFlags &= ~NEED_RESOLUTION_MASK;
+            mMarginFlags &= ~RTL_COMPATIBILITY_MODE_MASK;
         }
-        // ---- generated by tools/compat/fillmembers.py (MarginLayoutParams): the platform's members this class does not write (signatures only)
-        public static final int DEFAULT_MARGIN_RELATIVE = -2147483648;
-        public void copyMarginsFrom(android.view.ViewGroup.MarginLayoutParams p0) {}
-        public void onDebugDraw(android.view.View p0, android.graphics.Canvas p1, android.graphics.Paint p2) {}
-        // ---- end of generated members (MarginLayoutParams)
+
+        /**
+         * Copy constructor. Clones the width, height and margin values of the source.
+         *
+         * @param source The layout params to copy from.
+         */
+        public MarginLayoutParams(MarginLayoutParams source) {
+            this.width = source.width;
+            this.height = source.height;
+
+            this.leftMargin = source.leftMargin;
+            this.topMargin = source.topMargin;
+            this.rightMargin = source.rightMargin;
+            this.bottomMargin = source.bottomMargin;
+            this.startMargin = source.startMargin;
+            this.endMargin = source.endMargin;
+
+            this.mMarginFlags = source.mMarginFlags;
+        }
+
+        public MarginLayoutParams(LayoutParams source) {
+            super(source);
+
+            mMarginFlags |= LEFT_MARGIN_UNDEFINED_MASK;
+            mMarginFlags |= RIGHT_MARGIN_UNDEFINED_MASK;
+
+            mMarginFlags &= ~NEED_RESOLUTION_MASK;
+            mMarginFlags &= ~RTL_COMPATIBILITY_MODE_MASK;
+        }
+
+        /**
+         * @hide Used internally.
+         */
+        public final void copyMarginsFrom(MarginLayoutParams source) {
+            this.leftMargin = source.leftMargin;
+            this.topMargin = source.topMargin;
+            this.rightMargin = source.rightMargin;
+            this.bottomMargin = source.bottomMargin;
+            this.startMargin = source.startMargin;
+            this.endMargin = source.endMargin;
+
+            this.mMarginFlags = source.mMarginFlags;
+        }
+
+        /**
+         * Sets the margins, in pixels. A call to {@link android.view.View#requestLayout()} needs
+         * to be done so that the new margins are taken into account. Left and right margins may be
+         * overridden by {@link android.view.View#requestLayout()} depending on layout direction.
+         * Margin values should be positive.
+         *
+         * @param left the left margin size
+         * @param top the top margin size
+         * @param right the right margin size
+         * @param bottom the bottom margin size
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginLeft
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginTop
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginRight
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginBottom
+         */
+        public void setMargins(int left, int top, int right, int bottom) {
+            leftMargin = left;
+            topMargin = top;
+            rightMargin = right;
+            bottomMargin = bottom;
+            mMarginFlags &= ~LEFT_MARGIN_UNDEFINED_MASK;
+            mMarginFlags &= ~RIGHT_MARGIN_UNDEFINED_MASK;
+            if (isMarginRelative()) {
+                mMarginFlags |= NEED_RESOLUTION_MASK;
+            } else {
+                mMarginFlags &= ~NEED_RESOLUTION_MASK;
+            }
+        }
+
+        /**
+         * Sets the relative margins, in pixels. A call to {@link android.view.View#requestLayout()}
+         * needs to be done so that the new relative margins are taken into account. Left and right
+         * margins may be overridden by {@link android.view.View#requestLayout()} depending on
+         * layout direction. Margin values should be positive.
+         *
+         * @param start the start margin size
+         * @param top the top margin size
+         * @param end the right margin size
+         * @param bottom the bottom margin size
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginStart
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginTop
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginEnd
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginBottom
+         *
+         * @hide
+         */
+        public void setMarginsRelative(int start, int top, int end, int bottom) {
+            startMargin = start;
+            topMargin = top;
+            endMargin = end;
+            bottomMargin = bottom;
+            mMarginFlags |= NEED_RESOLUTION_MASK;
+        }
+
+        /**
+         * Sets the relative start margin. Margin values should be positive.
+         *
+         * @param start the start margin size
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginStart
+         */
+        public void setMarginStart(int start) {
+            startMargin = start;
+            mMarginFlags |= NEED_RESOLUTION_MASK;
+        }
+
+        /**
+         * Returns the start margin in pixels.
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginStart
+         *
+         * @return the start margin in pixels.
+         */
+        public int getMarginStart() {
+            if (startMargin != DEFAULT_MARGIN_RELATIVE) return startMargin;
+            if ((mMarginFlags & NEED_RESOLUTION_MASK) == NEED_RESOLUTION_MASK) {
+                doResolveMargins();
+            }
+            switch(mMarginFlags & LAYOUT_DIRECTION_MASK) {
+                case View.LAYOUT_DIRECTION_RTL:
+                    return rightMargin;
+                case View.LAYOUT_DIRECTION_LTR:
+                default:
+                    return leftMargin;
+            }
+        }
+
+        /**
+         * Sets the relative end margin. Margin values should be positive.
+         *
+         * @param end the end margin size
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginEnd
+         */
+        public void setMarginEnd(int end) {
+            endMargin = end;
+            mMarginFlags |= NEED_RESOLUTION_MASK;
+        }
+
+        /**
+         * Returns the end margin in pixels.
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginEnd
+         *
+         * @return the end margin in pixels.
+         */
+        public int getMarginEnd() {
+            if (endMargin != DEFAULT_MARGIN_RELATIVE) return endMargin;
+            if ((mMarginFlags & NEED_RESOLUTION_MASK) == NEED_RESOLUTION_MASK) {
+                doResolveMargins();
+            }
+            switch(mMarginFlags & LAYOUT_DIRECTION_MASK) {
+                case View.LAYOUT_DIRECTION_RTL:
+                    return leftMargin;
+                case View.LAYOUT_DIRECTION_LTR:
+                default:
+                    return rightMargin;
+            }
+        }
+
+        /**
+         * Check if margins are relative.
+         *
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginStart
+         * @attr ref android.R.styleable#ViewGroup_MarginLayout_layout_marginEnd
+         *
+         * @return true if either marginStart or marginEnd has been set.
+         */
+        public boolean isMarginRelative() {
+            return (startMargin != DEFAULT_MARGIN_RELATIVE || endMargin != DEFAULT_MARGIN_RELATIVE);
+        }
+
+        /**
+         * Set the layout direction
+         * @param layoutDirection the layout direction.
+         *        Should be either {@link View#LAYOUT_DIRECTION_LTR}
+         *                     or {@link View#LAYOUT_DIRECTION_RTL}.
+         */
+        public void setLayoutDirection(int layoutDirection) {
+            if (layoutDirection != View.LAYOUT_DIRECTION_LTR &&
+                    layoutDirection != View.LAYOUT_DIRECTION_RTL) return;
+            if (layoutDirection != (mMarginFlags & LAYOUT_DIRECTION_MASK)) {
+                mMarginFlags &= ~LAYOUT_DIRECTION_MASK;
+                mMarginFlags |= (layoutDirection & LAYOUT_DIRECTION_MASK);
+                if (isMarginRelative()) {
+                    mMarginFlags |= NEED_RESOLUTION_MASK;
+                } else {
+                    mMarginFlags &= ~NEED_RESOLUTION_MASK;
+                }
+            }
+        }
+
+        /**
+         * Retuns the layout direction. Can be either {@link View#LAYOUT_DIRECTION_LTR} or
+         * {@link View#LAYOUT_DIRECTION_RTL}.
+         *
+         * @return the layout direction.
+         */
+        public int getLayoutDirection() {
+            return (mMarginFlags & LAYOUT_DIRECTION_MASK);
+        }
+
+        /**
+         * This will be called by {@link android.view.View#requestLayout()}. Left and Right margins
+         * may be overridden depending on layout direction.
+         */
+        @Override
+        public void resolveLayoutDirection(int layoutDirection) {
+            setLayoutDirection(layoutDirection);
+
+            // No relative margin or pre JB-MR1 case or no need to resolve, just dont do anything
+            // Will use the left and right margins if no relative margin is defined.
+            if (!isMarginRelative() ||
+                    (mMarginFlags & NEED_RESOLUTION_MASK) != NEED_RESOLUTION_MASK) return;
+
+            // Proceed with resolution
+            doResolveMargins();
+        }
+
+        private void doResolveMargins() {
+            if ((mMarginFlags & RTL_COMPATIBILITY_MODE_MASK) == RTL_COMPATIBILITY_MODE_MASK) {
+                // if left or right margins are not defined and if we have some start or end margin
+                // defined then use those start and end margins.
+                if ((mMarginFlags & LEFT_MARGIN_UNDEFINED_MASK) == LEFT_MARGIN_UNDEFINED_MASK
+                        && startMargin > DEFAULT_MARGIN_RELATIVE) {
+                    leftMargin = startMargin;
+                }
+                if ((mMarginFlags & RIGHT_MARGIN_UNDEFINED_MASK) == RIGHT_MARGIN_UNDEFINED_MASK
+                        && endMargin > DEFAULT_MARGIN_RELATIVE) {
+                    rightMargin = endMargin;
+                }
+            } else {
+                // We have some relative margins (either the start one or the end one or both). So use
+                // them and override what has been defined for left and right margins. If either start
+                // or end margin is not defined, just set it to default "0".
+                switch(mMarginFlags & LAYOUT_DIRECTION_MASK) {
+                    case View.LAYOUT_DIRECTION_RTL:
+                        leftMargin = (endMargin > DEFAULT_MARGIN_RELATIVE) ?
+                                endMargin : DEFAULT_MARGIN_RESOLVED;
+                        rightMargin = (startMargin > DEFAULT_MARGIN_RELATIVE) ?
+                                startMargin : DEFAULT_MARGIN_RESOLVED;
+                        break;
+                    case View.LAYOUT_DIRECTION_LTR:
+                    default:
+                        leftMargin = (startMargin > DEFAULT_MARGIN_RELATIVE) ?
+                                startMargin : DEFAULT_MARGIN_RESOLVED;
+                        rightMargin = (endMargin > DEFAULT_MARGIN_RELATIVE) ?
+                                endMargin : DEFAULT_MARGIN_RESOLVED;
+                        break;
+                }
+            }
+            mMarginFlags &= ~NEED_RESOLUTION_MASK;
+        }
+
+        /**
+         * @hide
+         */
+        public boolean isLayoutRtl() {
+            return ((mMarginFlags & LAYOUT_DIRECTION_MASK) == View.LAYOUT_DIRECTION_RTL);
+        }
+
     }
 
     private View[] mChildren = new View[12];
     private int mChildrenCount;
-    private boolean mClipChildren = true, mClipToPadding = true, mDisallowIntercept, mAddStatesFromChildren, mMotionSplit = true, mChildrenDrawingOrder;
+    private static final int FLAG_CLIP_CHILDREN = 1, FLAG_CLIP_TO_PADDING = 2, FLAG_PADDING_NOT_NULL = 0x20, FLAG_ANIMATION_CACHE = 0x40, FLAG_ALWAYS_DRAWN_WITH_CACHE = 0x4000;
+    /* What a group is set to, where Android's keep it: the platform's own groups and old apps' read and write it. */
+    protected int mGroupFlags = FLAG_CLIP_CHILDREN | FLAG_CLIP_TO_PADDING | FLAG_ANIMATION_CACHE | FLAG_ALWAYS_DRAWN_WITH_CACHE;
+    private boolean groupFlag(int flag) { return (mGroupFlags & flag) != 0; }
+    private void groupFlag(int flag, boolean on) { if (on) mGroupFlags |= flag; else mGroupFlags &= ~flag; }
+    @Override void meglerPaddingSet() { groupFlag(FLAG_PADDING_NOT_NULL, (mPaddingLeft | mPaddingTop | mPaddingRight | mPaddingBottom) != 0); }
+    private boolean mAddStatesFromChildren, mMotionSplit = true;
     private int mDescendantFocusability = FOCUS_BEFORE_DESCENDANTS;
     private View mFocused;
     /* The child the focus goes to first (or that has it in it): setFocusedByDefault. And the one that had it last in this group for
@@ -195,15 +587,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public ViewGroup(Context c, AttributeSet a, int defStyleAttr, int defStyleRes) {
         super(c, a, defStyleAttr, defStyleRes);
         init();
+        meglerPaddingSet();
         if (a == null && defStyleAttr == 0 && defStyleRes == 0) return;
         TypedArray t = c.obtainStyledAttributes(a, megler.S.ViewGroup, defStyleAttr, defStyleRes);
-        mClipChildren = t.getBoolean(megler.S.ViewGroup_clipChildren, true);
-        mClipToPadding = t.getBoolean(megler.S.ViewGroup_clipToPadding, true);
+        groupFlag(FLAG_CLIP_CHILDREN, t.getBoolean(megler.S.ViewGroup_clipChildren, true));
+        groupFlag(FLAG_CLIP_TO_PADDING, t.getBoolean(megler.S.ViewGroup_clipToPadding, true));
         int df = t.getInt(megler.S.ViewGroup_descendantFocusability, 0);
         mDescendantFocusability = df == 1 ? FOCUS_AFTER_DESCENDANTS : df == 2 ? FOCUS_BLOCK_DESCENDANTS : FOCUS_BEFORE_DESCENDANTS;
         mAddStatesFromChildren = t.getBoolean(megler.S.ViewGroup_addStatesFromChildren, false);
         mMotionSplit = t.getBoolean(megler.S.ViewGroup_splitMotionEvents, true);
-        if (t.getBoolean(megler.S.ViewGroup_animateLayoutChanges, false)) mTransition = new android.animation.LayoutTransition();
+        if (t.getBoolean(megler.S.ViewGroup_animateLayoutChanges, false)) setLayoutTransition(new android.animation.LayoutTransition());
         mTouchscreenBlocksFocus = t.getBoolean(megler.S.ViewGroup_touchscreenBlocksFocus, false);
         final int animates = t.getResourceId(megler.S.ViewGroup_layoutAnimation, 0);
         if (animates > 0) setLayoutAnimation(android.view.animation.AnimationUtils.loadLayoutAnimation(getContext(), animates));
@@ -240,8 +633,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     protected boolean addViewInLayout(View v, int index, LayoutParams p) { return addViewInLayout(v, index, p, false); }
     protected boolean addViewInLayout(View v, int index, LayoutParams p, boolean preventRequestLayout) { addViewInner(v, index, p, preventRequestLayout); return true; }
     private void addViewInner(View child, int index, LayoutParams p, boolean preventRequestLayout) {
+        /* (One still on its way out of here is out now: it may be this very child.) */
+        if (mTransition != null) mTransition.cancel(android.animation.LayoutTransition.DISAPPEARING);
         if (child.mParent != null) throw new IllegalStateException("The specified child already has a parent. You must call removeView() on the child's parent first.");
         if (child.mMeglerLeaves != null) child.mMeglerLeaves.meglerLetGo(child);
+        if (mTransition != null) mTransition.addChild(this, child);
         if (!checkLayoutParams(p)) p = generateLayoutParams(p);
         /* Android's: the child's own setLayoutParams, which a view may override (and which asks for its layout) */
         if (preventRequestLayout) child.mLayoutParams = p;
@@ -266,9 +662,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         } finally {
             if (root != null) root.meglerFocusMoves(false);
         }
+        if (child.isLayoutDirectionInherited()) child.resetRtlProperties();     /* (it had them of another parent, or for want of one: resolved anew as it is measured) */
         onViewAdded(child);
         if (mOnHierarchy != null) mOnHierarchy.onChildViewAdded(this, child);
         if (child.hasDefaultFocus()) setDefaultFocus(child);
+        if (child.hasTransientState()) childHasTransientStateChanged(child, true);
     }
     public void onViewAdded(View child) {}
     public void onViewRemoved(View child) {}
@@ -288,16 +686,21 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
            back after a layout hears it is shown, whatever it missed while it was out (see the top of the file) */
         dispatchVisibilityAggregated(isAttachedToWindow() && getWindowVisibility() == VISIBLE && isShown());
     }
+    @Override public void dispatchStartTemporaryDetach() { super.dispatchStartTemporaryDetach(); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchStartTemporaryDetach(); }
+    @Override public void dispatchFinishTemporaryDetach() { super.dispatchFinishTemporaryDetach(); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchFinishTemporaryDetach(); }
     protected void detachViewFromParent(View child) { int i = indexOfChild(child); if (i >= 0) detachViewFromParent(i); }
     protected void detachViewFromParent(int index) { View c = mChildren[index]; removeFromArray(index); if (c != null) c.mParent = null; }
     protected void detachViewsFromParent(int start, int count) { for (int i = start + count - 1; i >= start; i--) detachViewFromParent(i); }
     protected void detachAllViewsFromParent() { for (int i = mChildrenCount - 1; i >= 0; i--) detachViewFromParent(i); }
     protected void removeDetachedView(View child, boolean animate) {
+        if (mTransition != null) mTransition.removeChild(this, child);
         if (child == mFocused) child.clearFocus();
         if (child == mDefaultFocus) clearDefaultFocus(child);
         if (child == mFocusedInCluster) clearFocusedInCluster(child);
+        if (child.hasTransientState()) childHasTransientStateChanged(child, false);
         meglerLeave(child, animate && child.getAnimation() != null);
         onViewRemoved(child);
+        if (mOnHierarchy != null) mOnHierarchy.onChildViewRemoved(this, child);
     }
     private void removeFromArray(int index) {
         System.arraycopy(mChildren, index + 1, mChildren, index, mChildrenCount - index - 1);
@@ -310,9 +713,33 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void removeViewAt(int index) { removeViewInternal(index, true); requestLayout(); invalidate(true); }
     public void removeViews(int start, int count) { removeViewsInternal(start, count); requestLayout(); invalidate(true); }
     public void removeAllViews() { removeAllViewsInLayout(); requestLayout(); invalidate(true); }
-    public void removeAllViewsInLayout() { removeViewsInternal(0, mChildrenCount); }
+    /*
+     * All of them: as on Android the group has none from the first moment, whatever its children do as they go. An app lets go of its views as its activity is
+     * destroyed, and one of them fails as it leaves the window (Total Commander: AndroidX's SwipeRefreshLayout, whose circle the app has just taken the background
+     * of); the app catches that and goes on. The view was still a child here, left the window once more with the activity's, and the failure there was nobody's:
+     * the app ended as it was closed.
+     */
+    public void removeAllViewsInLayout() {
+        final View[] children = mChildren;
+        final int count = mChildrenCount;
+        if (count <= 0) return;
+        final megler.ViewRoot root = mRoot;
+        final View focused = mFocused;
+        boolean had = false;
+        mChildren = new View[children.length];
+        mChildrenCount = 0;
+        meglerListInvalid();
+        if (root != null) root.meglerFocusMoves(true);
+        try {
+            for (int i = count - 1; i >= 0; i--) had |= removeViewInternal(children[i], -1, false);
+            if (had) meglerFocusRemoved(focused);
+        } finally {
+            if (root != null) root.meglerFocusMoves(false);
+        }
+    }
     /* (Several at once: the focus goes on from here when all of them are out, not to one that is about to go.) */
     private void removeViewsInternal(int start, int count) {
+        if (start < 0 || count < 0 || start + count > mChildrenCount) throw new IndexOutOfBoundsException();
         final megler.ViewRoot root = mRoot;
         final View focused = mFocused;
         boolean had = false;
@@ -325,9 +752,12 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         }
     }
     /* A child out; whether the focus was in it (`alone`: and sent on from here). */
-    private boolean removeViewInternal(int index, boolean alone) {
-        View v = mChildren[index];
+    private boolean removeViewInternal(int index, boolean alone) { return removeViewInternal(mChildren[index], index, alone); }
+    /* (index -1: it is no more among the children.) */
+    private boolean removeViewInternal(View v, int index, boolean alone) {
         if (v == null) return false;
+        if (mTransition != null) mTransition.removeChild(this, v);
+        if (mVisibilityChanging != null) mVisibilityChanging.remove(v);     /* (hidden a moment ago, and out now) */
         final megler.ViewRoot root = mRoot;
         final boolean had = v == mFocused;
         if (root != null) root.meglerFocusMoves(true);
@@ -336,7 +766,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             if (v == mFocusedInCluster) clearFocusedInCluster(v);
             for (int i = 0; i < mTouchTarget.length; i++) if (mTouchTarget[i] == v) { mTouchTarget[i] = null; mTouchTargetBits &= ~(1 << i); }
             meglerLeave(v, v.getAnimation() != null);
-            removeFromArray(index);
+            if (index >= 0) removeFromArray(index);
+            if (v.hasTransientState()) childHasTransientStateChanged(v, false);
             if (!meglerTransitioning(v)) v.mParent = null;
             if (v == mDefaultFocus) clearDefaultFocus(v);
             if (had && alone) meglerFocusRemoved(v);
@@ -372,6 +803,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     private boolean meglerGone(View v) {
         if (mDisappearingChildren == null || !mDisappearingChildren.remove(v)) return false;
         v.mMeglerLeaves = null;
+        if (mVisibilityChanging != null && mVisibilityChanging.remove(v)) return true;      /* (hidden, and a child all the same) */
         if (v.isAttachedToWindow()) v.dispatchDetachedFromWindow();
         return true;
     }
@@ -406,19 +838,42 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public void clearDisappearingChildren() {
         if (mDisappearingChildren == null) return;
         java.util.ArrayList<?> l = new java.util.ArrayList<>(mDisappearingChildren); mDisappearingChildren.clear();
-        for (Object o : l) { View v = (View) o; v.mMeglerLeaves = null; if (v.isAttachedToWindow()) v.dispatchDetachedFromWindow(); if (v.mParent == this) v.mParent = null; }
+        for (Object o : l) { View v = (View) o; v.mMeglerLeaves = null; if (mVisibilityChanging != null && mVisibilityChanging.remove(v)) continue; if (v.isAttachedToWindow()) v.dispatchDetachedFromWindow(); if (v.mParent == this) v.mParent = null; }
         invalidate();
     }
     public void setOnHierarchyChangeListener(OnHierarchyChangeListener l) { mOnHierarchy = l; }
     public void updateViewLayout(View v, LayoutParams p) { if (!checkLayoutParams(p)) throw new IllegalArgumentException("Invalid LayoutParams supplied to " + this); v.setLayoutParams(p); }
-    void onSetLayoutParams(View child, LayoutParams p) { requestLayout(); }
+    protected void onSetLayoutParams(View child, LayoutParams p) { requestLayout(); }
     protected boolean checkLayoutParams(LayoutParams p) { return p != null; }
     public LayoutParams generateLayoutParams(AttributeSet attrs) { return new LayoutParams(getContext(), attrs); }
     protected LayoutParams generateLayoutParams(LayoutParams p) { return p; }
     protected LayoutParams generateDefaultLayoutParams() { return new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT); }
     public void bringChildToFront(View child) { int i = indexOfChild(child); if (i >= 0) { removeFromArray(i); addInArray(child, mChildrenCount); requestLayout(); invalidate(); } }
     private void addInArray(View child, int index) { if (mChildrenCount == mChildren.length) mChildren = java.util.Arrays.copyOf(mChildren, mChildrenCount * 2 + 4); System.arraycopy(mChildren, index, mChildren, index + 1, mChildrenCount - index); mChildren[index] = child; mChildrenCount++; meglerListInvalid(); }
-    public void setLayoutTransition(android.animation.LayoutTransition t) { mTransition = t; }
+    public void setLayoutTransition(android.animation.LayoutTransition t) {
+        if (mTransition != null) {
+            android.animation.LayoutTransition before = mTransition;
+            before.cancel();
+            before.removeTransitionListener(mTransitionListener);
+        }
+        mTransition = t;
+        if (t == null) return;
+        if (mTransitionListener == null) mTransitionListener = new TransitionEnds();
+        t.addTransitionListener(mTransitionListener);
+    }
+    /* Children hidden while the group animates that: drawn on until it is over, and children all the same. */
+    private java.util.ArrayList<View> mVisibilityChanging;
+    private TransitionEnds mTransitionListener;
+    /** As Android's: a child on its way out is drawn until its animation is over, and a layout asked for while others moved is made then. */
+    private final class TransitionEnds implements android.animation.LayoutTransition.TransitionListener {
+        @Override public void startTransition(android.animation.LayoutTransition transition, ViewGroup container, View view, int type) {
+            if (type == android.animation.LayoutTransition.DISAPPEARING) startViewTransition(view);
+        }
+        @Override public void endTransition(android.animation.LayoutTransition transition, ViewGroup container, View view, int type) {
+            if (mLayoutCalledWhileSuppressed && !transition.isChangingLayout()) { requestLayout(); mLayoutCalledWhileSuppressed = false; }
+            if (type == android.animation.LayoutTransition.DISAPPEARING && mTransitioningViews != null) endViewTransition(view);
+        }
+    }
     public android.animation.LayoutTransition getLayoutTransition() { return mTransition; }
     /* The children's animation, each its own copy in its turn (LayoutAnimationController): given to them as the group is drawn next, whoever is there then. */
     private boolean mLayoutAnimates, mLayoutAnimationRuns;
@@ -457,16 +912,29 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     protected boolean canAnimate() { return mLayoutAnimation != null; }
     public void setLayoutAnimationListener(android.view.animation.Animation.AnimationListener l) { mLayoutAnimationListener = l; }
     public android.view.animation.Animation.AnimationListener getLayoutAnimationListener() { return mLayoutAnimationListener; }
-    public boolean isLayoutSuppressed() { return false; }
-    public void suppressLayout(boolean s) {}
+    /* Not laid out while a transition moves its children by hand, or while the app says so; once for all that was asked for meanwhile, then. */
+    private boolean mSuppressLayout, mLayoutCalledWhileSuppressed;
+    public boolean isLayoutSuppressed() { return mSuppressLayout; }
+    public void suppressLayout(boolean s) {
+        mSuppressLayout = s;
+        if (!s && mLayoutCalledWhileSuppressed) { requestLayout(); mLayoutCalledWhileSuppressed = false; }
+    }
+    @Override public final void layout(int l, int t, int r, int b) {
+        if (mSuppressLayout || mTransition != null && mTransition.isChangingLayout()) { mLayoutCalledWhileSuppressed = true; return; }
+        if (mTransition != null) mTransition.layoutChange(this);
+        super.layout(l, t, r, b);
+    }
     public void setLayoutMode(int m) {}
     public int getLayoutMode() { return LAYOUT_MODE_CLIP_BOUNDS; }
-    public void setPersistentDrawingCache(int c) {}
-    public void setAlwaysDrawnWithCacheEnabled(boolean e) {}
-    public void setAnimationCacheEnabled(boolean e) {}
-    public void setChildrenDrawingCacheEnabled(boolean e) {}
-    protected void setChildrenDrawingOrderEnabled(boolean e) { mChildrenDrawingOrder = e; }
-    protected boolean isChildrenDrawingOrderEnabled() { return mChildrenDrawingOrder; }
+    public void setPersistentDrawingCache(int c) { mPersistentDrawingCache = c & PERSISTENT_ALL_CACHES; }
+    /* (Kept where Android's keeps them, and asked: no child is drawn from a picture of it here but the ones that say so themselves.) */
+    public void setAlwaysDrawnWithCacheEnabled(boolean e) { groupFlag(FLAG_ALWAYS_DRAWN_WITH_CACHE, e); }
+    public void setAnimationCacheEnabled(boolean e) { groupFlag(FLAG_ANIMATION_CACHE, e); }
+    public void setChildrenDrawingCacheEnabled(boolean e) {
+        if (e || (mPersistentDrawingCache & PERSISTENT_ALL_CACHES) != PERSISTENT_ALL_CACHES) for (int i = 0; i < mChildrenCount; i++) mChildren[i].setDrawingCacheEnabled(e);
+    }
+    protected void setChildrenDrawingOrderEnabled(boolean e) { groupFlag(FLAG_USE_CHILD_DRAWING_ORDER, e); }
+    protected boolean isChildrenDrawingOrderEnabled() { return groupFlag(FLAG_USE_CHILD_DRAWING_ORDER); }
     protected int getChildDrawingOrder(int count, int i) { return i; }
     public final int getChildDrawingOrder(int i) { return getChildDrawingOrder(mChildrenCount, i); }
     public void setMotionEventSplittingEnabled(boolean s) { mMotionSplit = s; }
@@ -492,15 +960,69 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return meglerBlocksFocusHere() && !(isKeyboardNavigationCluster() && (hasFocus() || findKeyboardNavigationCluster() != this));
     }
     public boolean shouldDelayChildPressedState() { return true; }
+
+    // ---- the directions, on their way down to the children that have theirs from here
+    @Override public boolean resolveRtlPropertiesIfNeeded() {
+        if (!super.resolveRtlPropertiesIfNeeded()) return false;
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited()) mChildren[i].resolveRtlPropertiesIfNeeded();
+        return true;
+    }
+    @Override public boolean resolveLayoutDirection() {
+        if (!super.resolveLayoutDirection()) return false;
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited()) mChildren[i].resolveLayoutDirection();
+        return true;
+    }
+    @Override public boolean resolveTextDirection() {
+        if (!super.resolveTextDirection()) return false;
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isTextDirectionInherited()) mChildren[i].resolveTextDirection();
+        return true;
+    }
+    @Override public boolean resolveTextAlignment() {
+        if (!super.resolveTextAlignment()) return false;
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isTextAlignmentInherited()) mChildren[i].resolveTextAlignment();
+        return true;
+    }
+    @Override public void resolvePadding() {
+        super.resolvePadding();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited() && !mChildren[i].isPaddingResolved()) mChildren[i].resolvePadding();
+    }
+    @Override protected void resolveDrawables() {
+        super.resolveDrawables();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited() && !mChildren[i].areDrawablesResolved()) mChildren[i].resolveDrawables();
+    }
+    @Override public void resolveLayoutParams() {
+        super.resolveLayoutParams();
+        for (int i = 0; i < mChildrenCount; i++) mChildren[i].resolveLayoutParams();
+    }
+    @Override public void resetResolvedLayoutDirection() {
+        super.resetResolvedLayoutDirection();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited()) mChildren[i].resetResolvedLayoutDirection();
+    }
+    @Override public void resetResolvedTextDirection() {
+        super.resetResolvedTextDirection();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isTextDirectionInherited()) mChildren[i].resetResolvedTextDirection();
+    }
+    @Override public void resetResolvedTextAlignment() {
+        super.resetResolvedTextAlignment();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isTextAlignmentInherited()) mChildren[i].resetResolvedTextAlignment();
+    }
+    @Override public void resetResolvedPadding() {
+        super.resetResolvedPadding();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited()) mChildren[i].resetResolvedPadding();
+    }
+    @Override protected void resetResolvedDrawables() {
+        super.resetResolvedDrawables();
+        for (int i = 0; i < mChildrenCount; i++) if (mChildren[i].isLayoutDirectionInherited()) mChildren[i].resetResolvedDrawables();
+    }
+
     public void setTransitionGroup(boolean g) {}
     public boolean isTransitionGroup() { return false; }
     /* What a group makes of a child as it draws it, its place and strength changed (Gallery, and the coverflows made of it). */
-    private boolean mStaticTransformations;
     private android.view.animation.Transformation mStaticTransformation;
-    protected void setStaticTransformationsEnabled(boolean e) { mStaticTransformations = e; }
+    protected void setStaticTransformationsEnabled(boolean e) { groupFlag(FLAG_SUPPORT_STATIC_TRANSFORMATIONS, e); }
     protected boolean getChildStaticTransformation(View child, android.view.animation.Transformation t) { return false; }
     android.view.animation.Transformation meglerStaticTransformation(View child) {
-        if (!mStaticTransformations) return null;
+        if (!groupFlag(FLAG_SUPPORT_STATIC_TRANSFORMATIONS)) return null;
         if (mStaticTransformation == null) mStaticTransformation = new android.view.animation.Transformation();
         mStaticTransformation.clear();
         return getChildStaticTransformation(child, mStaticTransformation) ? mStaticTransformation : null;
@@ -523,6 +1045,10 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         // this group meanwhile is not this group's to attach.)
         View[] children = java.util.Arrays.copyOf(mChildren, mChildrenCount);
         for (View c : children) if (c.mParent == this) c.dispatchAttachedToWindow(root, visibility);
+    }
+    @Override protected void destroyHardwareResources() {
+        super.destroyHardwareResources();
+        for (int i = 0; i < mChildrenCount; i++) mChildren[i].destroyHardwareResources();
     }
     /* Android's: the visible children told too (those not visible know already they are not shown). */
     @Override boolean dispatchVisibilityAggregated(boolean isVisible) {
@@ -590,7 +1116,17 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (insetsAnimationStops()) return;
         for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchWindowInsetsAnimationEnd(animation);
     }
-    void onChildVisibilityChanged(View child, int old, int now) {}
+    protected void onChildVisibilityChanged(View child, int old, int now) {
+        if (mTransition == null) return;
+        if (now == VISIBLE) { mTransition.showChild(this, child, old); return; }
+        mTransition.hideChild(this, child, now);
+        if (!meglerTransitioning(child)) return;
+        if (mVisibilityChanging == null) mVisibilityChanging = new java.util.ArrayList<>();
+        if (!mVisibilityChanging.contains(child)) mVisibilityChanging.add(child);
+        meglerLeave(child, false);
+    }
+    /** Its children so much further down, as a list scrolls. */
+    public void offsetChildrenTopAndBottom(int offset) { for (int i = 0, n = getChildCount(); i < n; i++) getChildAt(i).offsetTopAndBottom(offset); }
     /* (To what is in it and cannot be pressed itself, or has the group's state for its own: a row's ripple begins at the finger.) */
     @Override public void dispatchDrawableHotspotChanged(float x, float y) {
         for (int i = 0; i < mChildrenCount; i++) {
@@ -606,8 +1142,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchCancelPendingInputEvents();
     }
     @Override protected void dispatchSetPressed(boolean p) { for (int i = 0; i < mChildrenCount; i++) { View c = mChildren[i]; if (!p || (!c.isClickable() && !c.isLongClickable())) c.setPressed(p); } }
-    @Override protected void dispatchSetSelected(boolean s) { for (int i = 0; i < mChildrenCount; i++) mChildren[i].setSelected(s); }
-    @Override protected void dispatchSetActivated(boolean a) { for (int i = 0; i < mChildrenCount; i++) mChildren[i].setActivated(a); }
+    @Override public void dispatchSetSelected(boolean s) { for (int i = 0; i < mChildrenCount; i++) mChildren[i].setSelected(s); }
+    @Override public void dispatchSetActivated(boolean a) { for (int i = 0; i < mChildrenCount; i++) mChildren[i].setActivated(a); }
     @Override public void jumpDrawablesToCurrentState() { super.jumpDrawablesToCurrentState(); if (!mMeglerAttaching) for (int i = 0; i < mChildrenCount; i++) mChildren[i].jumpDrawablesToCurrentState(); }
     @Override protected void drawableStateChanged() {
         super.drawableStateChanged();
@@ -666,13 +1202,13 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             break;
         default:
             if (childDimension >= 0) { rs = childDimension; rm = MeasureSpec.EXACTLY; }
-            else { rs = 0; rm = MeasureSpec.UNSPECIFIED; }
+            else { rs = View.sUseZeroUnspecifiedMeasureSpec ? 0 : size; rm = MeasureSpec.UNSPECIFIED; }
         }
         return MeasureSpec.makeMeasureSpec(rs, rm);
     }
     @Override protected abstract void onLayout(boolean changed, int l, int t, int r, int b);
     @Override public void requestLayout() { super.requestLayout(); }
-    public void requestTransparentRegion(View child) {}
+    public void requestTransparentRegion(View child) { if (child != null && mParent != null) mParent.requestTransparentRegion(this); }
     public void invalidateChild(View child, Rect r) { invalidate(true); }
     public ViewParent invalidateChildInParent(int[] loc, Rect r) { invalidate(true); return null; }
     public void recomputeViewAttributes(View child) {}
@@ -749,27 +1285,39 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         try { return parent.startActionModeForChild(original, cb, type); }
         catch (AbstractMethodError old) { return parent.startActionModeForChild(original, cb); }
     }
-    public void requestDisallowInterceptTouchEvent(boolean d) { mDisallowIntercept = d; if (mParent != null) mParent.requestDisallowInterceptTouchEvent(d); }
+    public void requestDisallowInterceptTouchEvent(boolean d) { groupFlag(FLAG_DISALLOW_INTERCEPT, d); if (mParent != null) mParent.requestDisallowInterceptTouchEvent(d); }
     public boolean requestChildRectangleOnScreen(View child, Rect r, boolean immediate) { return false; }
     public boolean requestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent e) { return false; }
-    public void childHasTransientStateChanged(View child, boolean has) {}
+    public void childHasTransientStateChanged(View child, boolean has) {
+        final boolean had = hasTransientState();
+        mTransientChildren += has ? 1 : -1;
+        if (mParent != null && hasTransientState() != had) mParent.childHasTransientStateChanged(this, !had);
+    }
+    private int mTransientChildren;
+    @Override public boolean hasTransientState() { return mTransientChildren > 0 || super.hasTransientState(); }
     public ViewParent getParentForAccessibility() { return getParent(); }
     public void notifySubtreeAccessibilityStateChanged(View child, View source, int type) {}
-    public boolean isTextDirectionResolved() { return true; }
-    public boolean isTextAlignmentResolved() { return true; }
     public boolean onStartNestedScroll(View child, View target, int axes) { return false; }
-    public void onNestedScrollAccepted(View child, View target, int axes) {}
-    public void onStopNestedScroll(View target) {}
-    public void onNestedScroll(View target, int dxc, int dyc, int dxu, int dyu) {}
-    public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) {}
-    public boolean onNestedFling(View target, float vx, float vy, boolean consumed) { return false; }
-    public boolean onNestedPreFling(View target, float vx, float vy) { return false; }
+    /* What a child tells of its scrolling goes on up the tree, to the parent that takes part in this group's own. */
+    private int mNestedAxes;
+    public void onNestedScrollAccepted(View child, View target, int axes) { mNestedAxes = axes; }
+    public void onStopNestedScroll(View target) { stopNestedScroll(); mNestedAxes = 0; }
+    public void onNestedScroll(View target, int dxc, int dyc, int dxu, int dyu) { dispatchNestedScroll(dxc, dyc, dxu, dyu, null); }
+    public void onNestedPreScroll(View target, int dx, int dy, int[] consumed) { dispatchNestedPreScroll(dx, dy, consumed, null); }
+    public boolean onNestedFling(View target, float vx, float vy, boolean consumed) { return dispatchNestedFling(vx, vy, consumed); }
+    public boolean onNestedPreFling(View target, float vx, float vy) { return dispatchNestedPreFling(vx, vy); }
     public boolean onNestedPrePerformAccessibilityAction(View target, int action, Bundle args) { return false; }
-    public int getNestedScrollAxes() { return 0; }
+    public int getNestedScrollAxes() { return mNestedAxes; }
     public void requestFitSystemWindows() {}
-    public boolean onRequestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent e) { return true; }
+    public boolean onRequestSendAccessibilityEvent(View child, android.view.accessibility.AccessibilityEvent e) { final AccessibilityDelegate d = getAccessibilityDelegate(); return d != null ? d.onRequestSendAccessibilityEvent(this, child, e) : onRequestSendAccessibilityEventInternal(child, e); }
+    public boolean onRequestSendAccessibilityEventInternal(View child, android.view.accessibility.AccessibilityEvent e) { return true; }
+    @Override public boolean dispatchPopulateAccessibilityEventInternal(android.view.accessibility.AccessibilityEvent e) {
+        if (super.dispatchPopulateAccessibilityEventInternal(e)) return true;
+        for (int i = 0; i < getChildCount(); i++) if (getChildAt(i).getVisibility() == VISIBLE && getChildAt(i).dispatchPopulateAccessibilityEvent(e)) return true;
+        return false;
+    }
     public CharSequence getAccessibilityClassName() { return ViewGroup.class.getName(); }
-    public void setClipChildren(boolean c) { mClipChildren = c; invalidate(true); }
+    public void setClipChildren(boolean c) { groupFlag(FLAG_CLIP_CHILDREN, c); invalidate(true); }
     /*
      * A descendant's drawing changed though it invalidated nothing: Compose's graphics layers change their properties -- an
      * alpha, a translation, a scale -- and tell the view's parent so (RenderNodeLayer.triggerRepaint). A layer drawn as a
@@ -786,9 +1334,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         // (And on up, as Android's: a parent above with one of its own -- Compose's AndroidViewHolder -- is told; View.meglerDirty.)
         View.meglerTellParents(this, v);
     }
-    public boolean getClipChildren() { return mClipChildren; }
-    public void setClipToPadding(boolean c) { mClipToPadding = c; invalidate(true); }
-    public boolean getClipToPadding() { return mClipToPadding; }
+    public boolean getClipChildren() { return groupFlag(FLAG_CLIP_CHILDREN); }
+    public void setClipToPadding(boolean c) { groupFlag(FLAG_CLIP_TO_PADDING, c); invalidate(true); }
+    public boolean getClipToPadding() { return groupFlag(FLAG_CLIP_TO_PADDING); }
     public int getDescendantFocusability() { return mDescendantFocusability; }
     public void setDescendantFocusability(int f) {
         if (f != FOCUS_BEFORE_DESCENDANTS && f != FOCUS_AFTER_DESCENDANTS && f != FOCUS_BLOCK_DESCENDANTS)
@@ -951,7 +1499,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return who == FOCUS_AFTER_DESCENDANTS && !hasFocusableChild(false) && super.requestFocus(FOCUS_DOWN, null);
     }
     @SuppressWarnings("unchecked")
-    @Override protected <T extends View> T findViewByPredicateTraversal(java.util.function.Predicate p, View skip) {
+    @Override protected <T extends View> T findViewByPredicateTraversal(java.util.function.Predicate<View> p, View skip) {
         if (p.test(this)) return (T) this;
         for (int i = 0; i < mChildrenCount; i++) {
             View c = mChildren[i];
@@ -968,11 +1516,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         int save = c.save();
         // (Where there is a padding, as Android's: a group without one lets what its children draw outside it be seen, their shadows
         // among it, as far as its own parent does.)
-        if (mClipToPadding && (mPaddingLeft | mPaddingTop | mPaddingRight | mPaddingBottom) != 0)
+        if ((mGroupFlags & CLIP_TO_PADDING_MASK) == CLIP_TO_PADDING_MASK)
             c.clipRect(mScrollX + mPaddingLeft, mScrollY + mPaddingTop, mScrollX + getWidth() - mPaddingRight, mScrollY + getHeight() - mPaddingBottom);
         int n = mChildrenCount;
         View[] kids = mChildren.clone();
-        boolean order = mChildrenDrawingOrder;
+        boolean order = groupFlag(FLAG_USE_CHILD_DRAWING_ORDER);
         // Children with a higher Z are drawn later, those of one height in their order; and those above 0 have shadows, as Android's
         // renderer draws them (HWUI, between enableZ and disableZ): the shadow of a child just before it, and with it those of
         // the children after it that stand less than 0.1 higher than the one before, so that no card's shadow lies on its neighbour.
@@ -1077,7 +1625,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         t.setAction(action);
         return super.dispatchHoverEvent(t);
     }
-    @Override public boolean dispatchHoverEvent(MotionEvent e) {
+    @Override protected boolean dispatchHoverEvent(MotionEvent e) {
         final int action = e.getActionMasked();
         final float x = e.getX(), y = e.getY();
         java.util.ArrayList<View> was = mMeglerHoverTargets, now = new java.util.ArrayList<>();
@@ -1098,7 +1646,16 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         }
         if (was != null)
             for (View c : was)
-                if (!now.contains(c)) meglerHoverChild(c, e, MotionEvent.ACTION_HOVER_EXIT);
+                if (!now.contains(c)) {
+                    /* (The move that takes it away is told it too, as Android's, before the exit.) */
+                    if (action == MotionEvent.ACTION_HOVER_MOVE) {
+                        final boolean pending = e.isHoverExitPending();
+                        e.setHoverExitPending(true);
+                        meglerHoverChild(c, e, action);
+                        e.setHoverExitPending(pending);
+                    }
+                    meglerHoverChild(c, e, MotionEvent.ACTION_HOVER_EXIT);
+                }
         mMeglerHoverTargets = now.isEmpty() ? null : now;
         boolean self = !handled && action != MotionEvent.ACTION_HOVER_EXIT;
         if (self == mMeglerHoveredSelf) {
@@ -1113,6 +1670,20 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             mMeglerHoveredSelf = true;
         }
         return handled;
+    }
+    /* What the child under the pointer says of its shape, the top one first; where none says anything, what is said of this group. */
+    @Override public PointerIcon onResolvePointerIcon(MotionEvent e, int index) {
+        final float x = e.getX(index), y = e.getY(index);
+        View[] order = meglerTouchOrder();
+        for (int i = order.length - 1; i >= 0; i--) {
+            View c = order[i];
+            if (c == null || (c.getVisibility() != VISIBLE && c.getAnimation() == null) || !isTransformedTouchPointInView(x, y, c, null)) continue;
+            MotionEvent to = toChild(e, c);
+            PointerIcon p = c.onResolvePointerIcon(to, index);
+            to.recycle();
+            if (p != null) return p;
+        }
+        return super.onResolvePointerIcon(e, index);
     }
     private static final float[] sPt = new float[2];
     /** Whether (x, y) in this group's coordinates falls in the child, and the point in the child's coordinates. */
@@ -1161,6 +1732,20 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         return out;
     }
     private boolean dispatchToChild(MotionEvent e, View child, boolean cancel, int idBits) {
+        /*
+         * As Android's: the event itself, moved to the child's place and back, where all of its pointers are the child's and the child is not turned. It was a
+         * copy at each level of the tree, of every place in the batch: a hundred objects for each move of a finger over a page of some depth.
+         */
+        if (child != null && child.hasIdentityMatrix() && (idBits == -1 || !mMotionSplit || (e.getPointerIdBits() & ~idBits) == 0)) {
+            final int action = e.getAction();
+            final float dx = mScrollX - child.mLeft, dy = mScrollY - child.mTop;
+            if (cancel) e.setAction(MotionEvent.ACTION_CANCEL);
+            e.offsetLocation(dx, dy);
+            final boolean took = child.dispatchTouchEvent(e);
+            e.offsetLocation(-dx, -dy);
+            if (cancel) e.setAction(action);
+            return took;
+        }
         MotionEvent t = idBits != -1 && mMotionSplit ? e.split(idBits) : MotionEvent.obtain(e);
         if (cancel) t.setAction(MotionEvent.ACTION_CANCEL);
         if (child == null) { boolean h = super.dispatchTouchEvent(t); return h; }
@@ -1170,14 +1755,14 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
     @Override public boolean dispatchTouchEvent(MotionEvent e) {
         int am = e.getActionMasked();
-        if (am == MotionEvent.ACTION_DOWN) { cancelAllTargets(e); mDisallowIntercept = false; mInterceptedAll = false; }
+        if (am == MotionEvent.ACTION_DOWN) { cancelAllTargets(e); groupFlag(FLAG_DISALLOW_INTERCEPT, false); mInterceptedAll = false; }
         if (mInterceptedAll) {
             boolean h = super.dispatchTouchEvent(e);
             if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) mInterceptedAll = false;
             return h;
         }
         boolean intercept = false;
-        if (am == MotionEvent.ACTION_DOWN || mTouchTargetBits != 0) intercept = !mDisallowIntercept && onInterceptTouchEvent(e);
+        if (am == MotionEvent.ACTION_DOWN || mTouchTargetBits != 0) intercept = !groupFlag(FLAG_DISALLOW_INTERCEPT) && onInterceptTouchEvent(e);
         else intercept = true;   /* nothing below took the stream: this group handles it */
         if (intercept) {
             cancelAllTargets(e);
@@ -1223,11 +1808,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             return false;
         }
         // moves, ups and cancels: to each child with pointers in the event
-        ArrayList<View> done = new ArrayList<>();
+        next:
         for (int i = 0; i < 16; i++) {
             View c = mTouchTarget[i];
-            if (c == null || done.contains(c)) continue;
-            done.add(c);
+            if (c == null) continue;
+            for (int k = 0; k < i; k++) if (mTouchTarget[k] == c) continue next;
             int bits = bitsOf(c);
             if (mMotionSplit) {
                 // only if one of its pointers is in this event
@@ -1327,9 +1912,8 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     protected static final int FLAG_DISALLOW_INTERCEPT = 524288;
     public static int LAYOUT_MODE_DEFAULT;
     protected java.util.ArrayList mDisappearingChildren;
-    protected int mGroupFlags;
     protected android.view.ViewGroup.OnHierarchyChangeListener mOnHierarchyChangeListener;
-    protected int mPersistentDrawingCache;
+    protected int mPersistentDrawingCache = PERSISTENT_SCROLLING_CACHE;
     public void addChildrenForAccessibility(java.util.ArrayList p0) {}
     public void addExtraDataToAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo p0, java.lang.String p1, android.os.Bundle p2) {}
     public void addTransientView(android.view.View p0, int p1) {}
@@ -1340,10 +1924,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     }
     public android.graphics.Bitmap createSnapshot(android.view.ViewDebug.CanvasProvider p0, boolean p1) { return null; }
     protected void debug(int p0) {}
-    protected void destroyHardwareResources() {}
     public boolean dispatchActivityResult(java.lang.String p0, int p1, int p2, android.content.Intent p3) { return false; }
     public void dispatchCreateViewTranslationRequest(java.util.Map p0, int[] p1, android.view.translation.TranslationCapability p2, java.util.List p3) {}
-    public void dispatchDisplayHint(int p0) {}
+    public void dispatchDisplayHint(int hint) { super.dispatchDisplayHint(hint); for (int i = 0; i < mChildrenCount; i++) mChildren[i].dispatchDisplayHint(hint); }
     protected boolean dispatchGenericFocusedEvent(android.view.MotionEvent p0) { return false; }
     protected boolean dispatchGenericPointerEvent(android.view.MotionEvent p0) { return false; }
     protected void dispatchGetDisplayList() {}
@@ -1363,14 +1946,13 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     public android.view.View findViewByAccessibilityIdTraversal(int p0) { return null; }
     public android.view.View findViewByAutofillIdTraversal(int p0) { return null; }
     public boolean getChildLocalHitRegion(android.view.View p0, android.graphics.Region p1, android.graphics.Matrix p2, boolean p3) { return false; }
-    public int getPersistentDrawingCache() { return 0; }
+    public int getPersistentDrawingCache() { return mPersistentDrawingCache; }
     public android.view.View getTransientView(int p0) { return null; }
     public int getTransientViewCount() { return 0; }
     public int getTransientViewIndex(int p0) { return 0; }
     protected boolean hasHoveredChild() { return false; }
-    protected void internalSetPadding(int p0, int p1, int p2, int p3) {}
-    public boolean isAlwaysDrawnWithCacheEnabled() { return false; }
-    public boolean isAnimationCacheEnabled() { return false; }
+    public boolean isAlwaysDrawnWithCacheEnabled() { return groupFlag(FLAG_ALWAYS_DRAWN_WITH_CACHE); }
+    public boolean isAnimationCacheEnabled() { return groupFlag(FLAG_ANIMATION_CACHE); }
     protected boolean isChildrenDrawnWithCacheEnabled() { return (megler.Fill.get(meglerFill, "ChildrenDrawnWithCacheEnabled") instanceof Boolean ? (Boolean) megler.Fill.get(meglerFill, "ChildrenDrawnWithCacheEnabled") : false); }
     public void makeFrameworkOptionalFitsSystemWindows() {}
     @Override public void makeOptionalFitsSystemWindows() { super.makeOptionalFitsSystemWindows(); for (int i = 0; i < mChildrenCount; i++) mChildren[i].makeOptionalFitsSystemWindows(); }
@@ -1378,23 +1960,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     protected void onDebugDraw(android.graphics.Canvas p0) {}
     protected void onDebugDrawMargins(android.graphics.Canvas p0, android.graphics.Paint p1) {}
     public void onDescendantUnbufferedRequested() {}
-    public boolean onRequestSendAccessibilityEventInternal(android.view.View p0, android.view.accessibility.AccessibilityEvent p1) { return false; }
     protected boolean pointInHoveredChild(android.view.MotionEvent p0) { return false; }
     public void propagateRequestedFrameRate(float p0, boolean p1) {}
     public void removeTransientView(android.view.View p0) {}
-    public void requestTransitionStart(android.animation.LayoutTransition p0) {}
-    protected void resetResolvedDrawables() {}
-    public void resetResolvedLayoutDirection() {}
-    public void resetResolvedPadding() {}
-    public void resetResolvedTextAlignment() {}
-    public void resetResolvedTextDirection() {}
+    public void requestTransitionStart(android.animation.LayoutTransition t) { if (mRoot != null) mRoot.requestTransitionStart(t); }
     public void resetSubtreeAutofillIds() {}
-    protected void resolveDrawables() {}
-    public boolean resolveLayoutDirection() { return false; }
-    public void resolveLayoutParams() {}
-    public void resolvePadding() {}
-    public boolean resolveTextAlignment() { return false; }
-    public boolean resolveTextDirection() { return false; }
     protected void setChildrenDrawnWithCacheEnabled(boolean p0) { meglerFill = megler.Fill.put(meglerFill, "ChildrenDrawnWithCacheEnabled", Boolean.valueOf(p0)); }
     public void setRequestedFrameRate(float p0) {}
     public void subtractObscuredTouchableRegion(android.graphics.Region p0, android.view.View p1) {}

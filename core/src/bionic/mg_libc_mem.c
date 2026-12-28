@@ -19,6 +19,7 @@
 #include "../artvm/mg_artvm.h"
 #include "../dvm/mg_dvm_internal.h"
 #include "../ld/mg_ld.h"
+#include "../run/mg_apart.h"
 
 typedef struct ghdr {
     u32 offset;            /* from the host block's start to the guest pointer */
@@ -374,6 +375,29 @@ static u32 tc_bin_bytes(u32 b)
 #define TC_CACHED 1u
 static void host_release(void *p) { free((u8 *)p - (HDR(p)->offset & ~TC_CACHED)); }
 
+/*
+ * The last small blocks that went into no cache (their thread has none, or no room in it), marked as a cache's are and kept a while before the
+ * host's heap has them: a block freed twice is found so, and the second time left alone and said. Android's jemalloc (up to Android 10) finds
+ * no such thing, it puts the block into the thread's tcache a second time, and apps with such a fault go on there; Windows' heap ends the
+ * process at once, with nothing in the log but c0000374. Bilibili's logger frees a block of no bytes twice, on threads it has just made
+ * (issue #160).
+ */
+#define RECENT 256
+static void *volatile g_recent[RECENT];
+static volatile i32 g_recent_next;
+
+/* `p` kept; the one it takes the place of, whose turn it is to go back to the host, or NULL. */
+static void *recent_put(void *p)
+{
+    void *volatile *at = &g_recent[(u32)mg_atomic_add(&g_recent_next, 1) % RECENT];
+    void *was;
+    HDR(p)->offset |= TC_CACHED;
+    do was = *at;
+    while (mg_atomic_cas_ptr(at, was, p) != was);
+    if (was) HDR(was)->offset &= ~TC_CACHED;
+    return was;
+}
+
 /* The `n` blocks of bin b freed longest ago given back to the host. */
 static void bin_release(tcache *tc, u32 b, u32 n)
 {
@@ -565,7 +589,7 @@ static bool relay_lib(const mg_lib *lib)
  * thread's stack above, up to `hi` -- not an unwinding, but it usually names who asked, as a fault's report does. `via`:
  * the runtime the block was asked for through, or NULL. NULL: none found (the platform's own code).
  */
-static const mg_lib *asker(mg_addr caller, const mg_lib **via, const void *lo, const void *hi)
+static MG_READS_STACKS const mg_lib *asker(mg_addr caller, const mg_lib **via, const void *lo, const void *hi)
 {
     volatile mg_addr here = 0;
     const mg_lib *lib = mg_ld_lib_of((const void *)MG_CODE_ADDR(caller)), *found;
@@ -648,7 +672,7 @@ static bool no_room(size_t bytes, mg_addr caller)
     }
     /* (Under ART the heap's tail goes at the next check, where the heap does not need it: artvm/mg_artvm.c, "the heap's tail".
        With nothing else to give, that is waited for a moment.) */
-    mg_artvm_heap_out("a block of the app's malloc found no room");
+    mg_artvm_heap_out("a block of the app's malloc found no room", bytes);
     return mg_make_room(bytes, "a block of the app's malloc that found no room") || mg_artvm_heap_await();
 }
 
@@ -1134,7 +1158,11 @@ void mg_g_free(void *p)
     }
     if (HDR(p)->offset & TC_CACHED) {
         static volatile i32 said;
-        if (mg_atomic_add(&said, 1) <= 5) mg_warn("malloc: duplicate free of cached block %p (%u bytes)", p, (unsigned)size);
+        if (mg_atomic_add(&said, 1) <= 5) {
+            char by[200];
+            say_code(by, sizeof(by), (mg_addr)CALLER());
+            mg_warn("malloc: duplicate free of cached block %p (%u bytes), by %s: left alone", p, (unsigned)size, by);
+        }
         malloc_out(t, was);
         return;
     }
@@ -1148,7 +1176,8 @@ void mg_g_free(void *p)
     } else {
         mg_atomic_add(&g_malloced, -(i32)size);
     }
-    host_free(p);
+    if (USABLE(size) <= BIG_BLOCK && HDR(p)->offset <= 2 * BIG_ALIGN) p = recent_put(p);
+    if (p) host_free(p);
     malloc_out(t, was);
 }
 
@@ -1441,6 +1470,11 @@ typedef struct region {
     size_t file_bytes;
     bool write_back;
     int file_prot;
+    /* A writable one's bytes as they were last written back or read from the file, a sum for each FILE_CHUNK of them (chunk_sum; 0: not known); NULL: none yet. */
+    u64 *sums;
+    u32 nsums;
+    /* How often bytes came into it by way of its file (copies_written): what was copied of it before one is not all it holds. */
+    u32 file_writes;
     /* A view of shared memory (mg_fd_shm_map): unmapped, not released, when its last page goes; its pages stay till then. */
     void *view;
     size_t view_size;
@@ -1780,8 +1814,8 @@ void mg_mem_lock_most(char *out, size_t size, int most)
         int i, k = 0;
         for (i = 1; i < (int)MG_COUNT(g_region_held); i++) if (g_region_held[i].ns > g_region_held[k].ns) k = i;
         if (g_region_held[k].ns < 1000000u) break;
-        at += (size_t)snprintf(out + at, size - at, "%s%s %u times, %u ms, %u at most", at ? ", " : "", g_region_held[k].site, (unsigned)g_region_held[k].n, (unsigned)(g_region_held[k].ns / 1000000u),
-                               (unsigned)(g_region_held[k].most / 1000000u));
+        at += mg_put(out + at, size - at, "%s%s %u times, %u ms, %u at most", at ? ", " : "", g_region_held[k].site, (unsigned)g_region_held[k].n, (unsigned)(g_region_held[k].ns / 1000000u),
+                     (unsigned)(g_region_held[k].most / 1000000u));
         g_region_held[k].ns = 0;
     }
     memset(g_region_held, 0, sizeof(g_region_held));
@@ -1990,8 +2024,8 @@ static void mem_events_of(const u8 *page, char *out, size_t cap)
     for (i = end - count; i != end && n + 64 < cap; i++) {
         const mem_event *e = &g_mem_events[i % MEM_EVENTS];
         if ((mg_addr)page >= e->at && (mg_addr)page < e->at + e->size)
-            n += (size_t)snprintf(out + n, cap - n, " %c %08x+%u at %u ms by %u;", e->kind, (unsigned)e->at, (unsigned)e->size, (unsigned)e->ms,
-                                  (unsigned)e->thread);
+            n += mg_put(out + n, cap - n, " %c %08x+%u at %u ms by %u;", e->kind, (unsigned)e->at, (unsigned)e->size, (unsigned)e->ms,
+                        (unsigned)e->thread);
     }
 }
 
@@ -2052,12 +2086,30 @@ static MG_HOSTCB void before_system_write(void *p, size_t size)
     if (!held) mg_lock_release(&g_region_lock);
 }
 
+/*
+ * And memory the system was to read from, and could not (mg_mem_set_before_system_read): an array of Java's that nobody has
+ * touched since it was made, written to a file -- `out.write(new byte[8192])`, a file's length made of zeroes. The app's
+ * own reading would have found zeroes there; write and send said EIO.
+ */
+static MG_HOSTCB void before_system_read(const void *p, size_t size) { before_system_write((void *)p, size); }
+
+static void system_reads_and_writes(void)
+{
+    mg_mem_set_before_system_write(before_system_write);
+    mg_mem_set_before_system_read(before_system_read);
+}
+
 static volatile i32 g_file_copies;   /* regions holding a file: while there are none, a write to a file looks for none */
 /*
  * Which they are, under the mappings' lock: each write to a file looks through these alone. It went through every region, of which TikTok Lite has seven thousand
  * after a minute and some thirty hold a file, and a tenth to a quarter of its downloading thread's time was that.
  */
 static region **g_with_file;
+/*
+ * And the numbers of their files (mg_fd_held_key), one after another: a write looks at these, and at a region whose file's is its own alone. Looking at each region's
+ * file took 60 us of the lock at each of 500 writes a second with TikTok Lite's two hundred on a BlackBerry Leap: each is a line of memory or two the processor does not have.
+ */
+static u64 *g_with_file_key;
 static int g_nwith_file, g_with_file_room;
 
 static void with_file_add(region *r)
@@ -2065,7 +2117,9 @@ static void with_file_add(region *r)
     if (g_nwith_file == g_with_file_room) {
         g_with_file_room = g_with_file_room ? 2 * g_with_file_room : 64;
         g_with_file = (region **)mg_realloc(g_with_file, sizeof(*g_with_file) * (size_t)g_with_file_room);
+        g_with_file_key = (u64 *)mg_realloc(g_with_file_key, sizeof(*g_with_file_key) * (size_t)g_with_file_room);
     }
+    g_with_file_key[g_nwith_file] = mg_fd_held_key(r->file);
     g_with_file[g_nwith_file++] = r;
 }
 
@@ -2075,6 +2129,7 @@ static void with_file_drop(const region *r)
     for (i = 0; i < g_nwith_file; i++)
         if (g_with_file[i] == r) {
             g_with_file[i] = g_with_file[--g_nwith_file];
+            g_with_file_key[i] = g_with_file_key[g_nwith_file];
             return;
         }
 }
@@ -2106,14 +2161,19 @@ static void copy_into(region *r, u8 *to, const u8 *from, size_t n)
 /* `n` bytes written to `file` at `at`, into each region but `skip` that holds a copy of some of them. Under the lock. */
 static void copies_written(const region *skip, const void *file, u64 at, const u8 *buf, size_t n)
 {
+    const u64 key = mg_fd_held_key(file);
     int i;
     for (i = 0; i < g_nwith_file; i++) {
-        region *r = g_with_file[i];
+        region *r;
         u64 lo, hi;
+        if (g_with_file_key[i] != key) continue;
+        r = g_with_file[i];
         if (r == skip || !mg_fd_held_same(r->file, file)) continue;
         lo = at > r->file_offset ? at : r->file_offset;
         hi = at + n < r->file_offset + r->file_bytes ? at + n : r->file_offset + r->file_bytes;
-        if (lo < hi) copy_into(r, r->base + (size_t)(lo - r->file_offset), buf + (size_t)(lo - at), (size_t)(hi - lo));
+        if (lo >= hi) continue;
+        r->file_writes++;
+        copy_into(r, r->base + (size_t)(lo - r->file_offset), buf + (size_t)(lo - at), (size_t)(hi - lo));
     }
 }
 
@@ -2130,6 +2190,20 @@ void mg_mem_file_written(void *file, u64 at, const void *buf, size_t n)
     if (!n || !g_file_copies) return;
     mg_lock_acquire(&g_region_lock);
     copies_written(NULL, file, at, (const u8 *)buf, n);
+    mg_lock_release(&g_region_lock);
+}
+
+/* `file` cut, or grown: what its mappings held as the file had it says nothing of it any more, and the next write-back reads it (region.sums). */
+void mg_mem_file_cut(void *file)
+{
+    const u64 key = mg_fd_held_key(file);
+    int i;
+    if (!g_file_copies) return;
+    mg_lock_acquire(&g_region_lock);
+    for (i = 0; i < g_nwith_file; i++) {
+        region *const r = g_with_file_key[i] == key ? g_with_file[i] : NULL;
+        if (r && r->nsums && mg_fd_held_same(r->file, file)) memset(r->sums, 0, r->nsums * sizeof(u64));
+    }
     mg_lock_release(&g_region_lock);
 }
 
@@ -2150,6 +2224,8 @@ void mg_mem_file_written(void *file, u64 at, const void *buf, size_t n)
  * fault's waited for each other for good.
  */
 #define FILE_CHUNK (16 * MG_PAGE)
+/* The biggest mapping the pass every five seconds looks at (write_back_loop). */
+#define WRITE_BACK_MOST ((size_t)4 << 20)
 static mg_lock g_write_back_lock = MG_LOCK_NAMED("the mappings' write-back lock");
 /* Who writes back (the suspension's word when it cannot wait any longer). */
 static mg_holder g_write_back_hold = MG_HOLDER_INIT;
@@ -2187,6 +2263,12 @@ static void write_back_unlock(void)
     mg_lock_release(&g_write_back_lock);
 }
 
+void mg_mem_write_back_hold(bool on)
+{
+    if (on) write_back_lock();
+    else write_back_unlock();
+}
+
 /* `r`, if it is still in the list with its `serial`: a region looked at under the lock before, which may have gone since. Under the lock. */
 static region *region_still(const region *r, u32 serial)
 {
@@ -2204,15 +2286,37 @@ static void region_link(region *r)
     g_regions = r;
 }
 
+/* A writable shared file mapping as it was when the list was made: one write-back's worth of mg_mem_write_back_all. */
+typedef struct write_back_item {
+    region *r;
+    u32 serial;
+    size_t bytes;
+    /* Its bytes as they were at one moment (items_still), a byte for each page (STILL_...), and its file_writes by then; NULL: none made. */
+    u8 *still, *still_have;
+    u32 file_writes;
+} write_back_item;
+
 /*
  * What the app wrote into [from, from + size) of region `r` (its `serial`), back to the file, and into the file's other
  * mappings: the pages it still has, and of them those that differ from what the file holds -- most of a store's pages are as
  * they were the last time, and write_back_loop goes over them every few seconds. A chunk's pages are copied under the
  * mappings' lock, the file read and written past it; the file held apart for it (mg_fd_held_ref), as the mapping may be
  * unmapped meanwhile, and then the rest is left. With a `deadline` (mg_time_monotonic_ns; 0: none) the mappings' lock is
- * waited for no later than it: false when it gave up then. Under g_write_back_lock, the mappings' lock not held.
+ * waited for no later than it: false when it gave up then. With `still` (all of the mapping, from 0) the pages are those of its
+ * moment, unless bytes came into the mapping by way of the file since. Under g_write_back_lock, the mappings' lock not held.
+ *
+ * A chunk whose bytes add up to what they did when the file last had them (region.sums) is left at that, and the file not read.
+ * Every pass read all of every such file: some 300 chunks every five seconds of TikTok Lite's, next to none of them changed,
+ * which took one to three seconds of the five on a BlackBerry Leap. (And what another process wrote into the file is not
+ * written over any more by a mapping nobody wrote into.)
  */
-static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 deadline)
+#define STILL_PAGE 1u      /* the page is in `still` */
+#define STILL_CHUNK 2u     /* a chunk's first page: the chunk was copied, as it was not what the file has */
+static u64 chunk_sum(const u8 *base, u32 have, size_t n);
+static void sum_put(region *r, size_t at, u64 sum);
+static u32 chunk_there(const region *r, size_t at, size_t end);
+static bool chunk_as_filed(const region *r, size_t at, size_t end, u32 have);
+static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 deadline, const write_back_item *still)
 {
     void *file = NULL;
     u64 file_offset = 0;
@@ -2228,11 +2332,12 @@ static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 
     }
     mg_lock_release(&g_region_lock);
     if (!file) return true;
-    for (at = from / MG_PAGE * MG_PAGE; at < end; at += FILE_CHUNK) {
-        const size_t chunk_end = at + FILE_CHUNK < end ? at + FILE_CHUNK : end, first = at / MG_PAGE;
+    for (at = from / MG_PAGE * MG_PAGE; at < end; at = at / FILE_CHUNK * FILE_CHUNK + FILE_CHUNK) {
+        const size_t chunk_end = at / FILE_CHUNK * FILE_CHUNK + FILE_CHUNK < end ? at / FILE_CHUNK * FILE_CHUNK + FILE_CHUNK : end, first = at / MG_PAGE;
         size_t page;
         u32 have = 0;   /* the chunk's pages copied, a bit each */
         i32 got;
+        bool whole, same = false, written = true;
         if (!WRITE_BACK_REGIONS_LOCK()) {
             done = false;
             break;
@@ -2242,15 +2347,22 @@ static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 
             mg_lock_release(&g_region_lock);
             break;
         }
-        for (page = first; page * MG_PAGE < chunk_end; page++) {
+        if (still && (!still->still || still->bytes != r->file_bytes || still->file_writes != r->file_writes)) still = NULL;
+        /* All of one of the chunks the sums are of, and not a part of it that msync or munmap was asked for? */
+        whole = at >= from && at % FILE_CHUNK == 0 && (chunk_end % FILE_CHUNK == 0 || chunk_end == r->file_bytes);
+        if (still) {
+            /* (Of a chunk that was as the file has it at that moment there is nothing.) */
+            for (page = first; page * MG_PAGE < chunk_end; page++) have |= (u32)(still->still_have[page] & STILL_PAGE) << (page - first);
+        } else {
+            have = chunk_there(r, first * MG_PAGE, chunk_end);
+            same = whole && have && chunk_as_filed(r, at, chunk_end, have);
+        }
+        for (page = first; page * MG_PAGE < chunk_end && !same; page++) {
             const size_t a = page * MG_PAGE < from ? from : page * MG_PAGE, b = (page + 1) * MG_PAGE < chunk_end ? (page + 1) * MG_PAGE : chunk_end;
-            /* (Not a page the app unmapped, made no-access, or gave back: reading it would fault, and it holds nothing of the file's.) */
-            if (b <= a || !live_has(r, page) || noaccess_has(r, page) || gone_has(r, page)) continue;
-            memcpy(g_page_copy + (a - at), r->base + a, b - a);
-            have |= 1u << (page - first);
+            if (have & (1u << (page - first))) memcpy(g_page_copy + (a - at), (still ? still->still : r->base) + a, b - a);
         }
         mg_lock_release(&g_region_lock);
-        if (!have) continue;
+        if (!have || same) continue;
         if (mg_mem_write_back_io_hook) mg_mem_write_back_io_hook();
         got = mg_fd_held_pread(file, g_file_chunk, (u32)(chunk_end - at), file_offset + at);
         for (page = first; page * MG_PAGE < chunk_end; page++) {
@@ -2260,7 +2372,11 @@ static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 
             if (got >= 0 && b > at + (size_t)got) b = at + (size_t)got;
             if (b <= a) continue;
             if (got >= 0 && !memcmp(g_file_chunk + (a - at), g_page_copy + (a - at), b - a)) continue;
-            if (mg_fd_held_pwrite(file, g_page_copy + (a - at), (u32)(b - a), file_offset + a) <= 0 || g_file_copies <= 1) continue;
+            if (mg_fd_held_pwrite(file, g_page_copy + (a - at), (u32)(b - a), file_offset + a) != (i32)(b - a)) {
+                written = false;
+                continue;
+            }
+            if (g_file_copies <= 1) continue;
             /* The file's other mappings are given the bytes as a write through a descriptor gives them: memory alone, under the lock. */
             if (!WRITE_BACK_REGIONS_LOCK()) {
                 done = false;
@@ -2269,10 +2385,158 @@ static bool write_back_out(region *r, u32 serial, size_t from, size_t size, u64 
             copies_written(region_still(r, serial), file, file_offset + a, g_page_copy + (a - at), b - a);
             mg_lock_release(&g_region_lock);
         }
+        /* (Of the copy, which the file has now: what the app writes meanwhile is another sum the next time.) */
+        if (whole && written) {
+            const u64 sum = chunk_sum(g_page_copy, have, chunk_end - at);
+            if (!WRITE_BACK_REGIONS_LOCK()) {
+                done = false;
+                break;
+            }
+            if (region_still(r, serial) && r->file && r->write_back) sum_put(r, at, sum);
+            mg_lock_release(&g_region_lock);
+        }
     }
 #undef WRITE_BACK_REGIONS_LOCK
     mg_fd_let_go(file);
     return done;
+}
+
+/*
+ * What `n` bytes of a chunk hold, those of its pages that are in `have` (a bit each), in 64 bits; never 0. As XXH3 takes its stripes in:
+ * of each eight bytes, a key's bits turned in them, one half is multiplied by the other, and they are added to their neighbour's sum as
+ * they are too; the keys are others for each 64 bytes, so that what changes places tells. By NEON 64 KB take 35 us on a BlackBerry Leap,
+ * a third of what copying them does and a hundredth of reading them from the file (probe/sumbench.c); the other way comes to the same.
+ */
+#if (MG_ARCH_ARM32 && defined(_MSC_VER)) || (defined(__GNUC__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#include <arm_neon.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#define SUM_NEON 1
+#else
+#define SUM_NEON 0
+#endif
+#define SUM_KEY_STEP 0x9E3779B1u
+static const u32 k_sum_keys[16] = { 0x243F6A88u, 0x85A308D3u, 0x13198A2Eu, 0x03707344u, 0xA4093822u, 0x299F31D0u, 0x082EFA98u, 0xEC4E6C89u,
+                                    0x452821E6u, 0x38D01377u, 0xBE5466CFu, 0x34E90C6Cu, 0xC0AC29B7u, 0xC97C50DDu, 0x3F84D5B5u, 0xB5470917u };
+
+static u64 chunk_sum(const u8 *base, u32 have, size_t n)
+{
+    u64 sums[8], h = 0x9E3779B97F4A7C15ull ^ n ^ (u64)have << 32;
+    size_t page;
+    int i;
+#if SUM_NEON
+    const uint32x4_t next = vdupq_n_u32(SUM_KEY_STEP);
+    uint32x4_t k0 = vld1q_u32(k_sum_keys), k1 = vld1q_u32(k_sum_keys + 4), k2 = vld1q_u32(k_sum_keys + 8), k3 = vld1q_u32(k_sum_keys + 12);
+    uint64x2_t s0 = vdupq_n_u64(0), s1 = s0, s2 = s0, s3 = s0;
+#define SUM_IN(s, key, at) do { \
+        const uint32x4_t w_ = vreinterpretq_u32_u8(vld1q_u8(at)); \
+        const uint64x2_t v_ = vreinterpretq_u64_u32(w_), x_ = vreinterpretq_u64_u32(veorq_u32(w_, key)); \
+        s = vaddq_u64(vmlal_u32(s, vmovn_u64(x_), vshrn_n_u64(x_, 32)), vextq_u64(v_, v_, 1)); \
+        key = vaddq_u32(key, next); \
+    } while (0)
+#else
+    u32 keys[16];
+    memcpy(keys, k_sum_keys, sizeof(keys));
+    memset(sums, 0, sizeof(sums));
+#endif
+    for (page = 0; page * MG_PAGE < n; page++) {
+        const u8 *at = base + page * MG_PAGE;
+        size_t left = n - page * MG_PAGE < MG_PAGE ? n - page * MG_PAGE : MG_PAGE;
+        u8 last[64];
+        if (!(have & (1u << page))) continue;
+        for (; left; at += 64, left -= 64) {
+            if (left < 64) {
+                memset(last, 0, 64);
+                memcpy(last, at, left);
+                at = last;
+                left = 64;
+            }
+#if SUM_NEON
+#if defined(__GNUC__)
+            __builtin_prefetch(at + 320);
+#else
+            __prefetch(at + 320);
+#endif
+            SUM_IN(s0, k0, at);
+            SUM_IN(s1, k1, at + 16);
+            SUM_IN(s2, k2, at + 32);
+            SUM_IN(s3, k3, at + 48);
+#else
+            for (i = 0; i < 8; i++) {
+                u32 w[2];
+                memcpy(w, at + 8 * i, 8);
+                sums[i] += (u64)(w[0] ^ keys[2 * i]) * (w[1] ^ keys[2 * i + 1]);
+                sums[i ^ 1] += (u64)w[1] << 32 | w[0];
+                keys[2 * i] += SUM_KEY_STEP;
+                keys[2 * i + 1] += SUM_KEY_STEP;
+            }
+#endif
+        }
+    }
+#if SUM_NEON
+    vst1q_u64(sums, s0);
+    vst1q_u64(sums + 2, s1);
+    vst1q_u64(sums + 4, s2);
+    vst1q_u64(sums + 6, s3);
+#undef SUM_IN
+#endif
+    for (i = 0; i < 8; i++) {
+        h ^= sums[i];
+        h = (h << 23 | h >> 41) * 0x9E3779B97F4A7C15ull;
+    }
+    h ^= h >> 32;
+    return h ? h : 1;
+}
+
+/*
+ * Which pages of [at, end) of region `r` hold something of the file's, a bit each: not one the app unmapped, made no-access, or gave back --
+ * reading it would fault. Under the lock.
+ */
+static u32 chunk_there(const region *r, size_t at, size_t end)
+{
+    const size_t first = at / MG_PAGE;
+    size_t page;
+    u32 have = 0;
+    for (page = first; page * MG_PAGE < end; page++)
+        if (live_has(r, page) && !noaccess_has(r, page) && !gone_has(r, page)) have |= 1u << (page - first);
+    return have;
+}
+
+/* Whether region `r`'s chunk [at, end), its pages in `have`, is what the file was last known to have. Under the lock. */
+static bool chunk_as_filed(const region *r, size_t at, size_t end, u32 have)
+{
+    const size_t i = at / FILE_CHUNK;
+    return i < r->nsums && r->sums[i] && chunk_sum(r->base + at, have, end - at) == r->sums[i];
+}
+
+/* The sum of region `r`'s chunk at `at`, from now on. Under the lock. */
+static void sum_put(region *r, size_t at, u64 sum)
+{
+    const u32 i = (u32)(at / FILE_CHUNK), room = (u32)((r->file_bytes + FILE_CHUNK - 1) / FILE_CHUNK);
+    if (i >= room) return;
+    if (room > r->nsums) {
+        r->sums = (u64 *)mg_realloc(r->sums, room * sizeof(u64));
+        memset(r->sums + r->nsums, 0, (room - r->nsums) * sizeof(u64));
+        r->nsums = room;
+    }
+    r->sums[i] = sum;
+}
+
+/* The sums of a mapping of `n` bytes at `p` whose file has just been read into it, before the app has its address; NULL for a big one, which no pass looks at. */
+static u64 *sums_of(const u8 *p, size_t n, u32 *count)
+{
+    u64 *sums;
+    size_t i;
+    *count = 0;
+    if (!n || n > WRITE_BACK_MOST) return NULL;
+    *count = (u32)((n + FILE_CHUNK - 1) / FILE_CHUNK);
+    sums = (u64 *)mg_alloc(*count * sizeof(u64));
+    for (i = 0; i < *count; i++) {
+        const size_t left = n - i * FILE_CHUNK < FILE_CHUNK ? n - i * FILE_CHUNK : FILE_CHUNK, pages = (left + MG_PAGE - 1) / MG_PAGE;
+        sums[i] = chunk_sum(p + i * FILE_CHUNK, (1u << pages) - 1, left);
+    }
+    return sums;
 }
 
 /* [addr, addr + len) of the mapping that holds `addr` written back, where it is a writable shared file mapping: msync, munmap. */
@@ -2292,16 +2556,9 @@ static void write_back_range(void *addr, size_t len)
     mg_lock_release(&g_region_lock);
     if (!wanted) return;
     write_back_lock();
-    write_back_out(r, serial, from, len, 0);
+    write_back_out(r, serial, from, len, 0, NULL);
     write_back_unlock();
 }
-
-/* A writable shared file mapping as it was when the list was made: one write-back's worth of mg_mem_write_back_all. */
-typedef struct write_back_item {
-    region *r;
-    u32 serial;
-    size_t bytes;
-} write_back_item;
 
 /* The writable shared file mappings of up to `largest` bytes (0: all), `cap` at most, into `items`. Under the lock: one walk. */
 static u32 write_back_list(write_back_item *items, u32 cap, size_t largest)
@@ -2313,19 +2570,166 @@ static u32 write_back_list(write_back_item *items, u32 cap, size_t largest)
         items[n].r = r;
         items[n].serial = r->serial;
         items[n].bytes = r->file_bytes;
+        items[n].still = items[n].still_have = NULL;
         n++;
     }
     return n;
 }
 
 /*
- * Every writable shared file mapping written back, one at a time. The kernel's page cache holds what an app writes into such
+ * One moment's bytes. An app killed on Android leaves in its files what it had written into their mappings, all of it, as it had it at
+ * its last instruction: a mapping is the kernel's page cache. Here a write-back is a copy, and it was one of a few pages at a time, the
+ * file read and written in between, while the app's threads wrote on: a store's first page of one moment and its last of another, which the
+ * app never had. Bilibili's logger (libblog.so) maps a header, which says what blocks are full, and the blocks, and writes them every five
+ * seconds, as the write-back does. The file had a header with full blocks and those blocks empty as the app ended, and at every start from
+ * then on the library found "full" blocks of no bytes, freed each twice, and Windows ended the process for its heap (issue #160: four of
+ * four starts). MMKV keeps a store and its checksum in two files, mapped so each, and drops the store where they do not agree.
+ *
+ * So the pages are copied first, of all the mappings that go into STILL_MOST bytes together, and then looked at again until a look finds
+ * nothing changed: what the copies hold is what the mappings held between the last copy and that look. (Nothing stops the app's threads for
+ * it, and the mappings' lock is held for the while: two copies' time where nobody writes.) A mapping that is written at each of
+ * STILL_LOOKS looks is taken as it is found, as they all were, and so is one larger than STILL_MOST, a chunk at a time.
+ *
+ * And of a chunk that is what the file has already (region.sums) no copy is made: each look finds it so again, or copies it then. Where that
+ * is all of them, as at most passes, one look is all there is to it, and no memory is asked for.
+ */
+#define STILL_MOST ((size_t)2 << 20)
+#define STILL_LOOKS 8
+static volatile i32 g_unsteady;
+u32 mg_mem_write_back_unsteady(void) { return (u32)g_unsteady; }
+
+/* What of the items' mappings is not as their files have it, into their `still`: whether that is of one moment. Under the lock. */
+static bool items_still(write_back_item *items, u32 n)
+{
+    static volatile i32 fence;
+    u32 look, i;
+    for (look = 0; look < STILL_LOOKS; look++) {
+        bool changed = false;
+        for (i = 0; i < n; i++) {
+            write_back_item *it = &items[i];
+            const region *r = it->r;
+            size_t at, page, a;
+            if (!it->still) continue;
+            for (at = 0; at < it->bytes; at += FILE_CHUNK) {
+                const size_t end = it->bytes - at < FILE_CHUNK ? it->bytes : at + FILE_CHUNK, first = at / MG_PAGE;
+                const bool copied = (it->still_have[first] & STILL_CHUNK) != 0;
+                const u32 have = copied ? 0 : chunk_there(r, at, end);
+                if (!copied && (!have || chunk_as_filed(r, at, end, have))) continue;
+                for (page = first; (a = page * MG_PAGE) < end; page++) {
+                    const size_t size = end - a < MG_PAGE ? end - a : MG_PAGE;
+                    if (!copied) it->still_have[page] = (u8)((have >> (page - first) & 1u ? STILL_PAGE : 0) | (page == first ? STILL_CHUNK : 0));
+                    if (!(it->still_have[page] & STILL_PAGE) || (copied && !memcmp(it->still + a, r->base + a, size))) continue;
+                    memcpy(it->still + a, r->base + a, size);
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) return true;
+        /* (What this look copied is read before anything the next one looks at.) */
+        mg_atomic_add(&fence, 0);
+    }
+    return false;
+}
+
+/* The item's mapping, where it is what it was when the list was made; NULL: gone since, or its file is. Under the lock. */
+static region *item_region(const write_back_item *it)
+{
+    region *r = region_still(it->r, it->serial);
+    return r && r->file && r->write_back && r->file_bytes == it->bytes ? r : NULL;
+}
+
+/* The mappings' lock, waited for no later than `deadline` (0: as long as it takes): false when it was not to be had by then. */
+static bool batch_regions_lock(u64 deadline)
+{
+    if (deadline) return write_back_regions_by(deadline);
+    mg_lock_acquire(&g_region_lock);
+    return true;
+}
+
+/* Whether [at, end), a chunk of the item's mapping, is there and not as the file has it; `*done` false when the mappings' lock was not to be had. */
+static bool chunk_wanted(const write_back_item *it, size_t at, size_t end, u64 deadline, bool *done)
+{
+    const region *r;
+    u32 have = 0;
+    bool wanted;
+    if (!batch_regions_lock(deadline)) {
+        *done = false;
+        return false;
+    }
+    r = item_region(it);
+    wanted = r && (have = chunk_there(r, at, end)) != 0 && !chunk_as_filed(r, at, end, have);
+    mg_lock_release(&g_region_lock);
+    return wanted;
+}
+#define CHUNK_END(it, at) ((it)->bytes - (at) < FILE_CHUNK ? (it)->bytes : (at) + FILE_CHUNK)
+
+/*
+ * The first of `n` items written back, as many as their moment's bytes go into STILL_MOST, one at least; how many. `*done` false when the
+ * mappings' lock was not to be had by `deadline` (0: waited for). Under g_write_back_lock, the mappings' lock not held.
+ */
+static u32 write_back_batch(write_back_item *items, u32 n, u64 deadline, bool *done)
+{
+    size_t whole = 0, at = 0, c, p;
+    u32 took = 0, i;
+    u8 *copy = NULL;
+    bool any = false;
+    while (took < n) {
+        const size_t size = MG_ALIGN_UP(items[took].bytes, MG_PAGE) + MG_ALIGN_UP(items[took].bytes / MG_PAGE + 1, 64);
+        if (whole + size > STILL_MOST) break;
+        whole += size;
+        took++;
+    }
+    for (i = 0; i < took && !any && *done; i++)
+        for (c = 0; c < items[i].bytes && !any && *done; c += FILE_CHUNK) any = chunk_wanted(&items[i], c, CHUNK_END(&items[i], c), deadline, done);
+    if (took && !any) return took;
+    /* (Not malloc's: the app may be ending for its heap, and its addresses may have run out.) */
+    if (took && (copy = (u8 *)mg_mem_alloc(whole)) != NULL) {
+        /* (The pages of what is to be copied, as it looks now, are the system's work, and that not under the lock.) */
+        for (i = 0; i < took; i++) {
+            const size_t pages = MG_ALIGN_UP(items[i].bytes, MG_PAGE);
+            for (c = 0; c < items[i].bytes && *done; c += FILE_CHUNK) {
+                const size_t end = CHUNK_END(&items[i], c);
+                if (!chunk_wanted(&items[i], c, end, deadline, done)) continue;
+                for (p = c; p < end; p += MG_PAGE) *(volatile u8 *)(copy + at + p) = 0;
+                *(volatile u8 *)(copy + at + pages + c / MG_PAGE) = 0;
+            }
+            at += pages + MG_ALIGN_UP(items[i].bytes / MG_PAGE + 1, 64);
+        }
+        if (!*done || !batch_regions_lock(deadline)) {
+            mg_mem_release(copy, whole);
+            *done = false;
+            return took;
+        }
+        for (at = 0, i = 0; i < took; i++) {
+            const size_t pages = MG_ALIGN_UP(items[i].bytes, MG_PAGE);
+            const region *r = item_region(&items[i]);
+            if (r) {
+                items[i].still = copy + at;
+                items[i].still_have = copy + at + pages;
+                items[i].file_writes = r->file_writes;
+            }
+            at += pages + MG_ALIGN_UP(items[i].bytes / MG_PAGE + 1, 64);
+        }
+        if (!items_still(items, took))
+            for (i = 0; i < took; i++)
+                if (!items_still(&items[i], 1)) mg_atomic_add(&g_unsteady, 1);
+        mg_lock_release(&g_region_lock);
+    }
+    if (!took) took = 1;
+    for (i = 0; i < took && *done; i++)
+        if (!write_back_out(items[i].r, items[i].serial, 0, items[i].bytes, deadline, &items[i])) *done = false;
+    if (copy) mg_mem_release(copy, whole);
+    return took;
+}
+
+/*
+ * Every writable shared file mapping written back, a few at a time. The kernel's page cache holds what an app writes into such
  * a mapping, and the file has it even when the app is killed; here it was in the mapping alone until msync, munmap or the
  * app's end. A phone's app is suspended and then ended without notice, and TikTok Lite's key-value store (KEVA), which maps
  * its files so and does not msync, found them half written at the next start: 368 "fail to mark" a start on a Lumia 650
  * from its second start on, and what it kept was wrong (package 628). Now also as the app is suspended
- * (megler_settle_files), all of them, and every 5 s (write_back_loop) those of up to `largest` bytes: each pass reads what
- * it compares, and a store's files are small, where a database mapped whole and written so (Realm's) may not be. The
+ * (megler_settle_files), all of them, and every 5 s (write_back_loop) those of up to `largest` bytes: each pass looks
+ * through all of them, and a store's files are small, where a database mapped whole and written so (Realm's) may not be. The
  * mappings are listed in one walk under the lock; it walked the list from its start once for every mapping there is.
  */
 void mg_mem_write_back_all(size_t largest)
@@ -2336,9 +2740,10 @@ void mg_mem_write_back_all(size_t largest)
     mg_lock_acquire(&g_region_lock);
     n = write_back_list(items, cap, largest);
     mg_lock_release(&g_region_lock);
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < n;) {
+        bool done = true;
         write_back_lock();
-        write_back_out(items[i].r, items[i].serial, 0, items[i].bytes, 0);
+        i += write_back_batch(items + i, n - i, 0, &done);
         write_back_unlock();
     }
     free(items);
@@ -2389,7 +2794,7 @@ static bool write_back_all_by(u64 deadline, const char *as)
     }
     n = write_back_list(items, cap, 0);
     mg_lock_release(&g_region_lock);
-    for (i = 0; i < n && done; i++) done = write_back_out(items[i].r, items[i].serial, 0, items[i].bytes, deadline);
+    for (i = 0; i < n && done;) i += write_back_batch(items + i, n - i, deadline, &done);
     write_back_unlock();
     free(items);
     if (!done) write_back_gave_up(as, false);
@@ -2418,7 +2823,7 @@ static MG_HOSTCB void write_back_loop(void *unused)
     (void)unused;
     for (;;) {
         mg_sleep_ns(5000000000ull);
-        mg_mem_write_back_all(4u << 20);
+        mg_mem_write_back_all(WRITE_BACK_MOST);
     }
 }
 
@@ -3837,6 +4242,7 @@ static void region_free(region *r)
     free(r->prots);
     free(r->path);
     free(r->shm_name);
+    free(r->sums);
     free(r);
 }
 
@@ -4154,6 +4560,8 @@ void mg_mmap_zero_lazy(u64 *mapped, u64 *touched)
 }
 
 #define FRESH_FROM ((size_t)256 << 10)
+/* The largest mapping the Java heap's addresses may make room for: its growth limit less what it keeps at the least, and a little more (artvm/mg_artvm.c). */
+#define HEAP_GIVES_MOST ((size_t)160 << 20)
 
 static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, u64 offset, mg_addr caller)
 {
@@ -4441,12 +4849,17 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
            one again). The copy is kept in step no further, and a region whose copy it was from its base holds no file. */
         if (r->file && (size_t)((u8 *)addr - r->base) < r->file_bytes) {
             r->file_bytes = (size_t)((u8 *)addr - r->base);
+            /* (Nor are its sums from there on: another mapping of that part of the file may follow.) */
+            if (r->nsums > r->file_bytes / FILE_CHUNK) r->nsums = (u32)(r->file_bytes / FILE_CHUNK);
             if (!r->file_bytes) {
                 fixed_dropped = r->file;
                 if (r->write_back) mg_atomic_add(&g_write_backs, -1);
                 with_file_drop(r);
                 r->file = NULL;
                 r->write_back = false;
+                free(r->sums);
+                r->sums = NULL;
+                r->nsums = 0;
             }
         }
         if (!(flags & G_MAP_ANONYMOUS) && !private_shm) r->anon = false;
@@ -4559,16 +4972,18 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
         if (p && searching && !lasting && was_refused(p, reserve)) p = answer_again(p, reserve, align, !go);
         /* (No room: one of the reserves of addresses given back for it, and the mapping tried once more there, mg_host.h; none
            for a probe bigger than every reserve. Under ART the heap's tail goes at the next check, where the heap does not
-           need it: artvm/mg_artvm.c, "the heap's tail". Not for a probe of a huge size.) */
-        if (!p && reserve <= ((size_t)64 << 20)) {
+           need it: artvm/mg_artvm.c, "the heap's tail", up to 160 MB of it in one stretch. Arknights asks for a block of 64 MB, which
+           il2cpp's collector maps with a little more: it was refused at once and the game wrote at 0, the heap's 96 MB given back
+           0.2 s too late, for another mapping (0.1.0.1016, HP Elite x3). Not for a probe of a huge size.) */
+        if (!p && reserve <= HEAP_GIVES_MOST) {
             static volatile i32 census_said;
-            mg_artvm_heap_out("an app's mapping found no room");
+            mg_artvm_heap_out("an app's mapping found no room", reserve);
             /* (Who holds the addresses: out_census.) */
             out_census(&census_said, "an app's mapping");
         }
         if (!p && gms_hold_give()) p = (u8 *)reserve_app(reserve, lasting, !go);
         if (!p && mg_make_room(reserve, "an app's mapping that found no room")) p = (u8 *)reserve_app(reserve, lasting, !go);
-        if (!p && reserve <= ((size_t)64 << 20) && mg_artvm_heap_await()) p = (u8 *)reserve_app(reserve, lasting, !go);
+        if (!p && reserve <= HEAP_GIVES_MOST && mg_artvm_heap_await()) p = (u8 *)reserve_app(reserve, lasting, !go);
         /* (A big reservation made pieces where it is, see "pieces"; somewhere else, whole, should the range be lost meanwhile.) */
         if (p && lasting) {
             int tries, made = -1;
@@ -4579,6 +4994,8 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
         if (!p || (!lazy_path && !zero_lazy && !shm_none && ((prot & 7) || !(flags & G_MAP_ANONYMOUS)) && !mg_mem_commit(p, size, MG_PROT_RW))) {
             /* (No room for an ordinary mapping: the app is told its memory runs short, mg_mmap_refused. A probe of a huge size is no news.) */
             if (!p && reserve <= ((size_t)32 << 20)) mg_atomic_add(&g_mmap_refusals, 1);
+            /* (And noted for its next start, where Google Play services are in its process: run/mg_apart.h.) */
+            if (!p && reserve <= HEAP_GIVES_MOST) mg_apart_short("a mapping of the app's", (u32)(reserve >> 10));
             if (p) mg_mem_release(p, reserve);
             free(lazy_path);
             mg_set_errno(GE_NOMEM);
@@ -4612,7 +5029,7 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
             g_zero_lazy_bytes += size;
         }
         mg_lock_release(&g_region_lock);
-        if (zero_lazy) mg_mem_set_before_system_write(before_system_write);
+        if (zero_lazy) system_reads_and_writes();
     }
     if (lazy_path) {
         mg_stat st;
@@ -4635,8 +5052,10 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
          * the HP Elite x3, 0.1.0.929).
          */
         size_t got = shm_none || (private_shm && mg_fd_shm_zero(fd)) || lazy ? len : 0;
+        bool failed = false;
         while (got < len) {
             i32 n = mg_fd_pread(fd, p + got, (u32)(len - got), offset + got);
+            if (n < 0) failed = true;
             if (n <= 0) break;
             got += (size_t)n;
         }
@@ -4650,6 +5069,8 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
                the file is written through a descriptor (mg_mem_file_written). Held before the mappings' lock is taken:
                holding it takes the descriptors' lock, which is never waited for under the mappings' (see write-backs). */
             void *held = mg_fd_hold(fd);
+            u32 nsums = 0;
+            u64 *sums = (prot & G_PROT_WRITE) && !failed && !lazy ? sums_of(p, len, &nsums) : NULL;
             mg_lock_acquire(&g_region_lock);
             r = region_of(p);
             if (r && !r->file) {
@@ -4659,6 +5080,11 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
                 r->file_bytes = len;
                 r->write_back = (prot & G_PROT_WRITE) != 0;
                 r->file_prot = host_prot(prot);
+                if (p == r->base && !r->sums) {
+                    r->sums = sums;
+                    r->nsums = nsums;
+                    sums = NULL;
+                }
                 if (r->file) mg_atomic_add(&g_file_copies, 1);
                 if (r->file) with_file_add(r);
                 if (r->file && r->write_back) mg_atomic_add(&g_write_backs, 1);
@@ -4666,6 +5092,7 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
             mg_lock_release(&g_region_lock);
             /* (Not the region's after all: another thread unmapped it meanwhile, or it had its file already.) */
             mg_fd_let_go(held);
+            free(sums);
             if (prot & G_PROT_WRITE) write_back_start();
         }
     }
@@ -5108,11 +5535,76 @@ void mg_mem_scope_usage(int scope, u64 *own, u64 *views)
 }
 
 /*
+ * A shared mapping of a file that mremap makes longer is the file's after it too, as on Linux: made anew with its new length,
+ * so that what the file has behind the old end is there and what is written to the file later comes into it (region.file), and
+ * the old one unmapped, what the app wrote into it in the file by then. SQLite lengthens its mapping of a database so as the
+ * database grows (unixRemapfile). Copied into memory of its own, the new part zero, as any other block is here, the mapping
+ * showed SQLite zeros and old pages, its own last commits not among them: Opera's store of its tabs had lost three of its five
+ * tables a second after it was made, and the browser ended as it used it (Opera 93.2, whose SQLite is Chromium's).
+ *
+ * The descriptor the new one is made by is the held file's, of its own, closed at once; a view of a file, which holds none,
+ * is found again by its path. NULL where `old` is no such mapping, or its file is no more: a block like any other.
+ */
+static void *file_remap(u8 *old, size_t size, size_t new_size, mg_addr caller)
+{
+    void *held = NULL, *p;
+    char *path = NULL, *host;
+    u64 offset = 0;
+    u32 ino = 0;
+    int prot = G_PROT_READ, fd = -1;
+    region *r;
+    mg_lock_acquire(&g_region_lock);
+    r = region_of(old);
+    if (r && r->file && (size_t)(old - r->base) < r->file_bytes) {
+        held = mg_fd_held_ref(r->file);
+        offset = r->file_offset + (u64)(old - r->base);
+        if (r->write_back) prot |= G_PROT_WRITE;
+    } else if (r && r->view && r->path && r->path_shared) {
+        path = mg_strdup(r->path);
+        ino = r->path_ino;
+        offset = r->path_offset + (u64)(old - r->base);
+        prot = r->path_prot;
+    }
+    mg_lock_release(&g_region_lock);
+    if (held) {
+        write_back_range(old, size);
+        fd = mg_fd_install(held, true);
+        if (fd < 0) mg_fd_let_go(held);
+    } else if (path) {
+        host = mg_fs_host_path(path);
+        fd = host ? mg_fd_open_host(host, MG_O_READ | (prot & G_PROT_WRITE ? MG_O_WRITE : 0)) : -1;
+        free(host);
+    }
+    if (fd < 0) {
+        free(path);
+        if (!held) return NULL;
+        mg_set_errno(GE_NOMEM);
+        return G_MAP_FAILED;
+    }
+    p = g_mmap_common(NULL, new_size, prot, G_MAP_SHARED, fd, offset, caller);
+    mg_fd_close(fd);
+    if (p != G_MAP_FAILED) {
+        g_munmap(old, size);
+        /* (Opened by its host path the file has no guest path to give: the old mapping's.) */
+        mg_lock_acquire(&g_region_lock);
+        r = path ? region_of(p) : NULL;
+        if (r && !r->path) {
+            r->path = path;
+            r->path_ino = ino;
+            path = NULL;
+        }
+        mg_lock_release(&g_region_lock);
+    }
+    free(path);
+    return p;
+}
+
+/*
  * mremap, as allocators use it to shrink or grow a block they mapped (NSS's arenas, Chromium's): shrinking unmaps the
  * tail; growing moves the block (MREMAP_MAYMOVE) to a new private anonymous mapping, readable and writable, with the old
  * bytes copied, since nothing here grows a mapping in place; without MREMAP_MAYMOVE growing fails with ENOMEM, which a
- * caller must expect on Linux too when the pages after are taken. MREMAP_FIXED is not done. A shared file mapping moved
- * so is a private copy from then on.
+ * caller must expect on Linux too when the pages after are taken. MREMAP_FIXED is not done. A shared mapping of a file
+ * stays one (file_remap); one of shared memory moved so is a private copy from then on.
  */
 static void *g_mremap(void *old, size_t old_size, size_t new_size, int flags)
 {
@@ -5131,6 +5623,7 @@ static void *g_mremap(void *old, size_t old_size, size_t new_size, int flags)
         mg_set_errno(GE_NOMEM);
         return G_MAP_FAILED;
     }
+    if ((p = file_remap((u8 *)old, o, new_size, (mg_addr)CALLER())) != NULL) return p;
     p = g_mmap_common(NULL, n, G_PROT_READ | G_PROT_WRITE, 0x02 | G_MAP_ANONYMOUS, -1, 0, (mg_addr)CALLER());   /* MAP_PRIVATE */
     if (p == G_MAP_FAILED) return p;
     memcpy(p, old, o);
@@ -6285,16 +6778,16 @@ void mg_mmap_census(char *out, size_t cap)
             memcpy(&k[best], t, sizeof(t));
         }
         if (k[said].bytes < ((u64)1 << 20) && k[said].closed < ((u64)1 << 20) && k[said].reserved < ((u64)1 << 20)) break;
-        used += (size_t)snprintf(out + used, cap > used ? cap - used : 0, "%s%s %u MB (%s, %s%s%u", said ? "; " : "",
-                                 k[said].name ? k[said].name : k[said].maker, (unsigned)(k[said].bytes >> 20), kinds[k[said].kind],
-                                 k[said].name ? k[said].maker : "", k[said].name ? ", " : "", (unsigned)k[said].count);
+        used += mg_put(out + used, cap > used ? cap - used : 0, "%s%s %u MB (%s, %s%s%u", said ? "; " : "",
+                       k[said].name ? k[said].name : k[said].maker, (unsigned)(k[said].bytes >> 20), kinds[k[said].kind],
+                       k[said].name ? k[said].maker : "", k[said].name ? ", " : "", (unsigned)k[said].count);
         /* (And what of them the app made no-access -- the part of a reservation not opened yet -- and what is reserved and not
            committed: no-access and never given access, or given back by madvise and not touched since.) */
         if (used < cap && k[said].closed >= ((u64)1 << 20))
-            used += (size_t)snprintf(out + used, cap - used, "; %u MB no access", (unsigned)(k[said].closed >> 20));
+            used += mg_put(out + used, cap - used, "; %u MB no access", (unsigned)(k[said].closed >> 20));
         if (used < cap && k[said].reserved >= ((u64)1 << 20))
-            used += (size_t)snprintf(out + used, cap - used, "; %u MB not committed", (unsigned)(k[said].reserved >> 20));
-        if (used < cap) used += (size_t)snprintf(out + used, cap - used, ")");
+            used += mg_put(out + used, cap - used, "; %u MB not committed", (unsigned)(k[said].reserved >> 20));
+        if (used < cap) used += mg_put(out + used, cap - used, ")");
         if (used >= cap) break;
     }
     mg_lock_release(&g_region_lock);
@@ -6451,7 +6944,7 @@ static int g_madvise(void *addr, size_t len, int advice)
         go_kept = g_kept;
     }
     mg_lock_release(&g_region_lock);
-    if (closed) mg_mem_set_before_system_write(before_system_write);
+    if (closed) system_reads_and_writes();
     if (failed) {
         static volatile i32 said;
         if (mg_atomic_add(&said, 1) <= 4)

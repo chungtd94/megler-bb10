@@ -932,15 +932,52 @@ static void test_clear_services_data(const char *data)
     CHECK(mg_path_mkdirs(p) && mg_path_mkdirs(dir));
     free(p);
     p = mg_sprintf("%s/accounts.json", dir);
-    CHECK(!mg_run_services_settled(data));
-    CHECK(mg_file_write_all(mark, "s android_id 123\n", 17) && !mg_run_services_settled(data));
-    CHECK(mg_file_write_all(p, "{\"accounts\":[{\"type\":\"com.example\"}]}", 39) && !mg_run_services_settled(data));
-    CHECK(mg_file_write_all(p, "{\"accounts\":[{\"type\":\"com.google\"}]}", 38) && mg_run_services_settled(data));
-    CHECK(mg_file_write_all(mark, "s digest x\n", 11) && !mg_run_services_settled(data));
+    CHECK(!mg_run_services_settled(data, "com.android.vending") && !mg_run_services_settled(data, "com.example.app"));
+    /* (Registered, and no account yet: Google's own apps wait for them, where one signs in; the others do not.) */
+    CHECK(mg_file_write_all(mark, "s android_id 123\n", 17) && !mg_run_services_settled(data, "com.android.vending") && !mg_run_services_settled(data, "com.google.android.gm"));
+    CHECK(mg_run_services_settled(data, "com.example.app"));
+    CHECK(mg_file_write_all(p, "{\"accounts\":[{\"type\":\"com.example\"}]}", 39) && !mg_run_services_settled(data, "com.android.vending") && mg_run_services_settled(data, "com.example.app"));
+    CHECK(mg_file_write_all(p, "{\"accounts\":[{\"type\":\"com.google\"}]}", 38) && mg_run_services_settled(data, "com.android.vending") && mg_run_services_settled(data, "com.example.app"));
+    CHECK(mg_file_write_all(mark, "s digest x\n", 11) && !mg_run_services_settled(data, "com.android.vending") && !mg_run_services_settled(data, "com.example.app"));
     CHECK(mg_path_remove(p, NULL) && mg_path_remove(mark, NULL));
     free(p);
     free(dir);
     free(mark);
+    /* And whether a boot is owed them at all: once a day by Google's own apps, by any after three, by whoever comes first with another APK. */
+    say("Google Play services' boot: once a day, by one of Google's own apps, or by any after three days, and with another APK");
+    {
+        char *apk = mg_sprintf("%s/gms.apk", data), text[96];
+        const i64 now = (i64)(mg_time_realtime_ns() / 1000000000ull);
+        const char *rest;
+        size_t n = 0;
+        u8 *said;
+        mark = mg_sprintf("%s/services/boot-done.txt", data);
+        CHECK(mg_file_write_all(apk, "0123456789", 10));
+        CHECK(mg_run_services_boot_due(data, apk, "com.android.vending") && mg_run_services_boot_due(data, apk, "com.example"));
+        mg_run_services_boot_done(data, apk);
+        CHECK(!mg_run_services_boot_due(data, apk, "com.android.vending") && !mg_run_services_boot_due(data, apk, "com.example"));
+        said = mg_file_read_all(mark, &n);
+        CHECK(said && n > 12 && n < 60);
+        snprintf(text, sizeof(text), "%.*s", (int)n, said ? (const char *)said : "");
+        free(said);
+        rest = strchr(text, ' ');
+        CHECK(rest);
+        if (rest) {
+            char old[96];
+            snprintf(old, sizeof(old), "%lld%s", (long long)(now - 86400 - 60), rest);
+            CHECK(mg_file_write_all(mark, old, strlen(old)) && mg_run_services_boot_due(data, apk, "com.android.vending")
+                  && mg_run_services_boot_due(data, apk, "com.google.android.googlequicksearchbox") && !mg_run_services_boot_due(data, apk, "com.example"));
+            snprintf(old, sizeof(old), "%lld%s", (long long)(now - 3 * 86400 - 60), rest);
+            CHECK(mg_file_write_all(mark, old, strlen(old)) && mg_run_services_boot_due(data, apk, "com.example"));
+            snprintf(old, sizeof(old), "%lld%s", (long long)(now + 86400), rest);
+            CHECK(mg_file_write_all(mark, old, strlen(old)) && mg_run_services_boot_due(data, apk, "com.example"));
+            CHECK(mg_file_write_all(mark, text, strlen(text)) && !mg_run_services_boot_due(data, apk, "com.android.vending"));
+        }
+        CHECK(mg_file_write_all(apk, "01234567890", 11) && mg_run_services_boot_due(data, apk, "com.android.vending") && mg_run_services_boot_due(data, apk, "com.example"));
+        CHECK(mg_path_remove(apk, NULL) && mg_path_remove(mark, NULL));
+        free(apk);
+        free(mark);
+    }
 }
 
 /*
@@ -1046,6 +1083,57 @@ static void test_clear_cache(const char *base)
     p = mg_sprintf("%s/apps/org.megler.test.uncached/data/cache/http.dat", data);
     CHECK(mg_path_stat(p, &st, NULL));
     free(p);
+    free(data);
+}
+
+/*
+ * An app's private files that came in a ZIP (megler_data_zip_install leaves them in <storage>/put-data/<package>): as the app
+ * starts they are in its private folder, over what was there; the journals of the database they take the place of are gone,
+ * and the ZIP's own is there; other files and other apps' stay as they are, and nothing waits any more.
+ */
+static void test_put_data(const char *base)
+{
+    static const struct { const char *path, *text; } made[] = {
+        { "apps/org.megler.test.put/data/databases/main.db", "old" }, { "apps/org.megler.test.put/data/databases/main.db-wal", "old's" },
+        { "apps/org.megler.test.put/data/databases/main.db-journal", "old's" }, { "apps/org.megler.test.put/data/databases/other.db", "other" },
+        { "apps/org.megler.test.put/data/databases/other.db-wal", "other's" }, { "apps/org.megler.test.put/data/files/save.dat", "saved" },
+        { "put-data/org.megler.test.put/databases/main.db", "new" }, { "put-data/org.megler.test.put/databases/main.db-wal", "new's" },
+        { "put-data/org.megler.test.put/shared_prefs/settings.xml", "set" }, { "put-data/org.megler.test.unput/files/a", "a" },
+    };
+    static const struct { const char *path, *text; } after[] = {
+        { "apps/org.megler.test.put/data/databases/main.db", "new" }, { "apps/org.megler.test.put/data/databases/main.db-wal", "new's" },
+        { "apps/org.megler.test.put/data/databases/main.db-journal", NULL }, { "apps/org.megler.test.put/data/databases/other.db", "other" },
+        { "apps/org.megler.test.put/data/databases/other.db-wal", "other's" }, { "apps/org.megler.test.put/data/files/save.dat", "saved" },
+        { "apps/org.megler.test.put/data/shared_prefs/settings.xml", "set" }, { "put-data/org.megler.test.put", NULL },
+        { "put-data/org.megler.test.unput/files/a", "a" }, { "apps/org.megler.test.unput", NULL },
+    };
+    char *data = mg_sprintf("%s/put", base), *p, *dir;
+    mg_stat st;
+    size_t i, n;
+    say("an app's private files that came in a ZIP: in their place as it starts, no journal of the database before beside them");
+    for (i = 0; i < MG_COUNT(made); i++) {
+        p = mg_sprintf("%s/%s", data, made[i].path);
+        dir = mg_sprintf("%s", p);
+        *strrchr(dir, '/') = 0;
+        CHECK(mg_path_mkdirs(dir) && mg_file_write_all(p, made[i].text, strlen(made[i].text)));
+        free(dir);
+        free(p);
+    }
+    CHECK(mg_run_put_data_if_there(data, data, "org.megler.test.put"));
+    CHECK(!mg_run_put_data_if_there(data, data, "org.megler.test.put"));
+    for (i = 0; i < MG_COUNT(after); i++) {
+        bool there;
+        u8 *b;
+        p = mg_sprintf("%s/%s", data, after[i].path);
+        there = mg_path_stat(p, &st, NULL);
+        CHECK(there == (after[i].text != NULL));
+        if (there && after[i].text) {
+            b = mg_file_read_all(p, &n);
+            CHECK(b && n == strlen(after[i].text) && !memcmp(b, after[i].text, n));
+            free(b);
+        }
+        free(p);
+    }
     free(data);
 }
 
@@ -2453,6 +2541,7 @@ static int run_in(const char *base, mg_storage_host_maker make, mg_test_sink sin
         if (libc_found()) {
             test_clear_data(data);
             test_clear_cache(data);
+            test_put_data(data);
             test_storage_use(data);
             test_layout(data);
             test_thumbnails(make != NULL);

@@ -42,56 +42,31 @@ fail() { echo "error: $*"; exit 1; }
 # its icon as <package>.png. An app store's install is done when its app is here at the APK's version (megler.Installs).
 # And <package>/: its activities and the services other apps may bind (activities.json, services.json: megler.PhoneApps --
 # another app's activity started, the Play Store's licensing service bound), written again when the APK is another
-# (source.txt: its path, size and version), as the W10M library's PhoneAppsList does.
+# (source.txt: its path, size and version), as the W10M library's PhoneAppsList does. The player's tool does it, in a second for 25
+# apps: this script took 9 to 45, some twenty programs started for each.
 APPS=$M/apps
-TAB=$(print '\t')
-apps_list() {
-  mkdir -p $APPS/installs
-  : > $APPS/apps.txt.new
-  for h in $LIB/*.home; do
-    [ -f "$h" ] || continue
-    ap=${h##*/}
-    ap=${ap%.home}
-    j=$LIB/$ap.json
-    [ -f $j ] || continue
-    al=$(json_get label $j)
-    [ -n "$al" ] || al=$ap
-    # (BB10 gives an app's shell no printf: ksh's print, a real tab between the fields.)
-    print -r -- "$ap$TAB$(json_get activity $j)$TAB$al$TAB$(json_get versionName $j)$TAB$(json_num versionCode $j)" >> $APPS/apps.txt.new
-    [ -f $LIB/$ap.png ] && cp $LIB/$ap.png $APPS/$ap.png
-    apk=$APKS/$ap.apk
-    if [ -f $apk ]; then
-      # (a line each, as the core reads it: the description's form, the APK's path -- other_apk_base -- its size, its version)
-      src="description 5
-$apk
-$(ls -l $apk | sed 's/  */ /g' | cut -d' ' -f5)
-$(json_num versionCode $j)"
-      if [ "$(cat $APPS/$ap/source.txt 2>/dev/null)" != "$src" ] || [ ! -f $APPS/$ap/activities.json ]; then
-        rm -rf "$APPS/$ap~new"
-        if [ -d $apk.splits ]; then "$P" --tool describe $apk "$APPS/$ap~new" $apk.splits > /dev/null
-        else "$P" --tool describe $apk "$APPS/$ap~new" > /dev/null; fi
-        if [ -f "$APPS/$ap~new/activities.json" ]; then
-          print -r -- "$src" > "$APPS/$ap~new/source.txt"
-          rm -rf $APPS/$ap
-          mv "$APPS/$ap~new" $APPS/$ap
-        else
-          rm -rf "$APPS/$ap~new"
-          echo "the activities of $ap could not be read"
-        fi
-      fi
-    fi
-  done
-  mv -f $APPS/apps.txt.new $APPS/apps.txt
-  chmod -R g+rwX $APPS 2>/dev/null
-}
+apps_list() { "$P" --tool apps $M; }
 
 # A file into the import's folder: one that an app handed over (from-apps/) is Megler's already and is moved, which costs
-# nothing on the same volume; any other is copied.
+# nothing on the same volume; one that Megler brings (its package's google/, or bundled/) gets a second name there, which
+# costs nothing either, where a copy of Google Play services is 260 MB; any other is copied.
 take() {
   case $1 in
     $M/from-apps/*) mv "$1" "$2" 2>/dev/null || cp "$1" "$2" ;;
+    $M/bundled/*|*/app/native/google/*) named "$1" "$2" || { cp "$1" "$2" && chmod a+r "$2" 2>/dev/null; [ -s "$2" ]; } ;;
     *) cp "$1" "$2" ;;
   esac
+}
+
+# A second name for a file, where every app may read it by that: an app reads the APKs as itself, and a package's own files
+# are the installer's to give or not to give to others.
+named() {
+  ln "$1" "$2" 2>/dev/null || return 1
+  case $(ls -l "$2" 2>/dev/null) in
+    -??????r*) return 0 ;;
+  esac
+  rm -f "$2"
+  return 1
 }
 
 # An APK or a bundle (.apks .xapk .apkm) taken into the library; its package said at the end.
@@ -202,17 +177,29 @@ case $op in
       grep -q '"android\.permission\.READ_CALL_LOG"' $LIB/$pkg.json && asks=$asks${asks:+,}access_phone,read_phonecall_details
       [ -n "$asks" ] && asks="--asks $asks"
     fi
-    echo "step: make $label"
-    if [ -d $APKS/$pkg.apk.splits ]; then
-      "$P" --tool bar $BARS/$pkg.bar megler.$pkg "$label" "$ver" $icon "$P" $rests $sideways $asks $APKS/$pkg.apk --splits $APKS/$pkg.apk.splits --data-home --storage $STORAGE --root $M/android || fail "make $label"
-    else
-      "$P" --tool bar $BARS/$pkg.bar megler.$pkg "$label" "$ver" $icon "$P" $rests $sideways $asks $APKS/$pkg.apk --data-home --storage $STORAGE --root $M/android || fail "make $label"
+    set -- megler.$pkg "$label" "$ver" $icon "$P" $rests $sideways $asks $APKS/$pkg.apk
+    if [ -d $APKS/$pkg.apk.splits ]; then set -- "$@" --splits $APKS/$pkg.apk.splits; fi
+    set -- "$@" --data-home --storage $STORAGE --root $M/android
+    # (An app that is there from a package of the same form but for Megler's own player gets that alone: tool.c, player-put.)
+    form=$("$P" --tool bar - "$@" | sed -n 's/^form: //p')
+    if [ -n "$form" ] && [ -f $LIB/$pkg.home ] && [ "$(cat $LIB/$pkg.form 2>/dev/null)" = "$form" ]; then
+      echo "step: install $label"
+      if "$P" --tool player-put megler.$pkg "$P" > $BARS/$pkg.txt 2>&1; then
+        cat $BARS/$pkg.txt
+        echo "$ver $(cat app/native/version.txt 2>/dev/null)" > $LIB/$pkg.home
+        echo "done: home $pkg"
+        exit 0
+      fi
+      cat $BARS/$pkg.txt
     fi
+    echo "step: make $label"
+    "$P" --tool bar $BARS/$pkg.bar "$@" || fail "make $label"
     echo "step: install $label"
     "$P" --tool install $BARS/$pkg.bar > $BARS/$pkg.txt 2>&1
     cat $BARS/$pkg.txt
-    rm -f $BARS/$pkg.bar
+    rm -f $BARS/$pkg.bar $LIB/$pkg.form
     grep -q 'result::success' $BARS/$pkg.txt || fail "install $label: $(grep -E 'result|error|root' $BARS/$pkg.txt | sed -n 1p)"
+    [ -n "$form" ] && echo "$form" > $LIB/$pkg.form
     # (The app's version, and the Megler that made its BAR: "Update All" makes again what an older Megler made.)
     echo "$ver $(cat app/native/version.txt 2>/dev/null)" > $LIB/$pkg.home
     # (How it was made to be in the background, for the library to make it again when the setting changes.)
@@ -236,8 +223,8 @@ case $op in
       echo "step: uninstall $pkg"
       "$P" --tool uninstall megler.$pkg
     fi
-    rm -rf $APKS/$pkg.apk $APKS/$pkg.apk.splits $LIB/$pkg.json $LIB/$pkg.png $LIB/$pkg.home $LIB/$pkg.background $APPS/$pkg.png \
-      $M/aot/$pkg $M/aot/$pkg.wanted $M/aot/$pkg.framework
+    rm -rf $APKS/$pkg.apk $APKS/$pkg.apk.splits $LIB/$pkg.json $LIB/$pkg.png $LIB/$pkg.home $LIB/$pkg.form $LIB/$pkg.background $APPS/$pkg.png \
+      $M/aot/$pkg $M/aot/$pkg.wanted $M/aot/$pkg.framework $STORAGE/put-data/$pkg
     apps_list
     echo "done: remove $pkg"
     ;;
@@ -276,22 +263,36 @@ case $op in
     echo "done: android-root -"
     ;;
   bundled)
-    # What Megler brings beside its own package, as the W10M package's bitgapps and platform-apps: microG's Google Play
-    # services and the Google Services Framework for the apps (services/), from bundled/ (the test kit or USB puts them
-    # there); Android's own Settings (in this package) put in the library once.
+    # What Megler brings, as the W10M package's bitgapps and platform-apps: microG's Google Play services and the Google
+    # Services Framework for the apps (services/), from this package (google/, tools/build-library-qnx.sh) or, for one made
+    # without them, bundled/; Android's own Settings (in this package) put in the library once.
     # And the program that tells the apps' players of the phone's text messages and calls (bin/, app/bb10-phone).
     mkdir -p $M/services $M/bundled $M/bin
     if [ -f app/native/megler-phonewatch ] && [ "$(cat $M/bin/version.txt 2>/dev/null)" != "$(cat app/native/version.txt)" ]; then
       cp app/native/megler-phonewatch $M/bin/megler-phonewatch.new && chmod 755 $M/bin/megler-phonewatch.new &&
         mv -f $M/bin/megler-phonewatch.new $M/bin/megler-phonewatch && cat app/native/version.txt > $M/bin/version.txt
     fi
+    # (The package this Megler updated itself from, 200 MB twice: the Megler that put it there was ended by the installer before it could take it away.)
+    own=Megler_$(cat app/native/version.txt)_BB10.bar
+    if [ -f /accounts/1000/shared/misc/megler/ota/$own ]; then
+      echo "taken away: ota/$own"
+      rm -f /accounts/1000/shared/misc/megler/ota/$own
+      "$P" --tool root "rm -f /var/rootdata/$own"
+    fi
+    # (bundled/ is where the kits of 0.1.0.50 and 0.1.0.51 put the four of them: what this package has too is not kept twice.)
+    for f in app/native/google/*.apk; do
+      [ -f "$f" ] && [ -f $M/bundled/${f##*/} ] && rm -f $M/bundled/${f##*/}
+    done
     for pair in MicroGGmsCore.apk:microg.apk GoogleServicesFramework.apk:gsf.apk; do
-      from=$M/bundled/${pair%%:*}
+      from=$(pwd)/app/native/google/${pair%%:*}
+      [ -f "$from" ] || from=$M/bundled/${pair%%:*}
       to=$M/services/${pair##*:}
       [ -f "$from" ] || continue
       if [ "$(ls -l "$from" | sed 's/  */ /g' | cut -d' ' -f5)" != "$(ls -l "$to" 2>/dev/null | sed 's/  */ /g' | cut -d' ' -f5)" ]; then
         echo "step: copy ${pair%%:*}"
-        cp "$from" "$to.new" && mv "$to.new" "$to"
+        # (a second name of the file, as in take; the one of a try cut short is taken away first: a copy would be written through it)
+        rm -f "$to.new"
+        { named "$from" "$to.new" || cp "$from" "$to.new"; } && { chmod a+r "$to.new" 2>/dev/null; mv "$to.new" "$to"; }
       fi
     done
     if [ -f app/native/platform-apps/AndroidSettings.apk ] && [ ! -f $LIB/android-settings.offered ]; then

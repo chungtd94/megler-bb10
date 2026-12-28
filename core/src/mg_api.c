@@ -283,7 +283,7 @@ static void mem_told_flag(const char *rest, void *user)
     if (mb > 0 && mb <= 65536) *(u64 *)user = (u64)mb << 20;
 }
 
-u64 mg_mem_told(void)
+static u64 told_by_flag(void)
 {
     static volatile i32 asked, known;
     static u64 told;
@@ -298,11 +298,28 @@ u64 mg_mem_told(void)
             while (!known) mg_sleep_ns(100000ull);
         }
     }
+    return told;
+}
+
+u64 mg_mem_told(void)
+{
+    const u64 told = told_by_flag();
     if (told) return told;
     {
+#if defined(__APPLE__)
+        /* (iOS has no number for a process: its limit goes with what is free. The machine's memory, then, as Android says it.) */
+        const u64 limit = 0, physical = mg_mem_physical();
+#else
         const u64 limit = mg_mem_limit(), physical = mg_mem_physical();
+#endif
         return physical && (!limit || limit > physical) ? physical : limit;
     }
+}
+
+u64 mg_mem_told_free(u64 total)
+{
+    const u64 used = mg_mem_usage(), left = total > used ? total - used : 0, room = told_by_flag() ? ~(u64)0 : mg_mem_room();
+    return left < room ? left : room;
 }
 
 const char *megler_package_dir(void) { return g_package_dir; }
@@ -450,7 +467,11 @@ void megler_mouse(int what, float x, float y, float amount) { mg_run_mouse(what,
 void megler_input_device(int id, int kind, bool present, const char *name, int vendor, int product) { mg_run_input_device(id, kind, present, name, vendor, product); }
 void megler_device_key(int device_id, int android_keycode, bool down, int meta_state) { mg_run_device_key(device_id, android_keycode, down, meta_state); }
 void megler_gamepad_axes(int device_id, const float *axes) { mg_run_gamepad_axes(device_id, axes); }
-int megler_back(unsigned quiet_ms, unsigned max_ms) { return mg_run_back(quiet_ms, max_ms); }
+int megler_back(unsigned quiet_ms, unsigned max_ms) { return mg_run_back(quiet_ms, max_ms, 0, NULL, NULL); }
+int megler_back_answered(unsigned quiet_ms, unsigned max_ms, unsigned by_ms, void (*answered)(int verdict, void *user), void *user)
+{
+    return mg_run_back(quiet_ms, max_ms, by_ms, answered, user);
+}
 /* Text entry is the Java driver's alone: its framework has the text fields. For any other app these do nothing. */
 void megler_text_commit(const char *utf8) { mg_java_text(utf8); }
 void megler_text_key(int key) { mg_java_text_key(key); }

@@ -30,6 +30,7 @@
 #include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm_internal.h"
 #include "../ld/mg_ld.h"
+#include "../ndk/mg_ahb.h"
 #include "../ndk/mg_egl.h"
 #include "../ndk/mg_image_reader.h"
 #include "../ndk/mg_ndk.h"
@@ -297,17 +298,18 @@ static bool vw_valid(const mg_nwindow *b)
     return w->valid != 0 && (!w->texture || !field_at(fields_of(w->texture), ST.released, "mReleased").z);
 }
 
-/* A frame for a texture: w x h, R, G, B, A, rows bottom first when `flip` (as OpenGL reads them), handed to it. */
+/* A frame for a texture: w x h, R, G, B, A, rows bottom first when `flip` (as OpenGL reads them), handed to it, with the time its app gave it (NULL: none). */
 /* A frame posted to a texture: false when the texture's Java threw, which is said once for each `said` (nothing else would). */
-static bool post_rgba(mg_jobj *texture, const void *rgba, int width, int height, bool flip, bool *said)
+static bool post_rgba(mg_jobj *texture, const void *rgba, int width, int height, bool flip, const i64 *when, bool *said)
 {
-    mg_jvalue args[4];
+    mg_jvalue args[5];
     memset(args, 0, sizeof(args));
     args[0].j = (i64)(mg_addr)rgba;
     args[1].i = width;
     args[2].i = height;
     args[3].z = flip;
-    if (mg_dvm_call_virtual(texture, "meglerPostRgba", "(JIIZ)V", args, NULL)) return true;
+    args[4].j = when ? *when : 0;
+    if (mg_dvm_call_virtual(texture, "meglerPostRgba", when ? "(JIIZJ)V" : "(JIIZ)V", args, NULL)) return true;
     if (said && !*said) {
         char why[300];
         *said = true;
@@ -378,6 +380,8 @@ static bool vw_egl_swap(void *p)
 {
     view_surface *s = (view_surface *)p;
     int width, height;
+    const i64 given = s->w->base.time_ns, *when = s->w->base.timed ? &given : NULL;
+    s->w->base.timed = false;
     if (!vw_valid(&s->w->base)) {
         mg_note_once("java: native code swapped an EGL surface whose window has gone (its SurfaceView's surface destroyed, or its SurfaceTexture released): "
                      "EGL_BAD_NATIVE_WINDOW, as on Android");
@@ -388,6 +392,8 @@ static i32 vw_egl_swap(void *p)
     enum { EGL_BAD_NATIVE_WINDOW = 0x300B, EGL_BAD_SURFACE = 0x300D };
     view_surface *s = (view_surface *)p;
     int width, height;
+    const i64 given = s->w->base.time_ns, *when = s->w->base.timed ? &given : NULL;
+    s->w->base.timed = false;
     if (!vw_valid(&s->w->base)) {
         mg_note_once("java: native code swapped an EGL surface whose window has gone (its SurfaceView's surface destroyed, or its SurfaceTexture released): "
                      "EGL_BAD_NATIVE_WINDOW, as on Android");
@@ -422,7 +428,7 @@ static i32 vw_egl_swap(void *p)
         }
         /* (The frame read back is kept apart from the surface, which the swap may have replaced by one of a new size.) */
         rgba = mg_java_gl_window_pixels(s->gl, &fw, &fh);
-        if (rgba) post_rgba(s->w->texture, rgba, fw, fh, true, NULL);
+        if (rgba) post_rgba(s->w->texture, rgba, fw, fh, true, when, NULL);
         return true;
 #else
         int id = 0;
@@ -442,7 +448,7 @@ static i32 vw_egl_swap(void *p)
             args[2].i = frame.height;
             if (mg_dvm_call_virtual(s->w->texture, "meglerGpuFrame", "(III)V", args, NULL)) return 0;
             mg_dvm_clear_pending();
-        } else if (frame.pixels && post_rgba(s->w->texture, frame.pixels, frame.width, frame.height, true, NULL)) {
+        } else if (frame.pixels && post_rgba(s->w->texture, frame.pixels, frame.width, frame.height, true, when, NULL)) {
             return 0;
         }
         return vw_valid(&s->w->base) ? EGL_BAD_SURFACE : EGL_BAD_NATIVE_WINDOW;
@@ -632,7 +638,7 @@ static void post_texture(view_window *w)
         rgba = w->rgba;
     }
     mg_java_gfx_raw_opaque(rgbx);
-    if (post_rgba(w->texture, rgba, w->bw, w->bh, false, &w->failed_said)) {
+    if (post_rgba(w->texture, rgba, w->bw, w->bh, false, NULL, &w->failed_said)) {
         w->posts++;
         w->posted++;
     }
@@ -716,7 +722,7 @@ static bool post_planes(view_window *w)
 {
     megler_codec_planes p;
     mg_jobj *owner = owner_of(w);
-    mg_jvalue ret, args[5];
+    mg_jvalue ret, args[6];
     const i32 cstride = yv12_chroma_stride(w->bstride);
     int id, shown;
     if (w->bformat != FORMAT_YV12 || !owner || ((w->bw | w->bh) & 1)) return false;
@@ -764,7 +770,8 @@ static bool post_planes(view_window *w)
         args[2].i = w->bh;
         args[3].z = shown == 2;
         args[4].j = (i64)mg_time_monotonic_ns();
-        if (!mg_dvm_call_virtual(w->texture, "meglerGpuFrame", "(IIIZJ)V", args, NULL)) mg_dvm_clear_pending();
+        args[5].i = 0;                                     /* (not turned: megler.media.Turn) */
+        if (!mg_dvm_call_virtual(w->texture, "meglerGpuFrame", "(IIIZJI)V", args, NULL)) mg_dvm_clear_pending();
     } else {
         args[0].i = w->bw;
         args[1].i = w->bh;
@@ -1049,6 +1056,8 @@ static mg_jobj *surface_of(mg_nwindow *b)
     return NULL;
 }
 
+mg_jobj *mg_java_window_surface(mg_nwindow *w) { return surface_of(w); }
+
 /* --------------------------------------------- the asset manager of an AssetManager
  *
  * AAssetManager_fromJava. The framework's AssetManager is one of three kinds (android/content/res/AssetManager.java): the
@@ -1272,12 +1281,107 @@ static void *g_window_to_surface_app(void *env, mg_nwindow *w)
 }
 static void *g_am_from_java_app(void *env, void *am) { return g_am_from_java(env, mg_artvm_in(am)); }
 
+/* ------------------------------------------------------------ ASurfaceTexture
+ *
+ * A SurfaceTexture in native code's hands (libandroid's <android/surface_texture.h>, Android 9's): the object itself, whose
+ * methods do the work, so that native code and Java have one texture -- its frames, the context it is attached to, its
+ * window. Each asked for is one of its own and is let go of by ASurfaceTexture_release, which releases the hold on the
+ * object, not the texture. What Java would throw is what the function answers: -EINVAL.
+ */
+#define MAX_HELD_TEXTURES 32
+typedef struct held_texture {
+    mg_jobj *object;
+} held_texture;
+static held_texture g_held_textures[MAX_HELD_TEXTURES];
+static bool g_held_textures_rooted;
+static mg_lock g_held_textures_lock = MG_LOCK_INIT;
+
+static held_texture *g_surface_texture_from(void *env, void *surface_texture)
+{
+    mg_jobj *o = mg_artvm_in(surface_texture);
+    held_texture *t = NULL;
+    int i;
+    (void)env;
+    if (!MG_RUNTIME_OBJ(o) || !mg_dvm_instance_of(o, "android/graphics/SurfaceTexture")) return NULL;
+    mg_lock_acquire(&g_held_textures_lock);
+    if (!g_held_textures_rooted) {
+        for (i = 0; i < MAX_HELD_TEXTURES; i++) mg_dvm_add_root(&g_held_textures[i].object);
+        g_held_textures_rooted = true;
+    }
+    for (i = 0; i < MAX_HELD_TEXTURES && !t; i++)
+        if (!g_held_textures[i].object) {
+            t = &g_held_textures[i];
+            t->object = o;
+        }
+    mg_lock_release(&g_held_textures_lock);
+    if (!t) mg_warn("java: ASurfaceTexture_fromSurfaceTexture: native code holds %d of them already: NULL", MAX_HELD_TEXTURES);
+    return t;
+}
+
+static bool texture_held(const held_texture *t) { return t >= g_held_textures && t < g_held_textures + MAX_HELD_TEXTURES && t->object; }
+
+static void g_surface_texture_release(held_texture *t)
+{
+    if (!texture_held(t)) return;
+    mg_lock_acquire(&g_held_textures_lock);
+    t->object = NULL;
+    mg_lock_release(&g_held_textures_lock);
+}
+
+static mg_nwindow *g_surface_texture_window(held_texture *t) { return texture_held(t) ? window_of(NULL, t->object) : NULL; }
+
+static int texture_call(held_texture *t, const char *method, const char *sig, const mg_jvalue *arg, mg_jvalue *ret)
+{
+    char why[300];
+    mg_jvalue none;
+    if (!texture_held(t)) return -22;
+    if (!ret) ret = &none;
+    ret->j = 0;
+    if (mg_dvm_call_virtual(t->object, method, sig, arg, ret)) return 0;
+    mg_note_once("java: ASurfaceTexture: %s: %s", method, mg_dvm_describe_pending(why, sizeof(why)));
+    mg_dvm_clear_pending();
+    return -22;
+}
+
+static int g_surface_texture_attach(held_texture *t, u32 name)
+{
+    mg_jvalue arg;
+    arg.j = 0;
+    arg.i = (i32)name;
+    return texture_call(t, "attachToGLContext", "(I)V", &arg, NULL);
+}
+static int g_surface_texture_detach(held_texture *t) { return texture_call(t, "detachFromGLContext", "()V", NULL, NULL); }
+static int g_surface_texture_update(held_texture *t) { return texture_call(t, "updateTexImage", "()V", NULL, NULL); }
+static i64 g_surface_texture_timestamp(held_texture *t)
+{
+    mg_jvalue ret;
+    return texture_call(t, "getTimestamp", "()J", NULL, &ret) ? 0 : ret.j;
+}
+/* SurfaceTexture.getTransformMatrix: a buffer's rows are top first, the whole of it is the picture, and a film recorded upright is turned. */
+static void g_surface_texture_matrix(held_texture *t, float m[16])
+{
+    static const float upside_down[16] = { 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1 };
+    mg_artvm_call scope;
+    mg_jvalue arg;
+    if (!m) return;
+    mg_artvm_call_begin(&scope);
+    arg.j = 0;
+    arg.l = mg_dvm_new_array("[F", 16);
+    if (arg.l && !texture_call(t, "getTransformMatrix", "([F)V", &arg, NULL)) memcpy(m, arg.l->u.arr.data, 16 * sizeof(float));
+    else memcpy(m, upside_down, sizeof(upside_down));
+    mg_artvm_call_end(&scope);
+}
+
 static const mg_sym k_java_ndk[] = {
     MG_WRAP("AHardwareBuffer_toHardwareBuffer", g_hb_to_java_app), MG_WRAP("AHardwareBuffer_fromHardwareBuffer", g_hb_from_java_app),
     MG_WRAP("AndroidBitmap_getInfo", g_bitmap_get_info_app), MG_WRAP("AndroidBitmap_lockPixels", g_bitmap_lock_app),
     MG_WRAP("AndroidBitmap_unlockPixels", g_bitmap_unlock_app),
     MG_WRAP("ANativeWindow_fromSurface", g_window_from_surface_app), MG_WRAP("ANativeWindow_toSurface", g_window_to_surface_app),
     MG_WRAP("AAssetManager_fromJava", g_am_from_java_app),
+    MG_WRAP("ASurfaceTexture_fromSurfaceTexture", g_surface_texture_from), MG_WRAP("ASurfaceTexture_release", g_surface_texture_release),
+    MG_WRAP("ASurfaceTexture_acquireANativeWindow", g_surface_texture_window), MG_WRAP("ASurfaceTexture_attachToGLContext", g_surface_texture_attach),
+    MG_WRAP("ASurfaceTexture_detachFromGLContext", g_surface_texture_detach), MG_WRAP("ASurfaceTexture_updateTexImage", g_surface_texture_update),
+    MG_WRAP("ASurfaceTexture_getTimestamp", g_surface_texture_timestamp), MG_WRAP("ASurfaceTexture_getTransformMatrix", g_surface_texture_matrix),
     MG_END
 };
 
@@ -1628,9 +1732,18 @@ static void IQ_nativeKey(mg_jcall *c) { mg_input_queue_key((mg_input_queue *)(in
  * cleared to nothing is a texture of nothing, as on Android, where a texture with no buffer latched reads opaque black. The
  * state is the texture's (its long), made at its first frame; detachFromGLContext lets go of the OpenGL objects with the
  * context current, release of the memory alone.
+ *
+ * A decoder's pictures that are on the graphics processor go another way once a first frame has shown on which display the
+ * app draws the texture: into the hardware buffers of a reader of the texture's own (megler.media.ReaderTexture), copied there
+ * by the shell's device, and the app's external texture is made an image of the newest's, nothing of it in the memory. Turned
+ * into colour, read back, turned round and sent up again, a picture of 1280x720 was four passes over 3.7 MB, half of them on the
+ * app's drawing thread: Flutter's videos, Unity's, WebRTC's calls and the players that draw with OpenGL ES themselves. The
+ * flag no-texture-pictures has them go through the memory as before; texture-pictures has them go through a reader where
+ * nothing can be shared, for the tests.
  */
 typedef struct st_gl {
     u32 tex;                           /* the app's external texture it was made for */
+    int which;                         /* the display its context is of (mg_egl_current_which) */
     u32 helper;
     void *image;
     int helper_w, helper_h;
@@ -1654,6 +1767,7 @@ static void ST_meglerTexImage(mg_jcall *c)
         g = (st_gl *)mg_alloc(sizeof(*g));
         c->ret.j = (i64)(mg_addr)g;
     }
+    g->which = mg_egl_current_which();
     if (g->tex != tex) {
         /* (Another texture, of a context that may not be this one: its objects are left to it.) */
         g->tex = tex;
@@ -1681,6 +1795,40 @@ static void ST_meglerTexImage(mg_jcall *c)
     if (mg_atomic_add(&said, 1) <= 3)
         mg_info("java: a SurfaceTexture's frame of %dx%d %s its OpenGL ES texture %u (updateTexImage)", (int)b.width, (int)b.height,
                 ok ? "is on" : "could NOT be put on", (unsigned)tex);
+}
+
+/* meglerTexDisplay(long state): the display a texture is drawn on, for a reader of its pictures; -1 where they are to go through the memory, or before its first frame. */
+static void ST_meglerTexDisplay(mg_jcall *c)
+{
+    static volatile i32 way = -1;
+    const st_gl *g = (const st_gl *)(mg_addr)c->args[0].j;
+    if (way < 0) way = mg_flag("no-texture-pictures") ? 0 : mg_flag("texture-pictures") ? 2 : 1;
+    c->ret.i = g && way && (way == 2 || mg_egl_pictures_shared()) ? g->which : -1;
+}
+
+/* meglerTexPicture(long state, int tex, long image): a picture of the texture's reader is what the app's external texture shows. */
+static void ST_meglerTexPicture(mg_jcall *c)
+{
+    static volatile i32 said;
+    st_gl *g = (st_gl *)(mg_addr)c->args[0].j;
+    const u32 tex = (u32)c->args[1].i;
+    mg_image *i = (mg_image *)(mg_addr)c->args[2].j;
+    mg_ahb *b = mg_ahb_of(mg_image_buffer(i));
+    i32 w = 0, h = 0;
+    c->ret.z = b && mg_egl_external_picture(tex, b);
+    if (c->ret.z && g && g->helper) {
+        /* What the frames before went into: the app's texture is not of it any more, and one that comes so again has it made anew. */
+        mg_egl_external_forget(&g->helper, &g->image);
+        g->helper_w = g->helper_h = 0;
+        free(g->rgba);
+        g->rgba = NULL;
+        g->rgba_size = 0;
+    }
+    if (mg_atomic_add(&said, 1) <= 3) {
+        mg_image_about(i, &w, &h, NULL);
+        mg_info("java: a SurfaceTexture's picture of %dx%d %s its OpenGL ES texture %u as its decoder's hardware buffer, not copied (updateTexImage)", (int)w, (int)h,
+                c->ret.z ? "is on" : "could NOT be put on", (unsigned)tex);
+    }
 }
 
 static void ST_meglerTexGone(mg_jcall *c)
@@ -1766,6 +1914,8 @@ static const mg_jhle k_natives[] = {
     { "android/hardware/HardwareBuffer", "nCopy", "(JLandroid/graphics/Bitmap;)Z", HB_nCopy },
     { "android/graphics/SurfaceTexture", "meglerTexImage", "(JILandroid/graphics/Bitmap;)J", ST_meglerTexImage },
     { "android/graphics/SurfaceTexture", "meglerTexGone", "(JZ)V", ST_meglerTexGone },
+    { "android/graphics/SurfaceTexture", "meglerTexDisplay", "(J)I", ST_meglerTexDisplay },
+    { "android/graphics/SurfaceTexture", "meglerTexPicture", "(JIJ)Z", ST_meglerTexPicture },
     { NULL, NULL, NULL, NULL },
 };
 

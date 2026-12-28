@@ -5,7 +5,8 @@
  *
  *   version                               the core's version
  *   open <package>                        a Megler app opened in front (its invoke target)
- *   fetch <url> <out> [ca-dir]            an HTTPS GET into a file (see tool_fetch)
+ *   fetch <url> <out> [ca-dir | sha256:<what it has to be>]
+ *                                         an HTTPS GET into a file (fetch.c)
  *   report <apk> [splits]                 the APK's report (megler_apk_report): package, label, version, kind, ...
  *   icon <apk> <out.png> [splits]         its launcher icon as a PNG (megler_apk_icon)
  *   unpack <bundle> <apk> <splits> <dpi> <languages>
@@ -27,12 +28,15 @@
  *   what the controls are told (state, track, artist, album, artwork)
  *                                         a finger on the screen, in the display's pixels (root: an input provider)
  */
+#include "fetch.h"
 #include "player.h"
 
 #include <bps/bps.h>
 #include <bps/mediacontroller.h>
 #include <bps/screencapture.h>
 #include <sys/keycodes.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -211,7 +215,8 @@ static void zip_add(zip_out *z, const char *name, const uint8_t *data, size_t si
     size_t nl = strlen(name);
     if (z->failed || z->n >= 16 || !packed) { z->failed = true; free(packed); return; }
     memset(&st, 0, sizeof(st));
-    if (deflateInit2(&st, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) { z->failed = true; free(packed); return; }
+    /* (The player, 8 MB, quickly: at 9 it took the Leap 5 s for each app, for a package that is there for a moment.) */
+    if (deflateInit2(&st, size > 1u << 20 ? 1 : 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) { z->failed = true; free(packed); return; }
     st.next_in = (Bytef *)data;
     st.avail_in = (uInt)size;
     st.next_out = packed;
@@ -356,12 +361,18 @@ static int tool_bar(int argc, char **argv)
     size_t player_n = 0, icon_n = 0;
     zip_out z;
     int i, first = 8;
-    bool ok, rests = false, sideways = false;
+    bool ok, rests = false, sideways = false, form_only;
+    uLong form;
     if (argc < 8) {
         fprintf(stderr, "bar <out.bar> <id> <label> <version> <icon.png> <player> [--rests] [--sideways] [--asks <permission,...>] <arg>...\n");
         return 2;
     }
+    /*
+     * <out.bar> "-": no package is made, only its form is said -- a sum of all that is in it but the player and what names it. Where an app was installed from a package of the same
+     * form, another Megler's player put into it (player-put) makes of it what this package would.
+     */
     out = argv[2]; id = argv[3]; label = argv[4]; version = argv[5]; icon_path = argv[6]; player_path = argv[7];
+    form_only = !strcmp(out, "-");
     /*
      * --rests: the app "rests" in the background (the setting megler.background, "rest", as on W10M): its BAR asks no
      * run_when_backgrounded, so that BlackBerry 10 stops it while it is out of sight and starts it again as it comes back
@@ -386,7 +397,7 @@ static int tool_bar(int argc, char **argv)
         strcat(args, " ");
         strcat(args, argv[i]);
     }
-    player = read_all(player_path, &player_n);
+    player = form_only ? (uint8_t *)calloc(1, 1) : read_all(player_path, &player_n);
     icon = read_all(icon_path, &icon_n);
     if (!player) { fprintf(stderr, "cannot read %s\n", player_path); return 1; }
     bar_version(version, ver);
@@ -428,6 +439,20 @@ static int tool_bar(int argc, char **argv)
              "Invoke-Target-Filter: actions=bb.action.OPEN;types=application/x-megler-background;\n\n",
              megler_version(), author_id, id, pid, ver, ver_id, label, pid, label, ver, ver_id, label, args, sideways ? "landscape" : "auto",
              icon ? "Entry-Point-Icon: native/icon.png\n" : "", rests ? "" : "run_when_backgrounded,", asks[0] ? "," : "", asks, id, id);
+    {
+        const char *rest = strstr(manifest, "Package-Type:");      /* (past the line that says which Megler made it) */
+        form = crc32(0, (const Bytef *)rest, (uInt)strlen(rest));
+        form = crc32(form, (const Bytef *)descriptor, (uInt)strlen(descriptor));
+        if (icon) form = crc32(form, icon, (uInt)icon_n);
+        printf("form: %08lx\n", (unsigned long)form);
+        if (form_only) {
+            free(player);
+            free(icon);
+            free(descriptor);
+            free(manifest);
+            return 0;
+        }
+    }
     digest_line(manifest, 16384, "native/bar-descriptor.xml", (const uint8_t *)descriptor, strlen(descriptor), NULL);
     strcat(manifest, "\n");
     digest_line(manifest, 16384, "native/megler-player", player, player_n, "Qnx/Elf");
@@ -580,9 +605,10 @@ static int tool_root_check(void)
 }
 
 /*
- * The Application Installer's job, as root: the BAR copied where the installer may read it, the job written, its result. An app's 9 MB take
- * it 2 to 15 s, Megler's own 195 MB a minute and a half, and a phone that computes much longer: a minute was the limit, and one that went on
- * after it was said to have failed, without a word why.
+ * The Application Installer's job, as root: the BAR where the installer may read it (a second name of the same file, as both are of one file
+ * system; a copy where that is refused: Megler's own is 190 MB of flash), the job written, its result. An app's 9 MB take it 2 to 15 s, Megler's
+ * own a minute and a half, and a phone that computes much longer: a minute was the limit, and one that went on after it was said to have
+ * failed, without a word why.
  */
 static int tool_install(const char *bar)
 {
@@ -590,12 +616,31 @@ static int tool_install(const char *bar)
     const char *base = strrchr(bar, '/') ? strrchr(bar, '/') + 1 : bar;
     snprintf(name, sizeof(name), "%s", base);
     snprintf(script, sizeof(script),
-             "[ '%s' -ef '/var/rootdata/%s' ] || cp '%s' '/var/rootdata/%s' || exit 1\n"
+             "[ '%s' -ef '/var/rootdata/%s' ] || { rm -f '/var/rootdata/%s'; ln '%s' '/var/rootdata/%s' 2>/dev/null; } || cp '%s' '/var/rootdata/%s' || exit 1\n"
              "JF=/pps/system/installer/upd/current/job.%s\n"
              "echo 'action::install' > $JF; echo 'package_location::/var/rootdata/%s' >> $JF; echo 'extras::' >> $JF; chmod 666 $JF\n"
-             "i=0; while [ $i -lt 300 ]; do sleep 1; i=$((i+1)); grep -q 'result::' $JF && break; done\n"
-             "grep -E 'result|error' $JF || echo \"error: the phone's installer has not answered for five minutes\"; rm -f '/var/rootdata/%s'\n",
-             bar, name, bar, name, name, name, name);
+             "i=0; while [ $i -lt 900 ]; do sleep 1; i=$((i+1)); grep -q 'result::' $JF && break; done\n"
+             "grep -E 'result|error' $JF || echo \"error: the phone's installer has not answered for a quarter of an hour\"; rm -f '/var/rootdata/%s'\n",
+             bar, name, name, bar, name, bar, name, name, name, name);
+    return tool_root(script);
+}
+
+/*
+ * player-put <id> <player>: this Megler's player in place of the one an installed app has, as the package's own file is there: its owner, its group, all may run it. Under a new
+ * name first, so an app that runs goes on with the one it has. (BlackBerry 10 does not look at an installed program's sum as it starts it.) 24 apps are updated in the time one
+ * took to be installed anew: 7 to 10 minutes of the phone's installer, of its flash and of its heat (the Leap, 2026-12-27).
+ */
+static int tool_player_put(const char *id, const char *player)
+{
+    char script[4096];
+    snprintf(script, sizeof(script),
+             "D=$(ls -d /apps/%s.testDev_*/native 2>/dev/null | sed -n 1p)\n"
+             "[ -n \"$D\" ] && [ -f $D/megler-player ] || { echo 'error: %s is not installed'; exit 1; }\n"
+             "set -- $(ls -ln $D/megler-player)\n"
+             "cp '%s' $D/megler-player.new && chown $3:$4 $D/megler-player.new && chmod 755 $D/megler-player.new && mv -f $D/megler-player.new $D/megler-player "
+             "|| { rm -f $D/megler-player.new; echo 'error: the player could not be put there'; exit 1; }\n"
+             "echo 'result::success'\n",
+             id, id, player);
     return tool_root(script);
 }
 
@@ -884,6 +929,184 @@ static int tool_describe(const char *apk, const char *out, const char *splits)
     return ok ? 0 : 1;
 }
 
+/*
+ * apps <Megler's shared folder>: the phone's apps as the Java apps see them (megler_run_config.apps_dir): apps/apps.txt, a line for each app on the home screen -- package,
+ * launcher activity, label, version name, version code, by tabs --, its icon as <package>.png, and <package>/ (activities.json, services.json: tool_describe) with source.txt, which says
+ * what APK that is of. The library's steps did it in the shell, some twenty programs started for each app: 9 to 18 s for 25 of them at each start of the library and after each
+ * app installed, and 45 with Play Store beside it, which waited for the app it had handed over (the Leap, 2026-12-27).
+ */
+static char *file_text(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *b = NULL;
+    long n;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && n < 4 << 20 && fseek(f, 0, SEEK_SET) == 0 && (b = (char *)malloc((size_t)n + 1)) != NULL) b[fread(b, 1, (size_t)n, f)] = 0;
+    fclose(f);
+    return b;
+}
+
+static bool text_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "wb");
+    bool ok = f && fwrite(text, 1, strlen(text), f) == strlen(text);
+    if (f) ok = fclose(f) == 0 && ok;
+    return ok;
+}
+
+/* The value of "key" in an APK's report (a JSON object on one line): a string's text, or a number's digits; the first of that name. Tabs and line ends, which part the fields, as blanks. */
+static void report_value(const char *json, const char *key, char *out, size_t cap)
+{
+    char k[64];
+    const char *p;
+    size_t n = 0;
+    out[0] = 0;
+    snprintf(k, sizeof(k), "\"%s\":", key);
+    if (!json || !(p = strstr(json, k))) return;
+    p += strlen(k);
+    if (*p != '"') {
+        while (*p >= '0' && *p <= '9' && n + 1 < cap) out[n++] = *p++;
+        out[n] = 0;
+        return;
+    }
+    for (p++; *p && *p != '"' && n + 4 < cap; p++) {
+        unsigned c = (unsigned char)*p;
+        if (c == '\\' && p[1]) {
+            p++;
+            if (*p == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) && isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char x[5] = { p[1], p[2], p[3], p[4], 0 };
+                c = (unsigned)strtoul(x, NULL, 16);
+                p += 4;
+                if (c >= 0x800) {
+                    out[n++] = (char)(0xE0 | c >> 12);
+                    out[n++] = (char)(0x80 | (c >> 6 & 0x3F));
+                    out[n++] = (char)(0x80 | (c & 0x3F));
+                    continue;
+                }
+                if (c >= 0x80) {
+                    out[n++] = (char)(0xC0 | c >> 6);
+                    out[n++] = (char)(0x80 | (c & 0x3F));
+                    continue;
+                }
+            } else {
+                c = *p == 'n' || *p == 't' || *p == 'r' ? ' ' : (unsigned char)*p;
+            }
+        }
+        out[n++] = c == '\t' || c == '\n' || c == '\r' ? ' ' : (char)c;
+    }
+    out[n] = 0;
+}
+
+static bool file_copy_newer(const char *from, const char *to)
+{
+    struct stat a, b;
+    FILE *in, *out;
+    char buf[8192];
+    size_t n;
+    bool ok;
+    if (stat(from, &a) != 0 || (stat(to, &b) == 0 && a.st_size == b.st_size && a.st_mtime <= b.st_mtime)) return true;
+    in = fopen(from, "rb");
+    out = in ? fopen(to, "wb") : NULL;
+    ok = out != NULL;
+    while (ok && (n = fread(buf, 1, sizeof(buf), in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+    if (in) fclose(in);
+    if (out) ok = fclose(out) == 0 && ok;
+    return ok;
+}
+
+static void folder_gone(const char *path)
+{
+    DIR *d = opendir(path);
+    struct dirent *e;
+    char p[1300];
+    while (d && (e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
+        if (remove(p) != 0) folder_gone(p);
+    }
+    if (d) closedir(d);
+    rmdir(path);
+}
+
+static int name_order(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static int tool_apps(const char *shared)
+{
+    static char line[4096], label[512], activity[512], version[512], code[32], src[1400];
+    char lib[600], apps[600], path[1300], made[1300], *names[2000];
+    int n = 0, i, described = 0;
+    struct dirent *e;
+    DIR *d;
+    FILE *list;
+    snprintf(lib, sizeof(lib), "%s/library", shared);
+    snprintf(apps, sizeof(apps), "%s/apps", shared);
+    umask(002);                                  /* (the apps' processes and the library write there, each as itself) */
+    mkdir(apps, 0775);
+    snprintf(path, sizeof(path), "%s/installs", apps);
+    mkdir(path, 0775);
+    if (!(d = opendir(lib))) { printf("apps: no %s\n", lib); return 1; }
+    while ((e = readdir(d)) != NULL && n < (int)(sizeof(names) / sizeof(*names))) {
+        const size_t len = strlen(e->d_name);
+        if (len > 5 && !strcmp(e->d_name + len - 5, ".home")) {
+            names[n] = strdup(e->d_name);
+            names[n++][len - 5] = 0;
+        }
+    }
+    closedir(d);
+    qsort(names, (size_t)n, sizeof(*names), name_order);
+    snprintf(made, sizeof(made), "%s/apps.txt.new", apps);
+    if (!(list = fopen(made, "wb"))) { printf("apps: %s cannot be written (errno %d)\n", made, errno); return 1; }
+    for (i = 0; i < n; i++) {
+        const char *ap = names[i];
+        char apk[1100], splits[1110], to[1200], fresh[1210], *json, *was;
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s.json", lib, ap);
+        if (!(json = file_text(path))) continue;
+        report_value(json, "label", label, sizeof(label));
+        report_value(json, "activity", activity, sizeof(activity));
+        report_value(json, "versionName", version, sizeof(version));
+        report_value(json, "versionCode", code, sizeof(code));
+        free(json);
+        snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%s\n", ap, activity, label[0] ? label : ap, version, code);
+        fputs(line, list);
+        snprintf(path, sizeof(path), "%s/%s.png", lib, ap);
+        snprintf(to, sizeof(to), "%s/%s.png", apps, ap);
+        file_copy_newer(path, to);
+        snprintf(apk, sizeof(apk), "%s/apks/%s.apk", shared, ap);
+        if (stat(apk, &st) != 0) continue;
+        /* (A line each, as the core reads it: the description's form, the APK's path -- other_apk_base --, its size, its version.) */
+        snprintf(src, sizeof(src), "description 5\n%s\n%lld\n%s\n", apk, (long long)st.st_size, code);
+        snprintf(to, sizeof(to), "%s/%s", apps, ap);
+        snprintf(path, sizeof(path), "%s/source.txt", to);
+        was = file_text(path);
+        snprintf(path, sizeof(path), "%s/activities.json", to);
+        if (!was || strcmp(was, src) || stat(path, &st) != 0) {
+            snprintf(fresh, sizeof(fresh), "%s~new", to);
+            snprintf(splits, sizeof(splits), "%s.splits", apk);
+            folder_gone(fresh);
+            megler_apk_describe_activities(apk, stat(splits, &st) == 0 && S_ISDIR(st.st_mode) ? splits : NULL, fresh);
+            snprintf(path, sizeof(path), "%s/activities.json", fresh);
+            if (stat(path, &st) == 0) {
+                snprintf(path, sizeof(path), "%s/source.txt", fresh);
+                text_file(path, src);
+                folder_gone(to);
+                rename(fresh, to);
+                described++;
+            } else {
+                folder_gone(fresh);
+                printf("the activities of %s could not be read\n", ap);
+            }
+        }
+        free(was);
+    }
+    if (fclose(list) != 0) { printf("apps: %s not written whole\n", made); return 1; }
+    snprintf(path, sizeof(path), "%s/apps.txt", apps);
+    if (rename(made, path) != 0) { printf("apps: %s not put in its place (errno %d)\n", path, errno); return 1; }
+    printf("apps: %d on the home screen, %d of them described anew\n", n, described);
+    while (n > 0) free(names[--n]);
+    return 0;
+}
+
 static void MEGLER_CB unpack_progress(void *user, uint64_t done, uint64_t total)
 {
     static int last = -1;
@@ -919,8 +1142,6 @@ static int tool_clear(const char *storage, const char *package, bool cache)
     printf("clear: %s of %s at its next start\n", cache ? "cache" : "data", package);
     return 0;
 }
-
-static int tool_fetch(const char *url, const char *out, const char *ca);
 
 /* open <package>: a Megler app opened in front, by its invoke target (megler.<package>.open), as the library opens one
    (the launcher's PPS starts an app behind the others, its window not shown). */
@@ -1000,7 +1221,7 @@ static void MEGLER_CB zip_progress(void *user, uint64_t done, uint64_t total)
 
 /*
  * An app's page, Install Data from ZIP (megler_data_zip_install: its .obb into Android/obb/<package>, the rest into
- * Android/data/<package>/files), Install ZIP to SD Card (megler_sdcard_zip_install: into /sdcard/<subdir> as the ZIP has
+ * Android/data/<package>/files, and its private files for the app to take as it next starts), Install ZIP to SD Card (megler_sdcard_zip_install: into /sdcard/<subdir> as the ZIP has
  * it), Remove from SD Card (megler_sdcard_installed, remove) -- the W10M shell's. The answer as the core says it, a JSON
  * line after "result: ".
  */
@@ -1022,16 +1243,21 @@ int player_tool(int argc, char **argv)
     const char *t = argc > 1 ? argv[1] : "";
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(t, "open") && argc >= 3) return tool_open(argv[2]);
-    if (!strcmp(t, "fetch") && argc >= 4) return tool_fetch(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+    if (!strcmp(t, "fetch") && argc >= 4) {
+        const char *sum = argc > 4 && !strncmp(argv[4], "sha256:", 7) ? argv[4] + 7 : NULL;
+        return player_fetch(argv[2], argv[3], sum, sum || argc < 5 ? NULL : argv[4]);
+    }
     if (!strcmp(t, "version")) { printf("%s\n", megler_version()); return 0; }
     if (!strcmp(t, "report") && argc >= 3) return tool_report(argv[2], argc > 3 ? argv[3] : NULL);
     if (!strcmp(t, "icon") && argc >= 4) return tool_icon(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
     if (!strcmp(t, "describe") && argc >= 4) return tool_describe(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+    if (!strcmp(t, "apps") && argc >= 3) return tool_apps(argv[2]);
     if (!strcmp(t, "unpack") && argc >= 7) return tool_unpack(argv);
     if (!strcmp(t, "bar")) return tool_bar(argc, argv);
     if (!strcmp(t, "root") && argc >= 3) return tool_root(argv[2]);
     if (!strcmp(t, "root-check")) return tool_root_check();
     if (!strcmp(t, "install") && argc >= 3) return tool_install(argv[2]);
+    if (!strcmp(t, "player-put") && argc >= 4) return tool_player_put(argv[2], argv[3]);
     if (!strcmp(t, "uninstall") && argc >= 3) return tool_uninstall(argv[2]);
     if (!strcmp(t, "launch") && argc >= 3) return tool_launch(argv[2]);
     if (!strcmp(t, "probe") && argc >= 3) return tool_probe(argv[2]);
@@ -1045,429 +1271,9 @@ int player_tool(int argc, char **argv)
     if ((!strcmp(t, "mouse") || !strcmp(t, "pad") || !strcmp(t, "key")) && argc >= 3) return tool_input(argc, argv);
     if (!strcmp(t, "type") && argc >= 3) return tool_type(argv[2]);
     if (!strcmp(t, "media") && argc >= 3) return tool_media(argv[2]);
+    if (!strcmp(t, "encode") && argc >= 6) return player_omxenc_try(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argv[5]);
     if (!strcmp(t, "drawbench")) return player_drawbench();
     if (!strcmp(t, "swipe") && argc >= 7) return tool_swipe(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]));
-    fprintf(stderr, "megler-player --tool: report|icon|unpack|bar|root|root-check|install|uninstall|launch|clear-data|clear-cache|shot|tap|swipe|type|mouse|pad|key|media\n");
+    fprintf(stderr, "megler-player --tool: report|icon|describe|apps|unpack|bar|root|root-check|install|player-put|uninstall|launch|clear-data|clear-cache|shot|tap|swipe|type|mouse|pad|key|media\n");
     return 2;
 }
-
-/* ---------------------------------------------------------------------------------------------------------- https */
-
-/*
- * fetch <url> <out> [ca-dir]: an HTTPS GET into a file, redirects followed -- what the library asks GitHub with. BB10's Qt 4
- * could not shake hands with GitHub ("SSL handshake failed", seen on the Leap 2026-12-16), nor can its OpenSSL 1.0.1i, which
- * offers TLS 1.0 alone (GitHub: "tlsv1 alert protocol version", seen 2026-12-19): BearSSL does it where the player is
- * built with it (MG_HAVE_BEARSSL), TLS 1.2 with the server's name (SNI); the OpenSSL way stays for a build without it.
- * Certificates checked against the Android root's authorities (Mozilla's, laid out as Android has them:
- * etc/security/cacerts, every file read, not looked up by hash). HTTP/1.0, so no chunks.
- * Prints the status, the size and the final URL.
- */
-#include <netdb.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
-#include <dirent.h>
-#include <sys/socket.h>
-
-static int tcp_connect(const char *host, int port)
-{
-    struct addrinfo hints, *res = NULL, *ai;
-    char ps[16];
-    int fd = -1;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(ps, sizeof(ps), "%d", port);
-    if (getaddrinfo(host, ps, &hints, &res) != 0) return -1;
-    for (ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(res);
-    return fd;
-}
-
-#if MG_HAVE_BEARSSL
-/*
- * TLS by BearSSL (tools/build-bearssl-qnx.sh): BB10's OpenSSL offers TLS 1.0 alone, and GitHub closes it
- * ("tlsv1 alert protocol version"). The authorities are the Android root's (Mozilla's, PEM), each decoded into a
- * trust anchor, once.
- */
-#include <bearssl.h>
-
-typedef struct anchors {
-    br_x509_trust_anchor *ta;
-    size_t n, cap;
-} anchors;
-
-typedef struct bytes {
-    unsigned char *p;
-    size_t n, cap;
-} bytes;
-
-static void bytes_add(void *ctx, const void *data, size_t len)
-{
-    bytes *b = (bytes *)ctx;
-    if (b->n + len > b->cap) {
-        size_t cap = (b->n + len) * 2 + 256;
-        unsigned char *p = (unsigned char *)realloc(b->p, cap);
-        if (!p) return;
-        b->p = p;
-        b->cap = cap;
-    }
-    memcpy(b->p + b->n, data, len);
-    b->n += len;
-}
-
-static void *dup_of(const void *p, size_t n)
-{
-    void *q = malloc(n ? n : 1);
-    if (q && n) memcpy(q, p, n);
-    return q;
-}
-
-/* One certificate (DER) made a trust anchor: its name and its key. */
-static void anchor_add(anchors *a, const unsigned char *der, size_t len)
-{
-    br_x509_decoder_context dc;
-    bytes dn = { NULL, 0, 0 };
-    br_x509_pkey *pk;
-    br_x509_trust_anchor *t;
-    br_x509_decoder_init(&dc, bytes_add, &dn);
-    br_x509_decoder_push(&dc, der, len);
-    pk = br_x509_decoder_get_pkey(&dc);
-    if (!pk || br_x509_decoder_last_error(&dc) != 0) {
-        free(dn.p);
-        return;
-    }
-    if (a->n == a->cap) {
-        size_t cap = a->cap ? a->cap * 2 : 160;
-        br_x509_trust_anchor *ta = (br_x509_trust_anchor *)realloc(a->ta, cap * sizeof(*ta));
-        if (!ta) { free(dn.p); return; }
-        a->ta = ta;
-        a->cap = cap;
-    }
-    t = &a->ta[a->n];
-    memset(t, 0, sizeof(*t));
-    t->dn.data = dn.p;
-    t->dn.len = dn.n;
-    t->flags = br_x509_decoder_isCA(&dc) ? BR_X509_TA_CA : 0;
-    t->pkey.key_type = pk->key_type;
-    if (pk->key_type == BR_KEYTYPE_RSA) {
-        t->pkey.key.rsa.n = (unsigned char *)dup_of(pk->key.rsa.n, pk->key.rsa.nlen);
-        t->pkey.key.rsa.nlen = pk->key.rsa.nlen;
-        t->pkey.key.rsa.e = (unsigned char *)dup_of(pk->key.rsa.e, pk->key.rsa.elen);
-        t->pkey.key.rsa.elen = pk->key.rsa.elen;
-    } else if (pk->key_type == BR_KEYTYPE_EC) {
-        t->pkey.key.ec.curve = pk->key.ec.curve;
-        t->pkey.key.ec.q = (unsigned char *)dup_of(pk->key.ec.q, pk->key.ec.qlen);
-        t->pkey.key.ec.qlen = pk->key.ec.qlen;
-    } else {
-        free(dn.p);
-        return;
-    }
-    a->n++;
-}
-
-/* The CERTIFICATE objects of a PEM file. */
-static void anchors_of_pem(anchors *a, const unsigned char *data, size_t len)
-{
-    br_pem_decoder_context pc;
-    bytes der = { NULL, 0, 0 };
-    int in_cert = 0;
-    br_pem_decoder_init(&pc);
-    while (len > 0) {
-        size_t used = br_pem_decoder_push(&pc, data, len);
-        data += used;
-        len -= used;
-        switch (br_pem_decoder_event(&pc)) {
-        case BR_PEM_BEGIN_OBJ:
-            in_cert = !strcmp(br_pem_decoder_name(&pc), "CERTIFICATE") || !strcmp(br_pem_decoder_name(&pc), "X509 CERTIFICATE");
-            der.n = 0;
-            br_pem_decoder_setdest(&pc, in_cert ? bytes_add : NULL, in_cert ? &der : NULL);
-            break;
-        case BR_PEM_END_OBJ:
-            if (in_cert && der.n) anchor_add(a, der.p, der.n);
-            in_cert = 0;
-            break;
-        case BR_PEM_ERROR:
-            free(der.p);
-            return;
-        default:
-            break;
-        }
-    }
-    free(der.p);
-}
-
-static anchors g_anchors;
-static void load_anchors(const char *dir)
-{
-    DIR *d = opendir(dir);
-    struct dirent *e;
-    if (!d) return;
-    while ((e = readdir(d))) {
-        char p[600];
-        size_t n = 0;
-        uint8_t *data;
-        if (e->d_name[0] == '.') continue;
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        data = read_all(p, &n);
-        if (data) anchors_of_pem(&g_anchors, data, n);
-        free(data);
-    }
-    closedir(d);
-    player_log("fetch: %d certificate authorities from %s", (int)g_anchors.n, dir);
-}
-
-static int sock_read(void *ctx, unsigned char *buf, size_t len)
-{
-    for (;;) {
-        ssize_t r = read(*(int *)ctx, buf, len);
-        if (r < 0 && errno == EINTR) continue;
-        return r <= 0 ? -1 : (int)r;
-    }
-}
-
-static int sock_write(void *ctx, const unsigned char *buf, size_t len)
-{
-    for (;;) {
-        ssize_t r = write(*(int *)ctx, buf, len);
-        if (r < 0 && errno == EINTR) continue;
-        return r <= 0 ? -1 : (int)r;
-    }
-}
-
-typedef struct tls_conn {
-    br_ssl_client_context sc;
-    br_x509_minimal_context xc;
-    br_sslio_context io;
-    unsigned char iobuf[BR_SSL_BUFSIZE_BIDI];
-    int fd;
-} tls_conn;
-
-static tls_conn *tls_open(const char *host, int fd)
-{
-    tls_conn *c = (tls_conn *)calloc(1, sizeof(tls_conn));
-    if (!c) return NULL;
-    c->fd = fd;
-    br_ssl_client_init_full(&c->sc, &c->xc, g_anchors.ta, g_anchors.n);
-    br_ssl_engine_set_buffer(&c->sc.eng, c->iobuf, sizeof(c->iobuf), 1);
-    br_ssl_client_reset(&c->sc, host, 0);
-    br_sslio_init(&c->io, &c->sc.eng, sock_read, &c->fd, sock_write, &c->fd);
-    return c;
-}
-static int tls_write(tls_conn *c, const void *p, size_t n)
-{
-    if (br_sslio_write_all(&c->io, p, n) != 0 || br_sslio_flush(&c->io) != 0) return -1;
-    return (int)n;
-}
-static int tls_read(tls_conn *c, void *p, size_t n) { return br_sslio_read(&c->io, p, n); }
-static int tls_error(tls_conn *c) { return br_ssl_engine_last_error(&c->sc.eng); }
-static void tls_close(tls_conn *c)
-{
-    if (!c) return;
-    close(c->fd);
-    free(c);
-}
-
-static int tool_fetch(const char *url, const char *out, const char *ca)
-{
-    char cur[2048];
-    int hops;
-    load_anchors(ca ? ca : "/accounts/1000/shared/misc/megler/android/etc/security/cacerts");
-    snprintf(cur, sizeof(cur), "%s", url);
-    for (hops = 0; hops < 6; hops++) {
-        char host[512], path[1536], req[2400], head[16384];
-        const char *p = cur, *slash;
-        int fd, status = 0, n, got = 0;
-        long long total = 0;
-        tls_conn *c;
-        FILE *f;
-        char *body, *loc;
-        if (strncmp(p, "https://", 8)) { printf("fetch: not https: %s\n", cur); return 1; }
-        p += 8;
-        slash = strchr(p, '/');
-        snprintf(host, sizeof(host), "%.*s", slash ? (int)(slash - p) : (int)strlen(p), p);
-        snprintf(path, sizeof(path), "%s", slash ? slash : "/");
-        fd = tcp_connect(host, 443);
-        if (fd < 0) { printf("fetch: no connection to %s\n", host); return 1; }
-        c = tls_open(host, fd);
-        if (!c) { close(fd); printf("fetch: no memory\n"); return 1; }
-        snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: Megler-BB10\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, host);
-        if (tls_write(c, req, strlen(req)) < 0) {
-            printf("fetch: TLS with %s failed: BearSSL error %d\n", host, tls_error(c));
-            tls_close(c);
-            return 1;
-        }
-        player_log("fetch: %s: TLS 1.%d", host, br_ssl_engine_get_version(&c->sc.eng) - 0x0301);
-        /* The head, then the body straight into the file. */
-        while (got < (int)sizeof(head) - 1 && (n = tls_read(c, head + got, sizeof(head) - 1 - got)) > 0) {
-            got += n;
-            head[got] = 0;
-            if (strstr(head, "\r\n\r\n")) break;
-        }
-        head[got] = 0;
-        if (got == 0 && tls_error(c) != 0) {
-            printf("fetch: TLS with %s failed: BearSSL error %d\n", host, tls_error(c));
-            tls_close(c);
-            return 1;
-        }
-        body = strstr(head, "\r\n\r\n");
-        sscanf(head, "HTTP/%*s %d", &status);
-        loc = NULL;
-        if (status >= 300 && status < 400) {
-            char *l = strstr(head, "\r\nLocation: ");
-            if (!l) l = strstr(head, "\r\nlocation: ");
-            if (l) {
-                char *e = strstr(l + 12, "\r\n");
-                snprintf(cur, sizeof(cur), "%.*s", e ? (int)(e - (l + 12)) : 0, l + 12);
-                loc = cur;
-            }
-        }
-        if (loc) {
-            tls_close(c);
-            continue;
-        }
-        f = fopen(out, "wb");
-        if (!f) { printf("fetch: cannot write %s\n", out); tls_close(c); return 1; }
-        if (body) {
-            body += 4;
-            fwrite(body, 1, (size_t)(head + got - body), f);
-            total += head + got - body;
-        }
-        for (;;) {
-            char buf[32768];
-            n = tls_read(c, buf, sizeof(buf));
-            if (n <= 0) break;
-            fwrite(buf, 1, (size_t)n, f);
-            total += n;
-        }
-        fclose(f);
-        tls_close(c);
-        printf("fetch: %d %lld bytes %s\n", status, total, cur);
-        return status >= 200 && status < 300 ? 0 : 1;
-    }
-    printf("fetch: too many redirects\n");
-    return 1;
-}
-#else
-static void load_authorities(SSL_CTX *ctx, const char *dir)
-{
-    DIR *d = opendir(dir);
-    struct dirent *e;
-    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-    int n = 0;
-    if (!d) return;
-    while ((e = readdir(d))) {
-        char p[600];
-        FILE *f;
-        X509 *x;
-        if (e->d_name[0] == '.') continue;
-        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        f = fopen(p, "r");
-        if (!f) continue;
-        while ((x = PEM_read_X509(f, NULL, NULL, NULL))) {
-            if (X509_STORE_add_cert(store, x)) n++;
-            X509_free(x);
-        }
-        ERR_clear_error();
-        fclose(f);
-    }
-    closedir(d);
-    player_log("fetch: %d certificate authorities from %s", n, dir);
-}
-
-static int tool_fetch(const char *url, const char *out, const char *ca)
-{
-    char cur[2048];
-    int hops;
-    SSL_CTX *ctx;
-    SSL_library_init();
-    SSL_load_error_strings();
-    ctx = SSL_CTX_new(SSLv23_client_method());
-    SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
-    SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+AES:DHE+AESGCM:AES:!aNULL:!eNULL:!MD5:!RC4");
-    load_authorities(ctx, ca ? ca : "/accounts/1000/shared/misc/megler/android/etc/security/cacerts");
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    snprintf(cur, sizeof(cur), "%s", url);
-    for (hops = 0; hops < 6; hops++) {
-        char host[512], path[1536], req[2400], head[16384];
-        const char *p = cur, *slash;
-        int fd, status = 0, n, got = 0;
-        long long total = 0;
-        SSL *ssl;
-        FILE *f;
-        char *body, *loc;
-        if (strncmp(p, "https://", 8)) { printf("fetch: not https: %s\n", cur); return 1; }
-        p += 8;
-        slash = strchr(p, '/');
-        snprintf(host, sizeof(host), "%.*s", slash ? (int)(slash - p) : (int)strlen(p), p);
-        snprintf(path, sizeof(path), "%s", slash ? slash : "/");
-        fd = tcp_connect(host, 443);
-        if (fd < 0) { printf("fetch: no connection to %s\n", host); return 1; }
-        ssl = SSL_new(ctx);
-        SSL_set_fd(ssl, fd);
-        SSL_set_tlsext_host_name(ssl, host);
-        if (SSL_connect(ssl) != 1) {
-            char e[256];
-            ERR_error_string_n(ERR_get_error(), e, sizeof(e));
-            printf("fetch: TLS with %s failed: %s (verify %ld)\n", host, e, SSL_get_verify_result(ssl));
-            SSL_free(ssl);
-            close(fd);
-            return 1;
-        }
-        player_log("fetch: %s: %s, %s", host, SSL_get_version(ssl), SSL_get_cipher(ssl));
-        snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: Megler-BB10\r\nAccept: */*\r\nConnection: close\r\n\r\n", path, host);
-        SSL_write(ssl, req, (int)strlen(req));
-        /* The head, then the body straight into the file. */
-        while (got < (int)sizeof(head) - 1 && (n = SSL_read(ssl, head + got, (int)sizeof(head) - 1 - got)) > 0) {
-            got += n;
-            head[got] = 0;
-            if (strstr(head, "\r\n\r\n")) break;
-        }
-        head[got] = 0;
-        body = strstr(head, "\r\n\r\n");
-        sscanf(head, "HTTP/%*s %d", &status);
-        loc = NULL;
-        if (status >= 300 && status < 400) {
-            char *l = strstr(head, "\r\nLocation: ");
-            if (!l) l = strstr(head, "\r\nlocation: ");
-            if (l) {
-                char *e = strstr(l + 12, "\r\n");
-                snprintf(cur, sizeof(cur), "%.*s", e ? (int)(e - (l + 12)) : 0, l + 12);
-                loc = cur;
-            }
-        }
-        if (loc) {
-            SSL_free(ssl);
-            close(fd);
-            continue;
-        }
-        f = fopen(out, "wb");
-        if (!f) { printf("fetch: cannot write %s\n", out); SSL_free(ssl); close(fd); return 1; }
-        if (body) {
-            body += 4;
-            fwrite(body, 1, (size_t)(head + got - body), f);
-            total += head + got - body;
-        }
-        for (;;) {
-            char buf[32768];
-            n = SSL_read(ssl, buf, sizeof(buf));
-            if (n <= 0) break;
-            fwrite(buf, 1, (size_t)n, f);
-            total += n;
-        }
-        fclose(f);
-        SSL_free(ssl);
-        close(fd);
-        printf("fetch: %d %lld bytes %s\n", status, total, cur);
-        SSL_CTX_free(ctx);
-        return status >= 200 && status < 300 ? 0 : 1;
-    }
-    printf("fetch: too many redirects\n");
-    return 1;
-}
-#endif

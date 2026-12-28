@@ -5,17 +5,21 @@ Android apps on BlackBerry 10 (QNX 8, ARMv7), by the core of
 BlackBerry process, and the core stands in for the Linux kernel, bionic and the system's services. BlackBerry's own Android
 runtime (4.3) is not used.
 
-**State, 2026-12-27.** The library (0.1.0.49) installs APKs, each an app of its own on the home screen. Tried on one phone, a
-BlackBerry Leap with 10.3.3: Google Play with an account signed in, TikTok Lite at 25 to 30 frames a second, AIDA64, Google's
-Calculator, Android's Settings, a WebView of Chromium's, sound behind other apps, notifications in the Hub, BlackBerry's keyboard,
-its file picker and camera. The Z10, Z30, Q5, Q10, Classic and Passport have not been tried. What is open is in
-[docs/PORT-STATUS.md](docs/PORT-STATUS.md).
+**State, 2026-12-28.** The library, now 0.1.0.52, installs APKs, each an app of its own on the home screen. What ran on a
+BlackBerry Leap with 10.3.3, with the versions up to 0.1.0.50: Google Play with an account signed in, TikTok Lite at 25 to 30
+frames a second, Reddit, AIDA64, Google's Calculator, Android's Settings, a WebView of Chromium's, sound behind other apps,
+notifications in the Hub, BlackBerry's keyboard, its file picker and camera. On a BlackBerry Classic, by
+[vietsman](https://github.com/vietsman): Open Camera, FX File Explorer, Spotify, TextNow, its keys, Back and trackpad. On a
+BlackBerry Passport 0.1.0.51 installs, and Google Play Store and Spotify start and draw; what ended them there, at a sign-in page and
+at a video, is in 0.1.0.52 no more. The Z10, Z30, Q5 and Q10 have not been tried. What is open is in [docs/PORT-STATUS.md](docs/PORT-STATUS.md).
 
 **It needs a rooted phone**: BlackBerry's signing servers are gone, and a package without their signature is only installed with
 root ([docs/ROOT-LEAP.md](docs/ROOT-LEAP.md) is how the Leap was rooted).
 
-**To install it**: `Megler-BB10-<version>.zip` of the [releases](https://github.com/Computershik73/megler-bb10/releases) has the
-package, scripts for a PC with Windows, and what to do in English and Russian. After that Megler offers its new versions itself.
+**To install it**: `Megler-BB10-<version>.zip` of the [releases](https://github.com/Computershik73/megler-bb10/releases) has Megler's
+package, scripts for a PC with Windows, and what to do in English and Russian; `Megler-BB10-<version>.bar` is that package by itself, which
+Megler offers to install as its new version from then on. The package has everything it needs, Google Play Store, Google Play services,
+microG and Android's Settings included.
 What goes wrong belongs in the [issues](https://github.com/Computershik73/megler-bb10/issues), with the logs that `3-logs.cmd` makes.
 
 ## What is where
@@ -39,7 +43,13 @@ Megler is made by Computershik: [Telegram channel @cmplog](https://t.me/cmplog),
 [profile on 4pda](https://4pda.to/forum/index.php?showuser=4458524),
 [Megler for Windows 10 Mobile and desktop Windows](https://github.com/Computershik73/megler-w10m).
 
+## Thanks
+
+- **[vietsman](https://github.com/vietsman)** (Alex Nguyen): Megler on a BlackBerry Classic -- its trackpad, its keys and Back as they are,
+  the torch, pages of a WebView on the graphics processor, an app's private files from a ZIP, a key in a WebView that ended the app
+- **[mishoang](https://github.com/mishoang)**: what a BlackBerry Passport does, with films of it
+
 ## Licence
 
-GPL-3.0, as the W10M repository. What others' works its package holds, and under which licences, is in [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md). Google's apps and
-services are in neither; the package has code compiled ahead of time from Google Play services, which is of use only where its owner has installed them.
+GPL-3.0, as the W10M repository. What others' works its package holds, and under which licences, is in [docs/THIRD-PARTY.md](docs/THIRD-PARTY.md). It
+also has Google Play Store, Google Play services and microG, as the W10M packages have: APKs of Google's and of the microG project's, unchanged, under their owners' terms.

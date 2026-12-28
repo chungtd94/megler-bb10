@@ -7,14 +7,22 @@
  * the phone has a few at most at once). On the Leap 576x1024: 40 pictures a second, its processor all but idle.
  *
  * The component: input port 0 (access units as the app queues them, Annex B; the codec's configuration first, flagged
- * CODECCONFIG), output port 1 (Qualcomm's colour 0x7F000004: NV12 in tiles of 64x32 bytes laid out Z-flip-Z, a row of
- * tiles 128-pixel aligned, rows of tiles 32 lines, the luma plane 8192-byte aligned -- as GStreamer's NV12_64Z32;
- * checked against FFmpeg's picture of the same stream to the byte). A thread of the decoder's own takes each filled
- * output buffer, makes it a plain NV12 picture of the shell's memory and gives the buffer back at once, so the app never
+ * CODECCONFIG), output port 1, whose pictures are laid out by the phone's processor:
+ *
+ *   MSM8960's (the Leap, the Classic): Qualcomm's colour 0x7F000004, NV12 in tiles of 64x32 bytes laid out Z-flip-Z, a row
+ *     of tiles 128-pixel aligned, rows of tiles 32 lines, the luma plane 8192-byte aligned -- as GStreamer's NV12_64Z32;
+ *     checked against FFmpeg's picture of the same stream to the byte.
+ *   MSM8974's (the Passport): 0x27, OMX_COLOR_FormatYUV420PackedSemiPlanar -- NV12 in plain rows, 128-pixel aligned, the
+ *     colours right behind the luma's lines (a multiple of 32). Read as tiles, the last of its colours were 4 KB behind
+ *     the end of the buffer (1413248 bytes for 1280x736: one and a half of it, and 128): Spotify ended at its first video.
+ *   Any other: FFmpeg decodes.
+ *
+ * A thread of the decoder's own takes each filled output buffer, makes it a plain NV12 picture of the shell's memory and gives the buffer back at once, so the app never
  * holds the decoder's memory; it also answers the component's events (a new picture size: the output port disabled, its
  * buffers freed, enabled with new ones), which must not be acted on inside the component's own callbacks.
  */
 #include "player.h"
+#include "omx.h"
 #include "video.h"
 
 #include <dlfcn.h>
@@ -26,16 +34,12 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#include "OMX_Core.h"
-#include "OMX_Component.h"
-#include "OMX_Video.h"
-#include "OMX_IVCommon.h"
-
 #if defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
 
 #define OMX_TILED_NV12 0x7F000004
+#define OMX_PLAIN_NV12_32M 0x7F000005    /* Qualcomm's own name for plain rows, the lines a multiple of 32 (omxenc.c) */
 #define MAX_BUFFERS 32
 
 /* ------------------------------------------------------------------------------------------------------------ the core */
@@ -72,14 +76,11 @@ bool player_omx_available(void)
     return g_core;
 }
 
-#define INIT(X)                                                                                                        \
-    do {                                                                                                               \
-        memset(&(X), 0, sizeof(X));                                                                                    \
-        (X).nSize = sizeof(X);                                                                                         \
-        (X).nVersion.s.nVersionMajor = 1;                                                                              \
-        (X).nVersion.s.nVersionMinor = 1;                                                                              \
-        (X).nVersion.s.nRevision = 2;                                                                                  \
-    } while (0)
+OMX_ERRORTYPE player_omx_component(OMX_HANDLETYPE *h, const char *name, void *app, OMX_CALLBACKTYPE *cb)
+{
+    return player_omx_available() ? p_get(h, (OMX_STRING)(uintptr_t)name, app, cb) : OMX_ErrorInsufficientResources;
+}
+void player_omx_component_free(OMX_HANDLETYPE h) { p_free(h); }
 
 /* ------------------------------------------------------------------------------------------------------- the pictures */
 
@@ -123,6 +124,20 @@ static void untile(const uint8_t *src, unsigned stride, unsigned lines, uint8_t 
     }
 }
 
+/* w x h bytes of plain rows, `stride` apart, into rows `to` apart. */
+static void rows_of(const uint8_t *src, unsigned stride, uint8_t *dst, unsigned to, unsigned w, unsigned h)
+{
+    unsigned y;
+    for (y = 0; y < h; y++) memcpy(dst + (size_t)y * to, src + (size_t)y * stride, w);
+}
+
+/* Where the colours of a picture of `stride` x `lines` begin, and how many bytes of its buffer are read at the most for `h` lines of it. */
+static size_t chroma_at(bool tiles, unsigned stride, unsigned lines) { return tiles ? ((size_t)stride * lines + 8191) & ~(size_t)8191 : (size_t)stride * lines; }
+static size_t bytes_read(bool tiles, unsigned stride, unsigned lines, unsigned h)
+{
+    return chroma_at(tiles, stride, lines) + (tiles ? (size_t)(stride / 64) * ((lines / 2 + 31) / 32) * 2048 : (size_t)stride * ((h + 1) / 2));
+}
+
 /* Both planes at once into a picture of video.c's, BT.709's colours made BT.601's on the way (player_video_rows_709). */
 static void untile_709(const uint8_t *src, unsigned stride, unsigned lines, const player_vframe *f, unsigned w, unsigned h)
 {
@@ -141,9 +156,21 @@ static void untile_709(const uint8_t *src, unsigned stride, unsigned lines, cons
     }
 }
 
+static void rows_709(const uint8_t *src, unsigned stride, unsigned lines, const player_vframe *f, unsigned w, unsigned h)
+{
+    const uint8_t *csrc = src + chroma_at(false, stride, lines);
+    const size_t to = (size_t)f->stride;
+    unsigned y;
+    for (y = 0; y < h; y += 2) {
+        const uint8_t *l = src + (size_t)y * stride;
+        player_video_rows_709(l, l + stride, csrc + (size_t)(y / 2) * stride, f->luma + y * to, f->luma + (y + 1) * to, f->chroma + y / 2 * to, (int)w);
+    }
+}
+
 /*
  * The matrix a stream's sequence parameters say its colours have (H.264, 7.3.2.1 and annex E: matrix_coefficients; 1 BT.709, 5
- * and 6 BT.601), 2 where they leave it out, -1 where there are none in the data's first units.
+ * and 6 BT.601), 2 where they leave it out, -1 where there are none in the data's first units. And the size of what is to be
+ * shown of its pictures (frame_cropping), which are a multiple of 16 on each side as they are coded.
  */
 typedef struct sps_bits { uint8_t b[512]; unsigned n, at; } sps_bits;
 static unsigned bits_of(sps_bits *s, unsigned n)
@@ -163,11 +190,11 @@ static unsigned ue_of(sps_bits *s)
 }
 static int se_of(sps_bits *s) { const unsigned v = ue_of(s); return v & 1 ? (int)(v / 2 + 1) : -(int)(v / 2); }
 
-static int sps_matrix(const uint8_t *p, size_t size)
+static int sps_read(const uint8_t *p, size_t size, unsigned *shown_w, unsigned *shown_h)
 {
     sps_bits s;
     size_t i = 0;
-    unsigned profile, chroma = 1, k, n;
+    unsigned profile, chroma = 1, k, n, w, h, whole, off[4] = { 0, 0, 0, 0 };
     for (;;) {
         while (i + 4 < size && i < 64 && !(p[i] == 0 && p[i + 1] == 0 && p[i + 2] == 1)) i++;
         if (i + 4 >= size || i >= 64) return -1;
@@ -211,11 +238,15 @@ static int sps_matrix(const uint8_t *p, size_t size)
     }
     ue_of(&s);
     bits_of(&s, 1);
-    ue_of(&s);
-    ue_of(&s);
-    if (!bits_of(&s, 1)) bits_of(&s, 1);
+    w = (ue_of(&s) + 1) * 16;
+    h = (ue_of(&s) + 1) * 16;
+    whole = bits_of(&s, 1);                   /* frame_mbs_only_flag: else a field's lines, and the frame has two of them */
+    if (!whole) bits_of(&s, 1), h *= 2;
     bits_of(&s, 1);
-    if (bits_of(&s, 1)) for (k = 0; k < 4; k++) ue_of(&s);
+    if (bits_of(&s, 1)) for (k = 0; k < 4; k++) off[k] = ue_of(&s);
+    off[0] = (off[0] + off[1]) * (chroma == 1 || chroma == 2 ? 2 : 1);
+    off[2] = (off[2] + off[3]) * (chroma == 1 ? 2 : 1) * (whole ? 1 : 2);
+    if (s.at <= s.n * 8 && w <= 8192 && h <= 8192 && off[0] < w && off[2] < h) *shown_w = w - off[0], *shown_h = h - off[2];
     if (!bits_of(&s, 1)) return 2;
     if (bits_of(&s, 1) && bits_of(&s, 8) == 255) bits_of(&s, 32);
     if (bits_of(&s, 1)) bits_of(&s, 1);
@@ -246,10 +277,12 @@ typedef struct omx_decoder {
     bool port_changed, reconfiguring, eos, failed;
     bool eos_out;                              /* the output buffer flagged EOS taken out by the worker: every picture before it queued */
     unsigned width, height, stride, lines, crop_x, crop_y, crop_w, crop_h;
+    bool tiles;                                /* its pictures are in tiles, not in plain rows */
     unsigned out_size;
     omx_picture *head, *tail;
     int npictures, fed;
-    int matrix;                                /* its colours', as its stream says (sps_matrix); 0 not said yet */
+    int matrix;                                /* its colours', as its stream says (sps_read); 0 not said yet */
+    unsigned shown_w, shown_h;                 /* its pictures', as the stream says; 0 not said yet */
     player_vpool *pool;                        /* video.c's, of its pictures */
     FILE *dumped;
     struct omx_decoder *other;                 /* the next of all that are open (g_all) */
@@ -307,20 +340,6 @@ static OMX_ERRORTYPE on_fill(OMX_HANDLETYPE c, OMX_PTR app, OMX_BUFFERHEADERTYPE
     return OMX_ErrorNone;
 }
 
-/* Waits (the lock held) until `done` holds, or `ms` milliseconds; false on the time running out. */
-#define WAIT_FOR(d, done, ms)                                                                                          \
-    ({                                                                                                                 \
-        struct timespec t_;                                                                                            \
-        bool ok_ = true;                                                                                               \
-        clock_gettime(CLOCK_REALTIME, &t_);                                                                            \
-        t_.tv_sec += (ms) / 1000;                                                                                      \
-        t_.tv_nsec += ((ms) % 1000) * 1000000l;                                                                        \
-        if (t_.tv_nsec >= 1000000000l) { t_.tv_sec++; t_.tv_nsec -= 1000000000l; }                                     \
-        while (!(done))                                                                                                \
-            if (pthread_cond_timedwait(&(d)->cond, &(d)->lock, &t_)) { ok_ = (done); break; }                         \
-        ok_;                                                                                                           \
-    })
-
 static bool state_set(omx_decoder *d, OMX_STATETYPE s)
 {
     bool ok;
@@ -338,9 +357,13 @@ static void port_def(omx_decoder *d, int port, OMX_PARAM_PORTDEFINITIONTYPE *p)
     OMX_GetParameter(d->h, OMX_IndexParamPortDefinition, p);
 }
 
-/* The output port's picture as the component says it now: its size, its tiles' rows, what of it is shown. */
-static void out_shape(omx_decoder *d)
+/* Pictures this does not read were given once: no decoder of the phone's is opened after it. */
+static volatile bool g_unread;
+
+/* The output port's picture as the component says it now: its size, its layout, what of it is shown. False: laid out in a way this does not read. */
+static bool out_shape(omx_decoder *d)
 {
+    unsigned colour;
     OMX_PARAM_PORTDEFINITIONTYPE p;
     OMX_CONFIG_RECTTYPE crop;
     port_def(d, 1, &p);
@@ -361,10 +384,26 @@ static void out_shape(omx_decoder *d)
         d->crop_w = crop.nWidth;
         d->crop_h = crop.nHeight;
     }
-    if (p.format.video.eColorFormat != (OMX_COLOR_FORMATTYPE)OMX_TILED_NV12)
-        player_log("omx: the decoder's pictures are of colour %x, not the tiled NV12 this reads", p.format.video.eColorFormat);
-    player_log("omx: pictures %ux%u (shown %ux%u at %u,%u), rows of %u bytes, %u lines, %d buffers of %u bytes", d->width, d->height,
-               d->crop_w, d->crop_h, d->crop_x, d->crop_y, d->stride, d->lines, (int)p.nBufferCountActual, d->out_size);
+    /*
+     * (MSM8974's says its pictures as they are coded, a multiple of 16 on each side, and that all of it is shown: a film of
+     * 1920x1080 had eight lines more, 1920x1088, on a Passport. The stream knows better.)
+     */
+    pthread_mutex_lock(&d->lock);
+    if (d->shown_w && d->crop_w > d->shown_w && d->crop_w - d->shown_w < 16) d->crop_w = d->shown_w;
+    if (d->shown_h && d->crop_h > d->shown_h && d->crop_h - d->shown_h < 32) d->crop_h = d->shown_h;
+    pthread_mutex_unlock(&d->lock);
+    colour = (unsigned)p.format.video.eColorFormat;
+    d->tiles = colour == OMX_TILED_NV12;
+    player_log("omx: pictures %ux%u (shown %ux%u at %u,%u), rows of %u bytes, %u lines, %d buffers of %u bytes, %s (colour %x)", d->width, d->height,
+               d->crop_w, d->crop_h, d->crop_x, d->crop_y, d->stride, d->lines, (int)p.nBufferCountActual, d->out_size, d->tiles ? "in tiles" : "in plain rows", colour);
+    if (!d->tiles && colour != OMX_COLOR_FormatYUV420PackedSemiPlanar && colour != OMX_COLOR_FormatYUV420SemiPlanar && colour != OMX_PLAIN_NV12_32M) {
+        player_log("omx: that is a way of laying them out this does not read: FFmpeg decodes");
+        g_unread = true;
+    } else if (bytes_read(d->tiles, d->stride, d->lines, d->crop_y + d->crop_h) > d->out_size) {
+        player_log("omx: %u bytes would be read of a buffer of %u: FFmpeg decodes", (unsigned)bytes_read(d->tiles, d->stride, d->lines, d->crop_y + d->crop_h), d->out_size);
+        g_unread = true;
+    }
+    return !g_unread;
 }
 
 static bool out_alloc(omx_decoder *d)
@@ -394,16 +433,35 @@ static void out_give_all(omx_decoder *d)
 /* A filled output buffer as a plain NV12 picture, where the display and the graphics processor have it (video.c) or in the shell's memory, queued for the app. */
 static void picture_of(omx_decoder *d, OMX_BUFFERHEADERTYPE *b)
 {
-    unsigned w = d->crop_w & ~1u, h = d->crop_h & ~1u, luma_size = (d->stride * d->lines + 8191) & ~8191u;
+    unsigned w = d->crop_w & ~1u, h = d->crop_h & ~1u;
+    const size_t luma_size = chroma_at(d->tiles, d->stride, d->lines);
     omx_picture *p;
     uint8_t *full_y, *full_c;
     const uint8_t *src = b->pBuffer + b->nOffset;
-    if (!w || !h || b->nFilledLen < luma_size + d->stride * d->lines / 2) return;
+    if (!w || !h || d->failed) return;
+    /* (Tiles: a picture is there with all its lines. And nothing is read behind the buffer's end, whatever the component said of its pictures.) */
+    if (d->tiles && b->nFilledLen < luma_size + (size_t)d->stride * d->lines / 2) return;
+    if (b->nOffset + bytes_read(d->tiles, d->stride, d->lines, d->crop_y + h) > b->nAllocLen) return;
     p = (omx_picture *)calloc(1, sizeof(*p));
     if (!p) return;
     /* (the whole picture untiled, then its shown part, where the decoder crops: most streams it is all of it) */
     if (!d->crop_x && !d->crop_y && (p->frame = player_video_new(&d->pool, (int)w, (int)h)) && player_video_is_709(d->matrix, (int)w, (int)h)) {
-        untile_709(src, d->stride, d->lines, p->frame, w, h);
+        if (d->tiles) untile_709(src, d->stride, d->lines, p->frame, w, h);
+        else rows_709(src, d->stride, d->lines, p->frame, w, h);
+    } else if (!d->tiles) {
+        uint8_t *to_y, *to_c;
+        unsigned to = w;
+        if (p->frame) {
+            to_y = p->frame->luma;
+            to_c = p->frame->chroma;
+            to = (unsigned)p->frame->stride;
+        } else {
+            to_y = p->mem = player_frame_mem((size_t)w * h * 3 / 2);
+            if (!p->mem) { free(p); return; }
+            to_c = to_y + (size_t)w * h;
+        }
+        rows_of(src + (size_t)d->crop_y * d->stride + d->crop_x, d->stride, to_y, to, w, h);
+        rows_of(src + luma_size + (size_t)(d->crop_y / 2) * d->stride + d->crop_x, d->stride, to_c, to, w, h / 2);
     } else if (p->frame) {
         untile(src, d->stride, d->lines, p->frame->luma, (unsigned)p->frame->stride, w, h);
         untile(src + luma_size, d->stride, d->lines / 2, p->frame->chroma, (unsigned)p->frame->stride, w, h / 2);
@@ -464,7 +522,7 @@ static void reconfigure(omx_decoder *d)
     d->port_cmd = -1;
     d->out_with_component = 0;
     pthread_mutex_unlock(&d->lock);
-    out_shape(d);
+    if (!out_shape(d)) d->failed = true;       /* (codec.c opens another at the next key frame: FFmpeg's, for this one's kind is not opened again) */
     OMX_SendCommand(d->h, OMX_CommandPortEnable, 1, NULL);
     out_alloc(d);
     pthread_mutex_lock(&d->lock);
@@ -478,6 +536,11 @@ static void reconfigure(omx_decoder *d)
 static void *worker_main(void *arg)
 {
     omx_decoder *d = (omx_decoder *)arg;
+    struct sched_param sp;
+    /* (As the app's UI thread, for the pictures wait for nothing else. Made as whoever opened the decoder, it was one of two hundred that take what is left.) */
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 13;
+    pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
     pthread_mutex_lock(&d->lock);
     while (!d->quit && !g_ending) {
         if (d->port_changed && !d->reconfiguring) {
@@ -525,7 +588,7 @@ void *player_omx_open(const megler_codec_format *fmt)
     OMX_PARAM_PORTDEFINITIONTYPE in, out;
     omx_decoder *d;
     int i;
-    if (!player_omx_available() || g_ending) return NULL;
+    if (!player_omx_available() || g_ending || g_unread) return NULL;
     d = (omx_decoder *)calloc(1, sizeof(*d));
     if (!d) return NULL;
     pthread_mutex_init(&d->lock, NULL);
@@ -551,7 +614,10 @@ void *player_omx_open(const megler_codec_format *fmt)
     out.format.video.nFrameWidth = in.format.video.nFrameWidth;
     out.format.video.nFrameHeight = in.format.video.nFrameHeight;
     OMX_SetParameter(d->h, OMX_IndexParamPortDefinition, &out);
-    out_shape(d);
+    if (!out_shape(d)) {
+        close_decoder(d);
+        return NULL;
+    }
     if (OMX_SendCommand(d->h, OMX_CommandStateSet, OMX_StateIdle, NULL) != OMX_ErrorNone) {
         player_log("omx: the decoder did not go to Idle: FFmpeg decodes");
         close_decoder(d);
@@ -626,12 +692,17 @@ bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_u
 {
     omx_decoder *d = (omx_decoder *)dec;
     size_t at = 0;
+    unsigned shown_w = 0, shown_h = 0;
     int matrix;
     if (g_ending) return false;
     dump(d, data, size);
-    if ((matrix = sps_matrix(data, size)) >= 0 && matrix != d->matrix) {
+    if ((matrix = sps_read(data, size, &shown_w, &shown_h)) >= 0 && (matrix != d->matrix || shown_w != d->shown_w || shown_h != d->shown_h)) {
+        pthread_mutex_lock(&d->lock);
         d->matrix = matrix;
-        player_log("omx: the stream's colours: %s", matrix == 1 ? "BT.709" : matrix == 5 || matrix == 6 ? "BT.601" : "not said, taken by the picture's size");
+        d->shown_w = shown_w;
+        d->shown_h = shown_h;
+        pthread_mutex_unlock(&d->lock);
+        player_log("omx: the stream's pictures are %ux%u, its colours: %s", shown_w, shown_h, matrix == 1 ? "BT.709" : matrix == 5 || matrix == 6 ? "BT.601" : "not said, taken by the picture's size");
     }
     do {
         OMX_BUFFERHEADERTYPE *b;
@@ -774,6 +845,7 @@ static void *end_main(void *over)
     }
     g_all = NULL;
     pthread_mutex_unlock(&g_all_lock);
+    player_omxenc_give_back();
     sem_post((sem_t *)over);
     return NULL;
 }
@@ -783,7 +855,7 @@ void player_omx_end(void)
     static sem_t over;
     struct timespec t;
     pthread_t thread;
-    if (!g_all || __sync_lock_test_and_set(&g_ending, true)) return;
+    if ((!g_all && !player_omxenc_any()) || __sync_lock_test_and_set(&g_ending, true)) return;
     sem_init(&over, 0, 0);
     if (pthread_create(&thread, NULL, end_main, &over) != 0) return;
     clock_gettime(CLOCK_REALTIME, &t);

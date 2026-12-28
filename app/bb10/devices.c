@@ -11,6 +11,7 @@
  * gyroscope into degrees a second.
  */
 #include "player.h"
+#include "qsa.h"
 
 #include <bps/audiodevice.h>
 #include <bps/bps.h>
@@ -338,9 +339,14 @@ static int g_mic_frame_bytes;
 static void *mic_main(void *arg)
 {
     int16_t buf[2 * 1024];
+    struct sched_param sp;
     (void)arg;
+    /* (Above the app's threads, as the output's own: audio.c, out_main. What it is late for is lost.) */
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 19;
+    pthread_setschedparam(pthread_self(), SCHED_RR, &sp);
     while (g_mic_on) {
-        ssize_t r = snd_pcm_plugin_read(g_mic, buf, sizeof(buf));
+        ssize_t r = qsa_read(g_mic, buf, sizeof(buf));
         if (r <= 0) {
             snd_pcm_plugin_prepare(g_mic, SND_PCM_CHANNEL_CAPTURE);
             continue;

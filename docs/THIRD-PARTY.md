@@ -12,8 +12,10 @@ own licence; the texts are in `licenses/`. Where a licence asks for the source, 
 | eSpeak NG 1.52.0: speech, with its data | GPL-3.0-or-later; parts Apache-2.0, BSD-2, Unicode | https://github.com/espeak-ng/espeak-ng/archive/refs/tags/1.52.0.tar.gz, `tools/build-espeak-qnx.sh` |
 | BearSSL 0.6: TLS | MIT | https://bearssl.org/bearssl-0.6.tar.gz, `tools/build-bearssl-qnx.sh` |
 | libvpx 1.15.2: VP8, VP9 | BSD-3 | `core/third_party/libvpx` |
+| libjpeg-turbo 1.5.3: JPEG | IJG, BSD-3, zlib. This software is based in part on the work of the Independent JPEG Group | `app/bb10/libjpeg-turbo` |
 | libwebp | BSD-3 | https://chromium.googlesource.com/webm/libwebp |
 | libxaac: AAC, xHE-AAC | Apache-2.0 | `core/third_party/libxaac` |
+| VisualOn's AAC encoder, as Android 8.1 had it: apps' recordings | Apache-2.0 | `core/third_party/vo-aacenc` |
 | stb_vorbis 1.22 | public domain or MIT | `core/third_party/stb_vorbis` |
 | zlib 1.3.2 | zlib | `core/third_party/zlib` |
 | SQLite 3.54.0 | public domain | https://sqlite.org |
@@ -38,8 +40,17 @@ independent modules to produce an executable, regardless of the license terms of
 the resulting executable under terms of your choice, provided that you also meet, for each linked independent module, the terms and
 conditions of the license of that module."
 
-## Of Google
+## In the package's folder `google`
 
-No app of Google's is in the package: neither Google Play services nor Play Store. What is there (`ready/` of the Android root) is code
-compiled ahead of time from Google Play services 26.41.31, as in Megler for Windows 10 Mobile. It is of use only on a phone whose owner
-has installed that very version, which it saves some minutes of compiling, and does nothing without it.
+As in the packages of Megler for Windows 10 Mobile. The APKs are as their makers signed them, none of them changed; Megler's licence does
+not cover them, and Megler runs without them.
+
+| File | What | Whose | SHA-256 |
+| --- | --- | --- | --- |
+| `PrebuiltGmsCore.apk` | Google Play services 26.41.31 for armeabi-v7a | Google, its own terms | `38b3ae7392eef4d73507addf15fc9a0efe9893c03c000a0fff3ff441619d01f8` |
+| `Phonesky.apk` | Google Play Store 53.7.23 | Google, its own terms | `beb4a3b38332f920f8aeb6e85cf7487d9378d94c8b90591670cbfe4ecd4cf86b` |
+| `GoogleServicesFramework.apk` | Google Services Framework 9 | Google, its own terms | `df055d4dc6f3cddf2924b2334341c8f3c4807330c31c756659be4f1566e889e4` |
+| `MicroGGmsCore.apk` | microG's Google Play services 0.3.17.252432 | the microG project, Apache-2.0; source: https://github.com/microg/GmsCore/tree/v0.3.17.252432 | `e5e6cba078bdec812b5450599350e5c1a12c8b7438da5bf77123af170f8c1a35` |
+
+The Android root holds code compiled ahead of time from that version of Google Play services (`ready/`), which saves the phone some minutes
+of compiling.

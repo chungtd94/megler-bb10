@@ -23,6 +23,52 @@ public final class MessageQueue {
         synchronized (this) { mIdleHandlers.add(h); wake(); }
     }
     public void removeIdleHandler(IdleHandler h) { synchronized (this) { mIdleHandlers.remove(h); } }
+    /*
+     * A barrier (postSyncBarrier): from its time on nothing goes to the thread but what is asynchronous -- the frames, a Handler made so -- until it is taken away.
+     * It is a message with no target, as Android's; arg1 is its number. ViewRoot sets one while a layout is asked for, so that what an app posts after it
+     * asked is run with its views laid out.
+     */
+    private int mNextBarrier;
+    /* Those that were let go of before their time (next); and the one the thread stands at with nothing on its way that would pass, since when. */
+    private java.util.ArrayList<Integer> mGone;
+    private Message mStood;
+    private long mStoodSince;
+    private static int sGoneSaid;
+    private static final int BARRIER_HOLDS_MS = 500;
+    public synchronized int postSyncBarrier() {
+        final Message m = Message.obtain();
+        m.markInUse();
+        m.when = SystemClock.uptimeMillis();
+        m.arg1 = mNextBarrier++;
+        Message prev = null, p = mMessages;
+        while (p != null && p.when <= m.when) { prev = p; p = p.next; }
+        m.next = p;
+        if (prev != null) prev.next = m; else mMessages = m;
+        return m.arg1;
+    }
+    public synchronized void removeSyncBarrier(int token) {
+        if (mGone != null && mGone.remove((Integer) token)) return;
+        Message prev = null, p = mMessages;
+        while (p != null && (p.target != null || p.arg1 != token)) { prev = p; p = p.next; }
+        if (p == null) throw new IllegalStateException("The specified message queue synchronization barrier token has not been posted or has already been removed.");
+        if (prev != null) prev.next = p.next;
+        else {
+            mMessages = p.next;
+            if (!mQuitting) wake();
+        }
+        if (mStood == p) mStood = null;
+        p.recycleUnchecked();
+    }
+    /** Whether a message that is due waits for a barrier (megler.ViewRoot, putting off a frame). */
+    public synchronized boolean meglerHeldBack() {
+        Message p = mMessages;
+        while (p != null && p.target != null) p = p.next;
+        if (p == null) return false;
+        final long now = SystemClock.uptimeMillis();
+        for (p = p.next; p != null && p.when <= now; p = p.next) if (p.target != null && !p.isAsynchronous()) return true;
+        return false;
+    }
+
     /** Whether nothing is due now. */
     public boolean isIdle() { synchronized (this) { return mMessages == null || SystemClock.uptimeMillis() < mMessages.when; } }
 
@@ -32,18 +78,50 @@ public final class MessageQueue {
      * a pool's looper thread ran, found nothing due and waited again, each time any thread posted it something for later.
      */
     synchronized boolean enqueue(Message m, long when) {
-        if (mQuitting) return false;
+        if (m.target == null) throw new IllegalArgumentException("Message must have a target.");
+        if (m.isInUse()) throw new IllegalStateException(m + " This message is already in use.");
+        if (mQuitting) {
+            android.util.Log.w("MessageQueue", m.target + " sending message to a Handler on a dead thread");
+            m.recycle();
+            return false;
+        }
+        m.markInUse();
         m.when = when;
-        if (mMessages == null || when < mMessages.when) { m.next = mMessages; mMessages = m; wake(); }
-        else { Message p = mMessages; while (p.next != null && p.next.when <= when) p = p.next; m.next = p.next; p.next = m; }
+        Message p = mMessages;
+        /* (One for the front, whose time is 0, goes before those put there earlier, as on Android.) */
+        if (p == null || when == 0 || when < p.when) { m.next = p; mMessages = m; wake(); }
+        else {
+            /* (Behind a barrier the thread waits for the first that is asynchronous: such a one, before the others of its kind.) */
+            boolean wakes = p.target == null && m.isAsynchronous();
+            Message prev;
+            for (;;) {
+                prev = p;
+                p = p.next;
+                if (p == null || when < p.when) break;
+                if (p.isAsynchronous()) wakes = false;
+            }
+            m.next = p;
+            prev.next = m;
+            if (wakes) wake();
+        }
         return true;
+    }
+    /* Which messages go: those of `h` with its callback, or its `what`, and the token where there is one -- the same object, or one equal to it. */
+    synchronized void removeEqual(Handler h, int what, boolean byWhat, Object token) {
+        Message prev = null, p = mMessages;
+        while (p != null) {
+            final Message after = p.next;
+            if (p.target == h && (!byWhat || p.what == what) && (token == null || token.equals(p.obj))) { if (prev == null) mMessages = after; else prev.next = after; p.recycleUnchecked(); }
+            else prev = p;
+            p = after;
+        }
     }
     synchronized void remove(Handler h, Runnable r, int what, boolean byWhat, Object token) {
         Message prev = null, p = mMessages;
         while (p != null) {
             boolean hit = p.target == h && (byWhat ? p.what == what && (token == null || p.obj == token) : (r == null || p.callback == r) && (token == null || p.obj == token));
             if (byWhat == false && r == null && token == null) hit = p.target == h;
-            if (hit) { if (prev == null) mMessages = p.next; else prev.next = p.next; p = p.next; }
+            if (hit) { final Message after = p.next; if (prev == null) mMessages = after; else prev.next = after; p.recycleUnchecked(); p = after; }
             else { prev = p; p = p.next; }
         }
     }
@@ -66,12 +144,15 @@ public final class MessageQueue {
         if (mQuitting) return;
         mQuitting = true;
         long now = SystemClock.uptimeMillis();
-        if (!safe || mMessages == null || mMessages.when > now) mMessages = null;
+        Message gone;
+        if (!safe || mMessages == null || mMessages.when > now) { gone = mMessages; mMessages = null; }
         else {
             Message p = mMessages;
             while (p.next != null && p.next.when <= now) p = p.next;
+            gone = p.next;
             p.next = null;
         }
+        while (gone != null) { final Message after = gone.next; gone.recycleUnchecked(); gone = after; }
         wake();
     }
 
@@ -89,6 +170,80 @@ public final class MessageQueue {
     private native void nativePollOnce(long ptr, int timeoutMillis);
     private static native void nativeWake(long ptr);
     private static native boolean nativeIsPolling(long ptr);
+    private static native void nativeSetFileDescriptorEvents(long ptr, int fd, int events);
+    private static native long nativeNextEvent(long ptr);
+    /*
+     * Descriptors with a listener, by their numbers, as Android keeps them: the thread waits on them in its native looper beside its messages, and tells
+     * what has come before it looks for the next message. ParcelFileDescriptor's OnCloseListener and apps' own pipes and sockets are watched so.
+     */
+    private android.util.SparseArray<Watched> mWatched;
+    private static final class Watched {
+        final java.io.FileDescriptor fd;
+        int events, seq;
+        OnFileDescriptorEventListener listener;
+        Watched(java.io.FileDescriptor fd, int events, OnFileDescriptorEventListener l) { this.fd = fd; this.events = events; listener = l; }
+    }
+    public void addOnFileDescriptorEventListener(java.io.FileDescriptor fd, int events, OnFileDescriptorEventListener listener) {
+        if (fd == null) throw new IllegalArgumentException("fd must not be null");
+        if (listener == null) throw new IllegalArgumentException("listener must not be null");
+        synchronized (this) { watch(fd, events, listener); }
+    }
+    public void removeOnFileDescriptorEventListener(java.io.FileDescriptor fd) {
+        if (fd == null) throw new IllegalArgumentException("fd must not be null");
+        synchronized (this) { watch(fd, 0, null); }
+    }
+    private void watch(java.io.FileDescriptor fd, int events, OnFileDescriptorEventListener listener) {
+        final int number = megler.Fd.of(fd);
+        Watched w = mWatched == null ? null : mWatched.get(number);
+        if (w != null && w.events == events) return;
+        if (events != 0) {
+            events |= OnFileDescriptorEventListener.EVENT_ERROR;
+            if (w == null) {
+                if (mWatched == null) mWatched = new android.util.SparseArray<>();
+                mWatched.put(number, new Watched(fd, events, listener));
+            } else {
+                w.listener = listener;
+                w.events = events;
+                w.seq++;
+            }
+        } else if (w != null) {
+            w.events = 0;
+            mWatched.remove(number);
+        } else return;
+        if (mPtr == 0) mPtr = nativeInit();
+        nativeSetFileDescriptorEvents(mPtr, number, events);
+        /* (Where the thread waits in this object's own wait().) */
+        notifyAll();
+    }
+    /** On the queue's thread, before each look for a message: the listeners of what has come. */
+    private void watchedTold() {
+        for (long e; (e = nativeNextEvent(mPtr)) != 0;) {
+            final int number = (int) (e >> 32), was, seq;
+            final Watched w;
+            final OnFileDescriptorEventListener listener;
+            int events = (int) e;
+            synchronized (this) {
+                w = mWatched.get(number);
+                if (w == null) continue;
+                was = w.events;
+                /* (Android tells a hang-up as an error.) */
+                if ((events & 8) != 0) events |= OnFileDescriptorEventListener.EVENT_ERROR;
+                events &= was;
+                if (events == 0) continue;
+                listener = w.listener;
+                seq = w.seq;
+            }
+            int now = listener.onFileDescriptorEvents(w.fd, events);
+            if (now != 0) now |= OnFileDescriptorEventListener.EVENT_ERROR;
+            if (now == was) continue;
+            synchronized (this) {
+                if (mWatched.get(number) != w || w.seq != seq) continue;
+                w.events = now;
+                if (now == 0) mWatched.remove(number);
+                nativeSetFileDescriptorEvents(mPtr, number, now);
+            }
+        }
+    }
 
     /** With the lock held. (A thread not waiting looks at the queue again before it does; a wake that comes before its wait ends that at once.) */
     private void wake() {
@@ -106,13 +261,38 @@ public final class MessageQueue {
         for (;;) {
             if (main) Looper.deliverInput();
             mNativeLooper = megler.Native.nativeLooperPoll();
+            if (mWatched != null) watchedTold();
             IdleHandler[] idlers = null;
             int poll = 0;
             synchronized (this) {
                 mBlocked = false;
                 long now = SystemClock.uptimeMillis();
-                if (mMessages != null && mMessages.when <= now) {
-                    Message m = mMessages; mMessages = m.next; m.next = null;
+                Message before = null, m = mMessages;
+                long stands = 0;
+                if (m != null && m.target == null) {
+                    do { before = m; m = m.next; } while (m != null && !m.isAsynchronous());
+                    /*
+                     * With nothing asynchronous to come soon, no frame that is, who should take the barrier away may never do it, and the thread would stand for good: after
+                     * half a second of that it goes. (On Android the screen's turns never stop. Here they do while the app's window is hidden.)
+                     */
+                    if (!mQuitting && (m == null || m.when - now > BARRIER_HOLDS_MS)) {
+                        if (mStood != mMessages) { mStood = mMessages; mStoodSince = now; }
+                        stands = mStoodSince + BARRIER_HOLDS_MS - now;
+                        if (stands <= 0) {
+                            if (mGone == null) mGone = new java.util.ArrayList<>();
+                            final Message barrier = mMessages;
+                            mGone.add(barrier.arg1);
+                            mMessages = barrier.next;
+                            barrier.recycleUnchecked();
+                            mStood = null;
+                            if (sGoneSaid++ < 5) android.util.Log.i("MessageQueue", "a barrier let go of after half a second: " + (m == null ? "nothing passes it" : "what passes it comes in " + (m.when - now) + " ms"));
+                            continue;
+                        }
+                    } else mStood = null;
+                }
+                if (m != null && m.when <= now) {
+                    if (before != null) before.next = m.next; else mMessages = m.next;
+                    m.next = null;
                     if (interrupted) Thread.currentThread().interrupt();
                     return m;
                 }
@@ -122,10 +302,12 @@ public final class MessageQueue {
                     if (interrupted) Thread.currentThread().interrupt();
                     return null;
                 }
-                if (pendingIdle < 0) pendingIdle = mIdleHandlers.size();
+                /* (A thread whose messages a barrier holds back is not idle.) */
+                if (pendingIdle < 0 && (mMessages == null || now < mMessages.when)) pendingIdle = mIdleHandlers.size();
                 if (pendingIdle > 0) idlers = mIdleHandlers.toArray(new IdleHandler[0]);
                 else {
-                    long wait = mMessages == null ? -1 : mMessages.when - now;
+                    long wait = m == null ? -1 : m.when - now;
+                    if (stands > 0 && (wait < 0 || wait > stands)) wait = stands;
                     if (main && (wait < 0 || wait > MAIN_LOOKS)) wait = MAIN_LOOKS;
                     if (mPtr == 0 && (main || mNativeLooper)) {
                         mPtr = nativeInit();
@@ -147,14 +329,17 @@ public final class MessageQueue {
             pendingIdle = 0;
         }
     }
+    void dump(android.util.Printer pw, String prefix, Handler h) {
+        synchronized (this) {
+            int n = 0;
+            for (Message p = mMessages; p != null; p = p.next, n++) if (h == null || h == p.target) pw.println(prefix + "Message " + n + ": " + p);
+            pw.println(prefix + "(Total messages: " + n + ", polling=" + isPolling() + ", quitting=" + mQuitting + ")");
+        }
+    }
     /** Whether the queue's thread waits for a message now. */
     public boolean isPolling() { synchronized (this) { return !mQuitting && mBlocked && (mPtr == 0 || nativeIsPolling(mPtr)); } }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
-    public void addOnFileDescriptorEventListener(java.io.FileDescriptor p0, int p1, android.os.MessageQueue.OnFileDescriptorEventListener p2) {}
     public android.os.Message peekLastMessageForTest() { return null; }
-    public int postSyncBarrier() { return 0; }
-    public void removeOnFileDescriptorEventListener(java.io.FileDescriptor p0) {}
-    public void removeSyncBarrier(int p0) {}
     public void resetForTest() {}
     // ---- end of generated members
     // ---- generated by tools/compat/genstubs.py: the platform's nested classes this class does not write

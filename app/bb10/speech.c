@@ -54,7 +54,15 @@ static int synth(short *wav, int frames, espeak_EVENT *ev)
     return g_stop ? 1 : 0;
 }
 
-/* eSpeak NG's language ("en-us", "pt-br", "cmn") as BCP 47 ("en-US", "pt-BR", "cmn"). */
+/* eSpeak NG's name of a language as Android's apps ask for it: Mandarin and Cantonese are Chinese, of China and of Hong Kong. */
+static const char *asked_as(const char *lang)
+{
+    if (!strcmp(lang, "cmn")) return "zh-cn";
+    if (!strcmp(lang, "yue")) return "zh-hk";
+    return lang;
+}
+
+/* eSpeak NG's language ("en-us", "pt-br", "zh-cn") as BCP 47 ("en-US", "pt-BR", "zh-CN"). */
 static void bcp47(const char *in, char *out, size_t cap)
 {
     size_t i;
@@ -69,11 +77,11 @@ static void bcp47(const char *in, char *out, size_t cap)
 }
 
 /*
- * Where a voice goes in the list: the core takes the first 64 of eSpeak NG's hundred and more, so the phone's language
- * comes first, then the languages most apps speak, then the rest as eSpeak NG lists them (alphabetically: Russian fell
- * past the 64th, and Afrikaans spoke a Russian sentence).
+ * Where a voice goes in the list: the phone's language comes first, then the languages most apps speak, then the rest as
+ * eSpeak NG lists them (alphabetically). The core took the first 64 of its hundred and more once: Russian fell past the 64th,
+ * and Afrikaans spoke a Russian sentence; and then French, which eSpeak NG has as fr-fr.
  */
-static const char *const k_first[] = { "en-us", "en", "ru", "de", "fr", "es", "pt-br", "pt", "it", "uk", "pl", "cmn", "ja", "ar",
+static const char *const k_first[] = { "en-us", "en-gb", "ru", "de", "fr-fr", "es", "pt-br", "pt", "it", "uk", "pl", "zh-cn", "ja", "ar",
                                        "tr", "vi", "nl", "cs", "sv", "fi", "da", "nb", "el", "he", "hi", "id", "ms", "ko", "hu",
                                        "ro", "bg", "sk", "hr", "sr", "lt", "lv", "et", "fa", "th", "be", "kk", "ka", "hy", "az" };
 
@@ -107,7 +115,7 @@ static int MEGLER_CB s_voices(void *user, megler_speech_voice *out, int max)
             const espeak_VOICE *v = list[i];
             megler_speech_voice *o;
             /* (languages: a priority byte, then the language, then 0, then the next; the first is the voice's own.) */
-            const char *lang = v->languages ? v->languages + 1 : "";
+            const char *lang = asked_as(v->languages ? v->languages + 1 : "");
             int r;
             if (!v->identifier || !lang[0] || !strncmp(v->identifier, "mb/", 3)) continue;
             r = rank_of(lang, phone);

@@ -13,6 +13,7 @@
 #include "player.h"
 
 #include <EGL/egl.h>
+#include <GLES3/gl3.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -110,12 +111,53 @@ static EGLDisplay p_platform_display(EGLenum platform, void *native_display, con
     return get ? get(EGL_DEFAULT_DISPLAY) : EGL_NO_DISPLAY;
 }
 
+/*
+ * glGetInternalformativ, which BB10's libGLESv2 has and which ends whoever calls it: every other function of OpenGL ES 3 there takes the
+ * driver's out of the table at +36, this one out of the extensions' at +40, which is long over at 748, and calls the NULL it finds (10.3.1's
+ * library and a Passport's 10.3.3, at the same address). A Leap's graphics processor, of OpenGL ES 2, is never asked; ANGLE, by which the
+ * WebView draws, asks it of each format as it begins with OpenGL ES 3: Google's sign-in page ended Play Store so on a Passport (issue 1 of
+ * megler-bb10, 2026-12-28). So the answer is made here of what OpenGL ES 3.0 promises (6.1.15): as many samples as GL_MAX_SAMPLES for the
+ * formats of colour, depth and stencil, none for whole numbers -- and none for floating point, which an extension brings and promises nothing of.
+ */
+static void p_internal_format(GLenum target, GLenum format, GLenum what, GLsizei room, GLint *out)
+{
+    static void (*integer)(GLenum, GLint *);
+    static void (*enable)(GLenum);
+    GLint most = 0, count = 0;
+    if (!integer) integer = (void (*)(GLenum, GLint *))native("glGetIntegerv");
+    if (!enable) enable = (void (*)(GLenum))native("glEnable");
+    switch (format) {
+    case GL_R8: case GL_RG8: case GL_RGB8: case GL_RGB565: case GL_RGBA4: case GL_RGB5_A1: case GL_RGBA8: case GL_RGB10_A2:
+    case GL_SRGB8_ALPHA8: case 0x93A1: /* GL_BGRA8_EXT */ case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24: case GL_DEPTH_COMPONENT32F:
+    case GL_DEPTH24_STENCIL8: case GL_DEPTH32F_STENCIL8: case GL_STENCIL_INDEX8:
+        if (integer) integer(GL_MAX_SAMPLES, &most);
+        break;
+    case GL_R8I: case GL_R8UI: case GL_R16I: case GL_R16UI: case GL_R32I: case GL_R32UI: case GL_RG8I: case GL_RG8UI: case GL_RG16I:
+    case GL_RG16UI: case GL_RG32I: case GL_RG32UI: case GL_RGBA8I: case GL_RGBA8UI: case GL_RGBA16I: case GL_RGBA16UI: case GL_RGBA32I:
+    case GL_RGBA32UI: case GL_RGB10_A2UI:
+    case GL_R16F: case GL_RG16F: case GL_RGB16F: case GL_RGBA16F: case GL_R32F: case GL_RG32F: case GL_RGBA32F: case GL_R11F_G11F_B10F:
+        break;
+    default: target = 0;           /* nothing is drawn into such a format */
+    }
+    if (target != GL_RENDERBUFFER || (what != GL_NUM_SAMPLE_COUNTS && what != GL_SAMPLES)) {
+        if (what == GL_NUM_SAMPLE_COUNTS && room > 0 && out) *out = 0;       /* (Skia reads it without a look at the error.) */
+        if (enable) enable(0);     /* GL_INVALID_ENUM, as its own answer would be */
+        return;
+    }
+    /* The greatest first: 4, 2. */
+    for (; most > 1; most >>= 1, count++) {
+        if (what == GL_SAMPLES && count < room && out) out[count] = most;
+    }
+    if (what == GL_NUM_SAMPLE_COUNTS && room > 0 && out) *out = count;
+}
+
 void *player_egl_resolve(const char *name)
 {
     if (!strcmp(name, "eglGetPlatformDisplayEXT") || !strcmp(name, "eglGetPlatformDisplay")) return (void *)p_platform_display;
     if (!strcmp(name, "eglQueryDisplayAttribEXT")) return (void *)p_query_display_attrib;
     if (!strcmp(name, "eglQueryDeviceAttribEXT")) return (void *)p_query_device_attrib;
     if (!strcmp(name, "eglCreatePbufferFromClientBuffer")) return (void *)p_from_client_buffer;
+    if (!strcmp(name, "glGetInternalformativ")) return (void *)p_internal_format;
     return native(name);
 }
 
