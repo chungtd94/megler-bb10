@@ -9,7 +9,8 @@
  * Megler's BAR is 190 MB: a connection that ends before all of it has come -- the phone's Wi-Fi sleeps, or nothing came for three quarters
  * of a minute -- is made again and goes on from where it was, for as long as something comes. And a slow one is left for another: of
  * GitHub's, one gave a phone 0.3 MB a second and the next, a minute later, 2.8, on the PC beside it 0.3 and 6.5 (2026-12-28).
- * Tried on a PC by tools/test-fetch.py.
+ * And parts of a file, one after the other over one connection, for an update that is downloaded in part (update.c).
+ * Tried on a PC by tools/test-fetch.py and tools/test-update.py.
  */
 #include "fetch.h"
 #include <ctype.h>
@@ -218,7 +219,7 @@ static uint8_t *file_whole(const char *path, size_t *n)
 static anchors g_anchors;
 static void load_anchors(const char *dir)
 {
-    DIR *d = opendir(dir);
+    DIR *d = g_anchors.n ? NULL : opendir(dir);
     struct dirent *e;
     if (!d) return;
     while ((e = readdir(d))) {
@@ -479,34 +480,70 @@ static void pieces_add(pieces *k, target *t, const char *p, size_t n)
     }
 }
 
+/* An address taken apart: the server as it is said to it (with its port, where it has one of its own), its name, its port, and the rest. */
+typedef struct address {
+    char name[512], host[512], port[16], path[1536];
+} address;
+
+static bool address_of(const char *url, address *a)
+{
+    const char *p = url + 8, *slash;
+    char *colon;
+    if (strncmp(url, "https://", 8)) return false;
+    slash = strchr(p, '/');
+    snprintf(a->name, sizeof(a->name), "%.*s", slash ? (int)(slash - p) : (int)strlen(p), p);
+    snprintf(a->path, sizeof(a->path), "%s", slash ? slash : "/");
+    snprintf(a->host, sizeof(a->host), "%s", a->name);
+    snprintf(a->port, sizeof(a->port), "443");
+    if ((colon = strrchr(a->host, ':')) != NULL) {
+        snprintf(a->port, sizeof(a->port), "%s", colon + 1);
+        *colon = 0;
+    }
+    return true;
+}
+
+/* An answer's head and what came with it of the body: how much there is of both in `head`, a string; NULL where no whole head came. */
+static char *head_read(tls_conn *c, char *head, size_t cap, int *got)
+{
+    int n;
+    *got = 0;
+    head[0] = 0;
+    while (*got < (int)cap - 1 && (n = tls_read(c, head + *got, cap - 1 - (size_t)*got)) > 0) {
+        *got += n;
+        head[*got] = 0;
+        if (strstr(head, "\r\n\r\n")) break;
+    }
+    return strstr(head, "\r\n\r\n");
+}
+
+/* Where an answer sends whoever asked `a`. */
+static void address_next(const address *a, const char *location, char *url, size_t cap)
+{
+    if (location[0] == '/') snprintf(url, cap, "https://%s%s", a->name, location);
+    else snprintf(url, cap, "%s", location);
+}
+
 /*
  * One connection's worth: 0 all of it is there, 1 it will not come (said in `why`), 2 it was cut short or did not come about, 3 another
  * address is to be asked (left in `url`), 4 it was slow, and another may not be.
  */
 static int fetch_once(char *url, size_t url_cap, target *t, char *why, size_t why_cap)
 {
-    char name[512], host[512], port[16] = "443", path[1536], req[2600], head[16384], v[1700], tls[200];
-    const char *p = url, *slash;
-    char *body, *colon;
+    char req[2600], head[16384], v[1700], tls[200];
+    const char *host;
+    char *body;
     long long whole = -1, had, began;
     bool looked, in_pieces;
-    int fd, status = 0, n, got = 0;
+    int fd, status = 0, n, got;
+    address a;
     pieces k;
     tls_conn *c;
-    if (strncmp(p, "https://", 8)) {
+    if (!address_of(url, &a)) {
         snprintf(why, why_cap, "not https: %.200s", url);
         return 1;
     }
-    p += 8;
-    slash = strchr(p, '/');
-    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - p) : (int)strlen(p), p);
-    snprintf(path, sizeof(path), "%s", slash ? slash : "/");
-    snprintf(host, sizeof(host), "%s", name);
-    if ((colon = strrchr(host, ':')) != NULL) {
-        snprintf(port, sizeof(port), "%s", colon + 1);
-        *colon = 0;
-    }
-    if ((fd = tcp_connect(host, port, t->slow)) < 0) {
+    host = a.host;
+    if ((fd = tcp_connect(host, a.port, t->slow)) < 0) {
         snprintf(why, why_cap, "no connection to %.200s", host);
         return 2;
     }
@@ -515,7 +552,7 @@ static int fetch_once(char *url, size_t url_cap, target *t, char *why, size_t wh
         snprintf(why, why_cap, "no memory");
         return 1;
     }
-    n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Megler-BB10\r\nAccept: */*\r\n", path, name);
+    n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Megler-BB10\r\nAccept: */*\r\n", a.path, a.name);
     if (t->has > 0) n += snprintf(req + n, sizeof(req) - (size_t)n, "Range: bytes=%lld-\r\n", t->has);
     snprintf(req + n, sizeof(req) - (size_t)n, "Connection: close\r\n\r\n");
     if (tls_write(c, req, strlen(req)) < 0) {
@@ -524,14 +561,7 @@ static int fetch_once(char *url, size_t url_cap, target *t, char *why, size_t wh
         tls_close(c);
         return 2;
     }
-    while (got < (int)sizeof(head) - 1 && (n = tls_read(c, head + got, sizeof(head) - 1 - (size_t)got)) > 0) {
-        got += n;
-        head[got] = 0;
-        if (strstr(head, "\r\n\r\n")) break;
-    }
-    head[got] = 0;
-    body = strstr(head, "\r\n\r\n");
-    if (!body) {
+    if (!(body = head_read(c, head, sizeof(head), &got))) {
         tls_why(c, tls, sizeof(tls));
         if (got) snprintf(why, why_cap, "%.200s answered in no known way", host);
         else snprintf(why, why_cap, "%.200s did not answer: %s", host, tls);
@@ -541,8 +571,7 @@ static int fetch_once(char *url, size_t url_cap, target *t, char *why, size_t wh
     body += 4;
     sscanf(head, "HTTP/%*s %d", &status);
     if (status >= 300 && status < 400 && head_value(head, "location", v, sizeof(v)) && v[0]) {
-        if (v[0] == '/') snprintf(url, url_cap, "https://%s%s", name, v);
-        else snprintf(url, url_cap, "%s", v);
+        address_next(&a, v, url, url_cap);
         tls_close(c);
         return 3;
     }
@@ -669,4 +698,227 @@ int player_fetch(const char *url, const char *out, const char *sum, const char *
     if (cuts + t.slow) printf(", in %d pieces", cuts + t.slow + 1);
     printf(": %s\n", cur);
     return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------------------ parts of a file */
+
+struct fetch_parts {
+    char url[2048], cur[2048];         /* the address, and the one it led to last: good for some minutes */
+    char at[540];                      /* the server the connection is with */
+    tls_conn *c;                       /* kept from one part to the next where the server keeps it */
+    bool used, looked;                 /* it has brought a part already; it was looked at whether it is a slow one */
+    long long size, left;              /* the file's; what is still to come of all the parts */
+    long long began, came;             /* this connection's */
+    int requests, cuts, slow, again;
+    bool any;                          /* something has come */
+};
+
+fetch_parts *fetch_parts_open(const char *url, long long size, const char *authorities)
+{
+    fetch_parts *s = (fetch_parts *)calloc(1, sizeof(fetch_parts));
+    if (!s) return NULL;
+    signal(SIGPIPE, SIG_IGN);
+    load_anchors(authorities ? authorities : AUTHORITIES);
+    snprintf(s->url, sizeof(s->url), "%s", url);
+    snprintf(s->cur, sizeof(s->cur), "%s", url);
+    s->size = size;
+    return s;
+}
+
+void fetch_parts_left(fetch_parts *s, long long left) { s->left = left; }
+int fetch_parts_requests(const fetch_parts *s) { return s->requests; }
+
+static void parts_hang_up(fetch_parts *s)
+{
+    tls_close(s->c);
+    s->c = NULL;
+    s->used = false;
+}
+
+void fetch_parts_close(fetch_parts *s)
+{
+    if (!s) return;
+    parts_hang_up(s);
+    free(s);
+}
+
+/* One request: as fetch_once answers, and 5 where the server gives no parts of this file. `got`: how much of the part has come, before it and by it. */
+static int part_once(fetch_parts *s, long long from, long long last, long long *got, fetch_sink add, void *user, char *why, size_t why_cap)
+{
+    char req[2600], head[16384], v[1700], tls[200];
+    char *body;
+    const bool kept = s->c != NULL;
+    long long first = -1, end = -1, whole = -1, need;
+    int status = 0, n, had;
+    bool stays;
+    address a;
+    if (!address_of(s->cur, &a)) {
+        snprintf(why, why_cap, "not https: %.200s", s->cur);
+        return 1;
+    }
+    if (s->c && strcmp(s->at, a.name)) parts_hang_up(s);
+    if (!s->c) {
+        const int fd = tcp_connect(a.host, a.port, s->slow);
+        if (fd < 0) {
+            snprintf(why, why_cap, "no connection to %.200s", a.host);
+            return 2;
+        }
+        if (!(s->c = tls_open(a.host, fd))) {
+            close(fd);
+            snprintf(why, why_cap, "no memory");
+            return 1;
+        }
+        snprintf(s->at, sizeof(s->at), "%s", a.name);
+        s->began = s->came = 0;
+        s->looked = s->used = false;
+    }
+    s->requests++;
+    snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Megler-BB10\r\nAccept: */*\r\nRange: bytes=%lld-%lld\r\nConnection: keep-alive\r\n\r\n", a.path, a.name,
+             from + *got, last);
+    body = NULL;
+    had = 0;
+    if (tls_write(s->c, req, strlen(req)) < 0 || !(body = head_read(s->c, head, sizeof(head), &had))) {
+        tls_why(s->c, tls, sizeof(tls));
+        if (had) snprintf(why, why_cap, "%.200s answered in no known way", a.host);
+        else snprintf(why, why_cap, "%.200s did not answer: %s", a.host, tls);
+        /* (A server ends a connection that it kept whenever it likes: that is no trouble, another is made.) */
+        n = kept && s->used && !had && s->again < FETCH_FRUITLESS ? 6 : 2;
+        parts_hang_up(s);
+        return n;
+    }
+    body += 4;
+    n = (int)(head + had - body);
+    sscanf(head, "HTTP/%*s %d", &status);
+    if (status >= 300 && status < 400 && head_value(head, "location", v, sizeof(v)) && v[0]) {
+        address_next(&a, v, s->cur, sizeof(s->cur));
+        parts_hang_up(s);
+        return 3;
+    }
+    if (status != 206) {
+        parts_hang_up(s);
+        if (status == 200 || status == 416) {
+            snprintf(why, why_cap, "%.200s gives no part of it (%d)", a.host, status);
+            return 5;
+        }
+        snprintf(why, why_cap, "%.200s answered %d", a.host, status);
+        return status >= 500 || strcmp(s->cur, s->url) ? 2 : 1;
+    }
+    if (head_value(head, "content-range", v, sizeof(v))) sscanf(v, "bytes %lld-%lld/%lld", &first, &end, &whole);
+    if (first != from + *got || end != last || whole != s->size) {
+        parts_hang_up(s);
+        snprintf(why, why_cap, "%.200s gives another part than was asked for (%.80s)", a.host, v);
+        return 5;
+    }
+    stays = !(head_value(head, "connection", v, sizeof(v)) && !strcasecmp(v, "close")) && !(head_value(head, "transfer-encoding", v, sizeof(v)) && v[0]);
+    need = last + 1 - from - *got;
+    if (!s->began) s->began = now_ms();
+    for (;;) {
+        char buf[16384];
+        const char *p = body;
+        if (n > 0) {
+            if (n > need) n = (int)need;
+            if (!add(user, p, (size_t)n)) {
+                parts_hang_up(s);
+                snprintf(why, why_cap, "the phone has no room for it");
+                return 1;
+            }
+            *got += n;
+            need -= n;
+            s->came += n;
+            s->left -= n;
+            s->any = true;
+        }
+        if (need <= 0) break;
+        if (!s->looked && now_ms() - s->began >= FETCH_LOOK_MS) {
+            const long long rate = s->came * 1000 / (now_ms() - s->began);
+            s->looked = true;
+            if (s->slow < FETCH_LOOKS && rate < FETCH_SLOW && s->left > rate * FETCH_WORTH_S) {
+                snprintf(why, why_cap, "%lld KB a second from this connection", rate >> 10);
+                s->slow++;
+                parts_hang_up(s);
+                return 4;
+            }
+        }
+        n = tls_read(s->c, buf, need < (long long)sizeof(buf) ? (size_t)need : sizeof(buf));
+        if (n <= 0) {
+            snprintf(why, why_cap, "%lld bytes of a part did not come", need);
+            parts_hang_up(s);
+            return 2;
+        }
+        if (!add(user, buf, (size_t)n)) {
+            parts_hang_up(s);
+            snprintf(why, why_cap, "the phone has no room for it");
+            return 1;
+        }
+        *got += n;
+        need -= n;
+        s->came += n;
+        s->left -= n;
+        s->any = true;
+        n = 0;
+    }
+    s->used = true;
+    if (!stays) parts_hang_up(s);
+    return 0;
+}
+
+int fetch_part(fetch_parts *s, long long from, long long last, fetch_sink add, void *user, char *why, size_t why_cap)
+{
+    long long got = 0, before = 0;
+    int hops = 0, fruitless = 0;
+    s->again = 0;
+    for (;;) {
+        const int r = part_once(s, from, last, &got, add, user, why, why_cap);
+        if (r == 0) return 0;
+        if (r == 5) return 2;
+        if (r == 6) { s->again++; continue; }
+        if (r == 3 && ++hops <= 8) continue;
+        if (r == 4) {
+            player_log("fetch: %s: another is tried, %lld bytes to come", why, s->left);
+            continue;
+        }
+        if (r == 3) snprintf(why, why_cap, "too many redirects");
+        /* (As player_fetch has it: from the first address again; and at once an error where there is no network at all.) */
+        if (r == 2 && s->any && (fruitless = got > before ? 0 : fruitless + 1) < FETCH_FRUITLESS) {
+            before = got;
+            s->cuts++;
+            player_log("fetch: %s: on from %lld bytes of a part of %lld", why, got, last + 1 - from);
+            usleep((useconds_t)FETCH_PAUSE_MS * 1000 * (useconds_t)(fruitless + 1));
+            snprintf(s->cur, sizeof(s->cur), "%s", s->url);
+            hops = 0;
+            continue;
+        }
+        return 1;
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------- a sum, for update.c */
+
+struct fetch_sum { sum_t s; };
+fetch_sum *fetch_sum_new(void)
+{
+    fetch_sum *s = (fetch_sum *)calloc(1, sizeof(fetch_sum));
+    if (s) sum_begin(&s->s);
+    return s;
+}
+void fetch_sum_add(fetch_sum *s, const void *p, size_t n) { sum_add(&s->s, p, n); }
+void fetch_sum_text(fetch_sum *s, char text[65])
+{
+    unsigned char is[32];
+    int i;
+    sum_end(&s->s, is);
+    for (i = 0; i < 32; i++) snprintf(text + i * 2, 3, "%02x", is[i]);
+}
+
+uint64_t fetch_sum_first(const void *p, size_t n)
+{
+    unsigned char is[32];
+    uint64_t first = 0;
+    sum_t s;
+    int i;
+    sum_begin(&s);
+    sum_add(&s, p, n);
+    sum_end(&s, is);
+    for (i = 0; i < 8; i++) first |= (uint64_t)is[i] << (8 * i);
+    return first;
 }

@@ -616,6 +616,8 @@ static MEGLER_CB void s_save_layer_blur(void *user, void *canvas, const float *b
     det = fabs((double)s->m[0] * s->m[4] - (double)s->m[1] * s->m[3]);
     s->sigma = radius > 0 && radius < 1e6 ? (0.57735 * radius + 0.5) * (det > 0 ? sqrt(det) : 1) : 0;
     if (s->sigma > 250) s->sigma = 250;
+    /* (Another's app looked at in the emulator, MG_GFX_NO_BLUR: this kernel over a whole screen takes minutes there, and its main thread waits for the frame.) */
+    if (getenv("MG_GFX_NO_BLUR")) s->sigma = 0;
     if (s->clip[2] > s->clip[0] && s->clip[3] > s->clip[1]) {
         reach = (i32)ceil(3 * s->sigma) + 1;
         s->clip[0] = s->clip[0] > reach ? s->clip[0] - reach : 0;
@@ -1659,14 +1661,22 @@ static MEGLER_CB void s_draw_bitmap(void *user, void *canvas, const megler_gfx_i
 
 static float advance_of(const megler_gfx_paint *p) { return (0.6f + p->letter_spacing) * p->text_size * p->text_scale_x; }
 static float box_width(const megler_gfx_paint *p) { return 0.5f * p->text_size * p->text_scale_x; }
-static bool inked(u16 unit) { return unit > 0x20 && unit != 0xA0; }
+/* (A soft hyphen within a word is nothing, as in every font, and so is a space without width that does not end a line: Android fills the place of what an ellipsis stands for with those.) */
+static bool nothing(u16 unit) { return unit == 0xAD || unit == 0xFEFF; }
+static bool inked(u16 unit) { return unit > 0x20 && unit != 0xA0 && !nothing(unit); }
+/* How many of the units take room. */
+static int taking(const uint16_t *text, int count)
+{
+    int i, n = 0;
+    for (i = 0; i < count; i++) n += !text || !nothing(text[i]);
+    return n;
+}
 
 static MEGLER_CB float s_text_measure(void *user, const uint16_t *text, int count, const megler_gfx_paint *paint, void *typeface)
 {
     (void)user;
-    (void)text;
     (void)typeface;
-    return count > 0 ? (float)count * advance_of(paint) : 0;
+    return count > 0 ? (float)taking(text, count) * advance_of(paint) : 0;
 }
 
 /* (No font here has the last characters of the first private area.) */
@@ -1705,9 +1715,9 @@ static MEGLER_CB void s_text_bounds(void *user, const uint16_t *text, int count,
         }
     out[0] = out[1] = out[2] = out[3] = 0;
     if (first < 0) return;
-    out[0] = (float)first * advance_of(paint);
+    out[0] = (float)taking(text, first) * advance_of(paint);
     out[1] = -0.7f * paint->text_size;
-    out[2] = (float)last * advance_of(paint) + box_width(paint);
+    out[2] = (float)taking(text, last) * advance_of(paint) + box_width(paint);
 }
 
 static bool spacing(u16 unit) { return unit == ' ' || unit == '\t' || unit == '\n'; }
@@ -1740,9 +1750,8 @@ static MEGLER_CB void s_text_widths(void *user, const uint16_t *text, int count,
 {
     int i;
     (void)user;
-    (void)text;
     (void)typeface;
-    for (i = 0; i < count; i++) out[i] = advance_of(paint);
+    for (i = 0; i < count; i++) out[i] = text && nothing(text[i]) ? 0 : advance_of(paint);
 }
 
 static MEGLER_CB void s_draw_text(void *user, void *canvas, const uint16_t *text, int count, float x, float y, const megler_gfx_paint *paint, void *typeface,
@@ -1750,16 +1759,18 @@ static MEGLER_CB void s_draw_text(void *user, void *canvas, const uint16_t *text
 {
     if (canvas) pend_out((scanvas *)canvas);
     scanvas *v = (scanvas *)canvas;
-    float advance = advance_of(paint), width = (float)count * advance;
+    float advance = advance_of(paint), width = (float)taking(text, count) * advance;
     spoints p;
-    int i;
+    int i, k = 0;
     (void)user;
     (void)typeface;
     if (paint->text_align == MEGLER_GFX_ALIGN_CENTER) x -= width / 2;
     else if (paint->text_align == MEGLER_GFX_ALIGN_RIGHT) x -= width;
     memset(&p, 0, sizeof(p));
-    for (i = 0; i < count; i++)
-        if (inked(text[i])) points_rect(&p, x + (float)i * advance, y - 0.7f * paint->text_size, x + (float)i * advance + box_width(paint), y);
+    for (i = 0; i < count; i++) {
+        if (inked(text[i])) points_rect(&p, x + (float)k * advance, y - 0.7f * paint->text_size, x + (float)k * advance + box_width(paint), y);
+        k += !nothing(text[i]);
+    }
     mask_fill(v, &p, MEGLER_GFX_WINDING);
     if (shaded(shader)) mask_shade(v, paint, (const sshader *)shader);
     else mask_paint(v, source_of(v, paint, (const sshader *)shader), paint->blend);
@@ -1770,16 +1781,17 @@ static MEGLER_CB void s_draw_text(void *user, void *canvas, const uint16_t *text
 static MEGLER_CB bool s_text_path(void *user, const uint16_t *text, int count, float x, float y, const megler_gfx_paint *paint, void *typeface,
                                   megler_gfx_write write, void *sink)
 {
-    float advance = advance_of(paint), width = (float)count * advance;
-    int i;
+    float advance = advance_of(paint), width = (float)taking(text, count) * advance;
+    int i, k = 0;
     (void)user;
     (void)typeface;
     if (paint->text_align == MEGLER_GFX_ALIGN_CENTER) x -= width / 2;
     else if (paint->text_align == MEGLER_GFX_ALIGN_RIGHT) x -= width;
     for (i = 0; i < count; i++) {
-        float l = x + (float)i * advance, r = l + box_width(paint), t = y - 0.7f * paint->text_size;
+        float l = x + (float)k * advance, r = l + box_width(paint), t = y - 0.7f * paint->text_size;
         float figure[] = { MEGLER_GFX_PATH_MOVE, l, t, MEGLER_GFX_PATH_LINE, r, t, MEGLER_GFX_PATH_LINE, r, y, MEGLER_GFX_PATH_LINE, l, y, MEGLER_GFX_PATH_CLOSE };
         if (inked(text[i]) && !write(sink, figure, sizeof(figure))) return false;
+        k += !nothing(text[i]);
     }
     return true;
 }
@@ -2199,6 +2211,75 @@ static MEGLER_CB void s_bitmap_gone(void *user, uint32_t id)
     (void)id;
 }
 
+/* ------------------------------------------------------------------- PDF */
+
+/*
+ * A file of the tests' own: "%PDF", how many pages it has ("pages=3") and "locked" where it wants the password "open sesame". A page is 300.5 x 200.25 points,
+ * every second one turned; it is empty but for what is more than ten points from its edges, whose colour says where one is: the page's number and one times 40,
+ * then the point's x and y, both by 256 at most.
+ */
+typedef struct stand_pdf { int pages; } stand_pdf;
+
+static bool pdf_says(const void *data, size_t size, const char *word, const char **at)
+{
+    const char *d = (const char *)data;
+    const size_t n = strlen(word);
+    size_t i;
+    for (i = 0; i + n <= size; i++)
+        if (!memcmp(d + i, word, n)) {
+            if (at) *at = d + i + n;
+            return true;
+        }
+    return false;
+}
+
+static MEGLER_CB void *s_pdf_open(void *user, const void *data, size_t size, const char *password, int *pages, int *why)
+{
+    const char *at = NULL;
+    stand_pdf *p;
+    (void)user;
+    *why = MEGLER_PDF_BROKEN;
+    if (size < 8 || memcmp(data, "%PDF", 4) || !pdf_says(data, size, "pages=", &at)) return NULL;
+    if (pdf_says(data, size, "locked", NULL) && (!password || strcmp(password, "open sesame"))) {
+        *why = MEGLER_PDF_PASSWORD;
+        return NULL;
+    }
+    p = (stand_pdf *)calloc(1, sizeof(*p));
+    if (p) *pages = p->pages = *at - '0';
+    return p;
+}
+
+static MEGLER_CB bool s_pdf_page(void *user, void *pdf, int page, float *width, float *height)
+{
+    (void)user;
+    if (page < 0 || page >= ((stand_pdf *)pdf)->pages) return false;
+    *width = page & 1 ? 200.25f : 300.5f;
+    *height = page & 1 ? 300.5f : 200.25f;
+    return true;
+}
+
+static MEGLER_CB bool s_pdf_draw(void *user, void *pdf, int page, const float *part, void *pixels, int width, int height, int stride)
+{
+    float w, h;
+    int x, y;
+    if (!s_pdf_page(user, pdf, page, &w, &h)) return false;
+    for (y = 0; y < height; y++) {
+        u32 *row = (u32 *)(void *)((u8 *)pixels + (size_t)y * (size_t)stride);
+        const float py = part[1] + ((float)y + 0.5f) * (part[3] - part[1]) / (float)height;
+        for (x = 0; x < width; x++) {
+            const float px = part[0] + ((float)x + 0.5f) * (part[2] - part[0]) / (float)width;
+            row[x] = px < 10 || py < 10 || px > w - 10 || py > h - 10 ? 0 : 0xFF000000u | (u32)(40 * (page + 1)) << 16 | ((u32)px & 255) << 8 | ((u32)py & 255);
+        }
+    }
+    return true;
+}
+
+static MEGLER_CB void s_pdf_close(void *user, void *pdf)
+{
+    (void)user;
+    free(pdf);
+}
+
 /* ------------------------------------------------------------------- BMP */
 
 static void put16le(u8 *p, u32 v)
@@ -2448,6 +2529,10 @@ const megler_gfx_host *mg_gfx_standin(void)
         .bitmap_gone = s_bitmap_gone,
         .save_layer_paint = s_save_layer_paint,
         .text_missing = s_text_missing,
+        .pdf_open = s_pdf_open,
+        .pdf_page = s_pdf_page,
+        .pdf_draw = s_pdf_draw,
+        .pdf_close = s_pdf_close,
     };
     return &host;
 }

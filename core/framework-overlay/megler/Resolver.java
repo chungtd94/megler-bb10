@@ -56,7 +56,9 @@ public final class Resolver {
             try {
                 Context c = ContextImpl.app();
                 if (own.label != 0) return c.getResources().getText(own.label);
+                if (own.labelText != null) return own.labelText;
                 if (Manifest.appLabel != 0) return c.getResources().getText(Manifest.appLabel);
+                if (Manifest.appLabelText != null) return Manifest.appLabelText;
             } catch (RuntimeException e) {}
             return pkg;
         }
@@ -83,6 +85,8 @@ public final class Resolver {
         ResolveInfo resolveInfo(Intent i, int flags) {
             ResolveInfo r = new ResolveInfo();
             boolean withFilter = (flags & android.content.pm.PackageManager.GET_RESOLVED_FILTER) != 0;
+            if (windows() && OpenFile.is(i)) return OpenFile.resolveInfo();
+            if (windows() && Wallpaper.is(i)) return Wallpaper.resolveInfo();
             if (windows()) {
                 r.activityInfo = new ActivityInfo();
                 r.activityInfo.name = "com.android.browser.Browser";
@@ -131,8 +135,8 @@ public final class Resolver {
         if (i.getData() == null && i.getType() == null) return false;
         String a = i.getAction();
         if (a == null) return false;
-        // (Sharing is Windows' share (Native.share), the chooser's intent is what it holds, and Android's Settings screens are
-        // Megler's own (megler.SystemScreens).)
+        // (Sharing is megler.Share's, the chooser's intent is what it holds, and Android's Settings screens are Megler's own
+        // (megler.SystemScreens).)
         if (Intent.ACTION_SEND.equals(a) || Intent.ACTION_SEND_MULTIPLE.equals(a) || Intent.ACTION_CHOOSER.equals(a) || a.startsWith("android.settings.")) return false;
         return !PhoneApps.isLauncherIntent(i);
     }
@@ -204,6 +208,11 @@ public final class Resolver {
         } else {
             d.targets.addAll(all);
             d.why = all.size() == 1 ? "the one activity that takes it" : all.size() + " activities take it";
+            // (A file: Windows' own apps show it too, and where nothing else does, they alone. On Android the phone's own gallery or viewer is among the takers so.)
+            if (OpenFile.is(i) || Wallpaper.is(i)) {
+                d.targets.add(WINDOWS);
+                d.why = all.isEmpty() ? "no Android app takes it" : d.why + ", and Windows";
+            }
         }
         if (d.targets.size() > 1) {
             String always = Defaults.get(Defaults.ALWAYS + kind(i));
@@ -344,26 +353,28 @@ public final class Resolver {
     private static void go(Context from, Intent i, int request, Decision d) {
         if (d.targets.size() == 1) {
             Target t = d.targets.get(0);
-            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(t) + ": " + d.why);
+            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(t, OpenFile.is(i)) + ": " + d.why);
             launch(from, i, request, t);
             return;
         }
         Activity over = from instanceof Activity && !((Activity) from).isFinishing() ? (Activity) from : AppRunner.top();
         StringBuilder names = new StringBuilder();
-        for (Target t : d.targets) names.append(names.length() > 0 ? ", " : "").append(describe(t));
+        for (Target t : d.targets) names.append(names.length() > 0 ? ", " : "").append(describe(t, OpenFile.is(i)));
         if (over == null) {
-            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(d.targets.get(0)) + ", the first of " + names + ": no screen to ask on");
+            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(d.targets.get(0), false) + ", the first of " + names + ": no screen to ask on");
             launch(from, i, request, d.targets.get(0));
             return;
         }
         android.util.Log.i("Megler", "links: " + said(i) + " -> Open with: " + names + " (" + d.why + ")");
         final String kind = kind(i);
-        Chooser.show(over, d.targets, true, (t, always) -> {
+        final boolean file = OpenFile.is(i), paper = !file && Wallpaper.is(i);
+        Chooser.show(over, d.targets, true, Words.of("Open with"), paper ? Words.of("Wallpaper") : file ? Words.of("Windows apps") : null,
+            Words.of(paper ? "Home and lock screens" : file ? "Photos, documents and others" : "Windows' browser"), (t, always) -> {
             if (always) {
                 Defaults.set(Defaults.ALWAYS + kind, t.id());
-                android.util.Log.i("Megler", "links: \"Always\" " + describe(t) + " for " + kind);
+                android.util.Log.i("Megler", "links: \"Always\" " + describe(t, file) + " for " + kind);
             }
-            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(t) + ", the user's choice");
+            android.util.Log.i("Megler", "links: " + said(i) + " -> " + describe(t, file) + ", the user's choice");
             launch(from, i, request, t);
         }, () -> {
             android.util.Log.i("Megler", "links: " + said(i) + " -> Open with was closed, nothing opened");
@@ -371,12 +382,20 @@ public final class Resolver {
         });
     }
 
-    private static String describe(Target t) {
-        return t.windows() ? "Windows' browser" : (t.own != null ? "this app's " : "") + t.pkg + "/" + t.cls.substring(t.cls.lastIndexOf('.') + 1);
+    private static String describe(Target t, boolean file) {
+        return t.windows() ? file ? "Windows' own apps" : "Windows' browser" : (t.own != null ? "this app's " : "") + t.pkg + "/" + t.cls.substring(t.cls.lastIndexOf('.') + 1);
     }
 
     /** The intent to the target: this app's activity (AppRunner), another app's (the shell), or Windows. */
     static void launch(Context from, Intent i, int request, Target t) {
+        if (t.windows() && OpenFile.is(i)) {
+            OpenFile.open(from, i, request);
+            return;
+        }
+        if (t.windows() && Wallpaper.is(i)) {
+            Wallpaper.ask(from, i, request);
+            return;
+        }
         if (t.windows()) {
             String s = i.getData() != null ? i.getData().toString() : "";
             if (s.startsWith("market://")) s = "https://play.google.com/store/apps/" + s.substring(9);
@@ -422,7 +441,7 @@ public final class Resolver {
         else if (web) for (Target t : d.targets) if (t.browser()) { add(l, seen, t, i, flags); break; }
         for (Target t : candidates(i, IntentMatch.typeOf(i), defaultOnly)) add(l, seen, t, i, flags);
         android.net.Uri data = i.getData();
-        if (web || (data != null && "mailto".equals(data.getScheme()))) add(l, seen, WINDOWS, i, flags);
+        if (web || (data != null && "mailto".equals(data.getScheme())) || OpenFile.is(i) || Wallpaper.is(i)) add(l, seen, WINDOWS, i, flags);
         return l;
     }
 
@@ -439,6 +458,12 @@ public final class Resolver {
 
     /** Windows' browser as PackageManager tells of it. */
     public static ResolveInfo browserInfo(Intent i, int flags) { return WINDOWS.resolveInfo(i, flags); }
+
+    /** Whose screens take a share, as queryIntentActivities lists them (megler.Share). */
+    public static void shareTakers(Intent i, List<ResolveInfo> l, int flags) {
+        final ArrayList<Target> seen = new ArrayList<>();
+        for (Target t : Share.takers(i)) add(l, seen, t, i, flags);
+    }
 
     private static void add(List<ResolveInfo> l, List<Target> seen, Target t, Intent i, int flags) {
         for (Target x : seen) if (x.id().equals(t.id())) return;

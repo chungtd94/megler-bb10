@@ -1,3 +1,5 @@
 build/
 probe/mg_gfx
 probe/mg_probe
+__pycache__/
+/core/tests/app/data/res/font/roboto.ttf

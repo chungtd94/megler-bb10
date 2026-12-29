@@ -7,6 +7,7 @@
 
 #include <bb/data/JsonDataAccess>
 #include <bb/device/BatteryInfo>
+#include <bb/system/SystemDialog>
 
 #include <QDateTime>
 #include <QDir>
@@ -18,6 +19,7 @@
 #include <QUrl>
 
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 static QString sharedPath(const QString &rel) { return QString("/accounts/1000/shared/misc/megler/") + rel; }
 
@@ -183,7 +185,25 @@ static int compareVersions(const QString &a, const QString &b)
  * (app/bb10/fetch.c), since BB10's Qt 4 could not shake hands with GitHub; it goes on where a connection was cut, and
  * compares what came with the SHA-256 GitHub gives of the asset.
  */
-static QString player() { return QDir::currentPath() + "/app/native/megler-player"; }
+static QString installedPackage() { return QDir::currentPath() + "/app/native"; }
+static QString player() { return installedPackage() + "/megler-player"; }
+
+/*
+ * Where an update leaves the files that are to be put in this Megler's place, by root: a folder of its own, which no other app writes to. Another each time, and looked for by the list of the one it is in: a file that was put
+ * in its place may be found for a while by the name it had here, and a new one written by that name would go into the program that runs (megler-lib.sh, android-root).
+ */
+static QStringList putInPlaceFolders()
+{
+    QStringList all;
+    const QString in = QDir::currentPath() + "/data";
+    foreach (const QString &f, QDir(in).entryList(QStringList() << "ota-*", QDir::AllEntries | QDir::NoDotAndDotDot)) all << in + "/" + f;
+    return all;
+}
+
+static void putInPlaceFoldersGone()
+{
+    foreach (const QString &f, putInPlaceFolders()) QProcess::execute("rm", QStringList() << "-rf" << f);
+}
 
 void Library::checkOta()
 {
@@ -269,7 +289,8 @@ void Library::onReleases(int code, QProcess::ExitStatus status)
         args["version"] = best;
         args["size"] = QString::number(size / 1048576.0, 'f', 1) + " MB";
         m_otaState = tf("ota.summary.found", args);
-        emit otaOffer(best, QString::number(size / 1048576.0, 'f', 1) + " MB", notes.left(1500));
+        /* (This Megler's package says of what blocks its files are: what changed is downloaded, most likely a small part of that.) */
+        emit otaOffer(best, args["size"].toString() + (m_otaDigest.isEmpty() || !QFile::exists(installedPackage() + "/blocks.map") ? QString() : " " + t("bb10.ota.inPart")), notes.left(1500));
     }
     log("library: updates: " + m_otaState);
     emit otaChanged();
@@ -295,8 +316,11 @@ void Library::downloadOta()
     QDir().mkpath(sharedPath("ota"));
     m_otaFile = sharedPath("ota/Megler_" + m_otaVersion + "_BB10.bar");
     QFile::remove(m_otaFile + ".part");
-    {
-        /* (The file, and the new Megler beside this one for as long as it is installed, twice as large as its package.) */
+    QFile::remove(m_otaFile + ".part.new");
+    putInPlaceFoldersGone();
+    m_putFrom = QDir::currentPath() + "/data/ota-" + QString::number(QDateTime::currentMSecsSinceEpoch());
+    if (!QFile::exists(installedPackage() + "/blocks.map")) {
+        /* (The file, and the new Megler beside this one for as long as it is installed, twice as large as its package. Where what changed alone is made, the player looks: "room: ".) */
         const qint64 needed = m_otaSize * 3 + (qint64(100) << 20);
         struct statvfs v;
         if (statvfs(sharedPath("ota").toUtf8().constData(), &v) == 0 && qint64(v.f_bavail) * v.f_frsize < needed) {
@@ -310,10 +334,18 @@ void Library::downloadOta()
     m_otaStopped = false;
     m_otaProc = new QProcess(this);
     m_otaProc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(m_otaProc, SIGNAL(readyReadStandardOutput()), this, SLOT(onOtaSays()));
     connect(m_otaProc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onOtaDownloaded(int, QProcess::ExitStatus)));
+    m_otaRead.clear();
+    m_otaSaid.clear();
+    m_otaRoom.clear();
+    m_otaCame = m_otaToCome = 0;
+    m_otaPut = -1;
     nothingOfOurs();
-    m_otaProc->start(player(), QStringList() << "--tool" << "fetch" << m_otaUrl << m_otaFile + ".part"
-                                             << (m_otaDigest.isEmpty() ? QStringList() : QStringList("sha256:" + m_otaDigest)));
+    /* (What of it this Megler's own package has is taken from there, and the rest downloaded, as Megler for Windows 10 Mobile updates itself: the files that changed alone, to be put in this one's
+       place, or where that cannot be the package.) */
+    m_otaProc->start(player(), QStringList() << "--tool" << "update" << m_otaUrl << m_otaFile + ".part" << (m_otaDigest.isEmpty() ? QString("-") : "sha256:" + m_otaDigest)
+                                             << QString::number(m_otaSize) << installedPackage() << (m_otaNotInPlace ? QString("-") : m_putFrom));
     if (!m_otaTimer) {
         m_otaTimer = new QTimer(this);
         connect(m_otaTimer, SIGNAL(timeout()), this, SLOT(onOtaProgress()));
@@ -329,21 +361,57 @@ void Library::stopOta()
     m_otaProc->kill();
 }
 
+/* What the player says meanwhile, by lines (app/bb10/update.h): how far it is, where what changed is downloaded; and the rest, for the end. */
+void Library::onOtaSays()
+{
+    int end;
+    m_otaRead += m_otaProc->readAll();
+    while ((end = m_otaRead.indexOf('\n')) >= 0) {
+        const QString line = QString::fromUtf8(m_otaRead.left(end)).trimmed();
+        const QStringList words = line.split(' ');
+        m_otaRead.remove(0, end + 1);
+        if (words[0] == "part:" && words.size() == 4) {
+            m_otaCame = words[1].toLongLong();
+            m_otaToCome = words[2].toLongLong();
+        } else if (words[0] == "put:" && words.size() == 2) {
+            m_otaPut = words[1].toInt();
+        } else if (words[0] == "room:" && words.size() == 3) {
+            m_otaRoom = words;
+        } else if (!line.isEmpty()) {
+            if (words[0] == "whole:" || words[0] == "package:") {
+                m_otaToCome = 0;
+                m_otaPut = -1;
+                log("library: updates: " + QString(words[0] == "whole:" ? "downloaded whole: " : "not in place: ") + line.section(' ', 1));
+            }
+            m_otaSaid << line;
+        }
+    }
+}
+
 /* (Shown on the first screen as well, as what Megler is at: status.) */
 void Library::onOtaProgress()
 {
-    QVariantMap a, s;
+    QVariantMap a, s, d;
     a["version"] = m_otaVersion;
-    s["done"] = megabytes(QFileInfo(m_otaFile + ".part").size());
-    s["total"] = megabytes(m_otaSize);
+    s["done"] = megabytes(m_otaToCome ? double(m_otaCame) : double(QFileInfo(m_otaFile + ".part").size()));
+    s["total"] = megabytes(m_otaToCome ? m_otaToCome : m_otaSize);
     m_otaState = tf("ota.summary.downloading", a) + ": " + tf("common.sizeOf", s);
+    if (m_otaPut >= 0) {
+        d["percent"] = m_otaPut;
+        m_otaState = tf("ota.delta.assembling", d);
+    } else if (m_otaToCome) {
+        d["size"] = megabytes(m_otaToCome);
+        d["full"] = megabytes(m_otaSize);
+        m_otaState += ". " + tf("ota.delta.part", d);
+    }
     emit otaChanged();
     emit statusChanged();
 }
 
 void Library::onOtaDownloaded(int code, QProcess::ExitStatus status)
 {
-    QString said = QString::fromUtf8(m_otaProc->readAll()).trimmed();
+    onOtaSays();
+    QString said = (m_otaSaid.join("\n") + "\n" + QString::fromUtf8(m_otaRead)).trimmed();
     m_otaProc->deleteLater();
     m_otaProc = 0;
     if (m_otaTimer) m_otaTimer->stop();
@@ -352,29 +420,104 @@ void Library::onOtaDownloaded(int code, QProcess::ExitStatus status)
     a["version"] = m_otaVersion;
     if (status != QProcess::NormalExit || code != 0) {
         QFile::remove(m_otaFile + ".part");
+        QFile::remove(m_otaFile + ".part.new");
+        putInPlaceFoldersGone();
         if (m_otaStopped) {
             m_otaState = tf("ota.summary.stopped", a);
             log("library: updates: " + m_otaState);
             emit otaChanged();
+        } else if (m_otaRoom.size() == 3) {
+            a["free"] = megabytes(m_otaRoom[1].toDouble());
+            a["needed"] = megabytes(m_otaRoom[2].toDouble());
+            otaFailed(tf("bb10.ota.noRoom", a));
         } else {
             otaFailed(said.isEmpty() ? QString("fetch %1").arg(code) : said.section('\n', -1).remove(QRegExp("^fetch: ")));
         }
         return;
     }
     log("library: updates: " + said);
-    QFile::remove(m_otaFile);
-    QFile::rename(m_otaFile + ".part", m_otaFile);
+    const bool files = QFile::exists(m_putFrom + "/files.txt");
+    if (!files) {
+        QFile::remove(m_otaFile);
+        QFile::rename(m_otaFile + ".part", m_otaFile);
+    }
     m_otaState = tf("ota.summary.installing", a);
     emit otaChanged();
-    log("library: updates: Megler " + m_otaVersion + " downloaded, installing");
-    queue("self-install", m_otaFile);
+    log("library: updates: Megler " + m_otaVersion + (files ? " downloaded, its files to be put in place" : " downloaded, installing"));
+    if (files) queue("put-in-place", m_putFrom);
+    else queue("self-install", m_otaFile);
 }
+
+/*
+ * A newer Megler's files that were being put in this one's place as the phone was switched off, or Megler ended: gone on with before anything else (true), then Megler starts again. What is there of
+ * another update -- a Megler was installed by a cable meanwhile -- goes.
+ */
+bool Library::putInPlaceLeft()
+{
+    foreach (const QString &folder, putInPlaceFolders()) {
+        QFile f(folder + "/files.txt");
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QString from = QString::fromUtf8(f.readLine()).trimmed(), to = QString::fromUtf8(f.readLine()).trimmed();
+        if (from != "from " + version() || !to.startsWith("to ")) continue;
+        log("library: updates: the files of Megler " + to.mid(3) + " were not all put in place: gone on with");
+        m_putFrom = folder;
+        return true;
+    }
+    putInPlaceFoldersGone();
+    return false;
+}
+
+/*
+ * The library's own part of the package, as tools/build-library-qnx.sh sums it up: its program, its pages, its script. Most updates of Megler change the player and the Android root alone.
+ */
+static QString libraryForm()
+{
+    QFile f(installedPackage() + "/library.form");
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()).trimmed() : QString();
+}
+
+/*
+ * The new Megler's files are in place. Where the library is what it was this process goes on as the new one's: what a start does first is done now, and the apps are updated. Else it ends, and its user opens
+ * Megler again, as after BlackBerry 10's installer had it. It cannot open itself: BB10 ends with an app whatever that has started -- a process of root's in a session of its own, too --, and a program that
+ * takes the place of the app's in its process, execv (the Leap, 2026-12-28).
+ */
+void Library::putInPlace()
+{
+    QVariantMap a;
+    const bool same = !m_form.isEmpty() && m_form == libraryForm();
+    a["version"] = version();
+    a["suffix"] = "BB10";
+    a["time"] = QDateTime::currentDateTimeUtc().toString("hh:mm");
+    m_otaUrl.clear();
+    m_otaState = tf(same ? "ota.summary.newest" : "ota.summary.installed", a);
+    log("library: updates: Megler " + version() + (same ? " is in place: the library is what it was, and goes on" : " is in place: Megler is to be opened again"));
+    emit otaChanged();
+    if (same) {
+        queue("android-root", "-");
+        queue("bundled", "-");
+        queue("inbox", "-");
+        return;
+    }
+    if (!m_front) {
+        QCoreApplication::instance()->quit();
+        return;
+    }
+    bb::system::SystemDialog *d = new bb::system::SystemDialog(t("common.ok"), this);
+    d->setTitle("Megler");
+    d->setBody(m_otaState);
+    connect(d, SIGNAL(finished(bb::system::SystemUiResult::Type)), QCoreApplication::instance(), SLOT(quit()));
+    d->show();
+}
+
+void Library::readForm() { m_form = libraryForm(); }
 
 /* ------------------------------------------------------------------------------------------------------- Update All */
 
 int Library::outdated() const
 {
     int n = 0;
+    /* (What an update of Megler leaves to be done is done by itself, and is asked of nobody, unless it was put off: afterUpdateStart.) */
+    if (!m_afterUpdateOff && setting("megler.afterUpdate.done") != version()) return 0;
     foreach (const QVariant &v, m_apps) {
         QVariantMap a = v.toMap();
         if (!a.value("home").toBool()) continue;
@@ -545,11 +688,24 @@ void Library::afterUpdateStart()
     if (battery.level() < 20 && battery.chargingState() != bb::device::BatteryChargingState::Charging &&
         battery.chargingState() != bb::device::BatteryChargingState::Full) {
         log(QString("library: after the update: %1 app(s) to update, but the battery is at %2% and not charging: at a later start").arg(todo.size()).arg(battery.level()));
+        m_afterUpdateOff = true;
+        emit appsChanged();
         return;
     }
-    log(QString("library: after the update to %1: %2 app(s) made again (%3): %4").arg(version()).arg(todo.size()).arg(listed ? "the listed ones" : "all").arg(todo.join(" ")));
+    log(QString("library: after the update to %1: %2 app(s) to be looked at (%3): %4").arg(version()).arg(todo.size()).arg(listed ? "the listed ones" : "all").arg(todo.join(" ")));
     m_afterUpdate = true;
-    foreach (const QString &pkg, todo) installHome(pkg);
+    m_afterUpdateApps = todo;
+    queue("home-same", todo.join(" "));
+}
+
+/* Of those, the ones whose BAR is of the form it had are done with it (megler-lib.sh, home-same: 5 s for 25 apps, where each by itself took 3); the others are made again. */
+void Library::afterUpdateSame(const QString &said)
+{
+    QStringList again = m_afterUpdateApps;
+    foreach (const QString &line, said.split('\n')) if (line.startsWith("same: ")) again.removeAll(line.mid(6).trimmed());
+    log(QString("library: after the update: %1 app(s) have all of it with the new player, %2 made again").arg(m_afterUpdateApps.size() - again.size()).arg(again.size()));
+    m_afterUpdateApps.clear();
+    foreach (const QString &pkg, again) installHome(pkg);
 }
 
 void Library::probe() { queue("probe", "-"); }

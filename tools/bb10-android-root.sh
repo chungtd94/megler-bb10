@@ -53,6 +53,9 @@ fi
 # (eSpeak NG's data, for the player's speech synthesis: tools/build-espeak-qnx.sh.)
 if [ -f "$ROOT/build/espeak/espeak-ng-data/phondata" ]; then cp -r "$ROOT/build/espeak/espeak-ng-data" "$STAGE/"
 else echo "(no build/espeak/espeak-ng-data: the root goes without speech synthesis's data -- tools/build-espeak-qnx.sh)"; fi
+# (PDFium, for the PDF files that apps show with Android's PdfRenderer: BlackBerry 10 has no reader of them for an app. tools/build-pdfium.sh.)
+if [ -f "$ROOT/build/pdfium/libmegler_pdf.so" ]; then cp "$ROOT/build/pdfium/libmegler_pdf.so" "$STAGE/lib/"
+else echo "(no build/pdfium/libmegler_pdf.so: PdfRenderer shows no PDF files -- tools/build-pdfium.sh)"; fi
 # (Android's colour emoji, Android 10's NotoColorEmoji.ttf -- under the SIL Open Font License, as the root's other fonts -- out of the SDK's
 # platforms/android-29: the phone's own font of them is of 2013 and has no flags. Windows 10 Mobile has one of its own.)
 EMOJI="${MEGLER_EMOJI_FONT:-$(cygpath -u "${USERPROFILE:-$HOME}" 2>/dev/null || echo "$HOME")/Documents/platforms/android-29/data/fonts/NotoColorEmoji.ttf}"
@@ -61,7 +64,8 @@ else echo "(no $EMOJI (MEGLER_EMOJI_FONT): the emoji are the phone's own)"; fi
 cp "$ROOT"/build/framework/megler-framework*.dex "$ROOT"/build/framework/megler-stubs.{txt,hash} "$STAGE/framework/"
 cp "$ROOT/build/libcore-overlay/megler-libcore.dex" "$STAGE/framework/"
 echo "android root: $(du -sh "$STAGE" | cut -f1)"
-(cd "$STAGE" && tar -cf "$ROOT/build/android-root.tar" .)
+# (Not by tar: the same files are to give the same tar, by which an update downloads what differs.)
+(cd "$ROOT" && python tools/bb10-root-tar.py build/android-root build/android-root.tar)
 [ $UPLOAD = 1 ] || { echo "build/android-root.tar made ($(du -sh "$ROOT/build/android-root.tar" | cut -f1)), not uploaded"; exit 0; }
 echo "to the device's $TO"
 "$ROOT/tools/bb10-ssh.sh" scp "$ROOT/build/android-root.tar" "$TO.tar"

@@ -53,20 +53,71 @@ apps_list() { "$P" --tool apps $M; }
 take() {
   case $1 in
     $M/from-apps/*) mv "$1" "$2" 2>/dev/null || cp "$1" "$2" ;;
-    $M/bundled/*|*/app/native/google/*) named "$1" "$2" || { cp "$1" "$2" && chmod a+r "$2" 2>/dev/null; [ -s "$2" ]; } ;;
+    $M/bundled/*|*app/native/google/*|*app/native/platform-apps/*) named "$1" "$2" || { cp "$1" "$2" && chmod a+r "$2" 2>/dev/null; [ -s "$2" ]; } ;;
     *) cp "$1" "$2" ;;
   esac
 }
 
 # A second name for a file, where every app may read it by that: an app reads the APKs as itself, and a package's own files
-# are the installer's to give or not to give to others.
+# are for its own app alone as BlackBerry 10's installer leaves them (0660, seen on the Leap 2026-12-28): root lets others read this one.
+readable() { case $(ls -l "$1" 2>/dev/null) in -??????r*) return 0 ;; esac; return 1; }
 named() {
   ln "$1" "$2" 2>/dev/null || return 1
-  case $(ls -l "$2" 2>/dev/null) in
-    -??????r*) return 0 ;;
-  esac
+  readable "$2" && return 0
+  "$P" --tool root "chmod 664 '$2'" > /dev/null 2>&1
+  readable "$2" && return 0
   rm -f "$2"
   return 1
+}
+
+# What this package brings too is not kept twice: the library's copy ($2) is the package's file ($1) by a second name, where the two have the same bytes. Google's APKs
+# and Settings' are 420 MB, and an update of Megler brings them anew. The file keeps the time that the copy had: by that and its size an app's compiled code is known.
+once() {
+  [ -f "$1" ] && [ -f "$2" ] || return
+  "$P" --tool same "$1" "$2" || return
+  "$P" --tool root "touch -r '$2' '$1'; chmod 664 '$1'" > /dev/null 2>&1
+  rm -f "$2.new"
+  named "$1" "$2.new" && mv "$2.new" "$2" && echo "kept once: ${2##*/}"
+}
+
+# Every app has this Megler's player from the moment the root it goes with is in place (tool.c, players-put); once for each Megler. Update All goes through the apps after that, one by one.
+players() {
+  mkdir -p $M/bin
+  [ "$(cat $M/bin/players.txt 2>/dev/null)" = "$(cat app/native/version.txt)" ] && return
+  "$P" --tool players-put "$P" && cat app/native/version.txt > $M/bin/players.txt
+}
+
+# What the BAR of the app $pkg is made of: its name, version and icon, and what its settings here ask of BlackBerry 10.
+home_of() {
+  [ -s $LIB/$pkg.json ] || describe $pkg
+  label=$(json_get label $LIB/$pkg.json)
+  [ -n "$label" ] || label=$pkg
+  ver=$(json_get versionName $LIB/$pkg.json)
+  [ -n "$ver" ] || ver=1
+  icon=$LIB/$pkg.png
+  [ -f $icon ] || icon=app/native/assets/images/megler.png
+  # (In the Background: the app's own setting, else Megler's; "rest" makes a BAR that asks no run_when_backgrounded.)
+  bg=$(sed -n "s/^app\.$pkg\.background=//p" $M/settings.ini 2>/dev/null | sed -n 1p)
+  [ -n "$bg" ] || bg=$(sed -n "s/^megler\.background=//p" $M/settings.ini 2>/dev/null | sed -n 1p)
+  rests=
+  [ "$bg" = rest ] && rests=--rests
+  # (A game's first activity asks to be held on its side: BlackBerry 10 starts the app so.)
+  sideways=
+  [ "$(json_get orientation $LIB/$pkg.json)" = landscape ] && sideways=--sideways
+  # (The phone's text messages and calls, for an app the user has given them to in its settings here: BlackBerry 10 asks once more at its next start. app/bb10/phonewatch.c.)
+  asks=
+  if [ "$(sed -n "s/^app\.$pkg\.phone=//p" $M/settings.ini 2>/dev/null | sed -n 1p)" = on ]; then
+    grep -q -E '"android\.permission\.(RECEIVE|READ)_SMS"|"smsRetriever":true' $LIB/$pkg.json && asks=access_sms_mms
+    grep -q '"android\.permission\.READ_CALL_LOG"' $LIB/$pkg.json && asks=$asks${asks:+,}access_phone,read_phonecall_details
+    [ -n "$asks" ] && asks="--asks $asks"
+  fi
+}
+
+# That BAR made as the file $1; with - its form alone is said (tool.c, bar).
+home_bar() {
+  set -- "$1" megler.$pkg "$label" "$ver" $icon "$P" $rests $sideways $asks $APKS/$pkg.apk
+  if [ -d $APKS/$pkg.apk.splits ]; then set -- "$@" --splits $APKS/$pkg.apk.splits; fi
+  "$P" --tool bar "$@" --data-home --storage $STORAGE --root $M/android
 }
 
 # An APK or a bundle (.apks .xapk .apkm) taken into the library; its package said at the end.
@@ -155,33 +206,9 @@ case $op in
     # The app's own BAR, made here and installed: its icon on the home screen.
     pkg=$1
     [ -f $APKS/$pkg.apk ] || fail "no APK of $pkg"
-    [ -s $LIB/$pkg.json ] || describe $pkg
-    label=$(json_get label $LIB/$pkg.json)
-    [ -n "$label" ] || label=$pkg
-    ver=$(json_get versionName $LIB/$pkg.json)
-    [ -n "$ver" ] || ver=1
-    icon=$LIB/$pkg.png
-    [ -f $icon ] || icon=app/native/assets/images/megler.png
-    # (In the Background: the app's own setting, else Megler's; "rest" makes a BAR that asks no run_when_backgrounded.)
-    bg=$(sed -n "s/^app\.$pkg\.background=//p" $M/settings.ini 2>/dev/null | sed -n 1p)
-    [ -n "$bg" ] || bg=$(sed -n "s/^megler\.background=//p" $M/settings.ini 2>/dev/null | sed -n 1p)
-    rests=
-    [ "$bg" = rest ] && rests=--rests
-    # (A game's first activity asks to be held on its side: BlackBerry 10 starts the app so.)
-    sideways=
-    [ "$(json_get orientation $LIB/$pkg.json)" = landscape ] && sideways=--sideways
-    # (The phone's text messages and calls, for an app the user has given them to in its settings here: BlackBerry 10 asks once more at its next start. app/bb10/phonewatch.c.)
-    asks=
-    if [ "$(sed -n "s/^app\.$pkg\.phone=//p" $M/settings.ini 2>/dev/null | sed -n 1p)" = on ]; then
-      grep -q -E '"android\.permission\.(RECEIVE|READ)_SMS"|"smsRetriever":true' $LIB/$pkg.json && asks=access_sms_mms
-      grep -q '"android\.permission\.READ_CALL_LOG"' $LIB/$pkg.json && asks=$asks${asks:+,}access_phone,read_phonecall_details
-      [ -n "$asks" ] && asks="--asks $asks"
-    fi
-    set -- megler.$pkg "$label" "$ver" $icon "$P" $rests $sideways $asks $APKS/$pkg.apk
-    if [ -d $APKS/$pkg.apk.splits ]; then set -- "$@" --splits $APKS/$pkg.apk.splits; fi
-    set -- "$@" --data-home --storage $STORAGE --root $M/android
+    home_of
     # (An app that is there from a package of the same form but for Megler's own player gets that alone: tool.c, player-put.)
-    form=$("$P" --tool bar - "$@" | sed -n 's/^form: //p')
+    form=$(home_bar - | sed -n 's/^form: //p')
     if [ -n "$form" ] && [ -f $LIB/$pkg.home ] && [ "$(cat $LIB/$pkg.form 2>/dev/null)" = "$form" ]; then
       echo "step: install $label"
       if "$P" --tool player-put megler.$pkg "$P" > $BARS/$pkg.txt 2>&1; then
@@ -193,7 +220,7 @@ case $op in
       cat $BARS/$pkg.txt
     fi
     echo "step: make $label"
-    "$P" --tool bar $BARS/$pkg.bar "$@" || fail "make $label"
+    home_bar $BARS/$pkg.bar || fail "make $label"
     echo "step: install $label"
     "$P" --tool install $BARS/$pkg.bar > $BARS/$pkg.txt 2>&1
     cat $BARS/$pkg.txt
@@ -217,6 +244,18 @@ case $op in
     apps_list
     echo "done: uninstall $pkg"
     ;;
+  home-same)
+    # After an update of Megler: of these packages those whose app on the home screen is of a BAR of the same form as Megler makes now. They need its new player alone, and have
+    # had that since the step of the Android root (players). Each is said, and has the new Megler's number; the library makes the others again.
+    [ "$(cat $M/bin/players.txt 2>/dev/null)" = "$(cat app/native/version.txt)" ] && for pkg in $1; do
+      [ -f $APKS/$pkg.apk ] && [ -f $LIB/$pkg.home ] && [ -s $LIB/$pkg.form ] || continue
+      home_of
+      [ "$(home_bar - | sed -n 's/^form: //p')" = "$(cat $LIB/$pkg.form)" ] || continue
+      echo "$ver $(cat app/native/version.txt)" > $LIB/$pkg.home
+      echo "same: $pkg"
+    done
+    echo "done: home-same"
+    ;;
   remove)
     pkg=$1
     if [ -f $LIB/$pkg.home ]; then
@@ -224,7 +263,7 @@ case $op in
       "$P" --tool uninstall megler.$pkg
     fi
     rm -rf $APKS/$pkg.apk $APKS/$pkg.apk.splits $LIB/$pkg.json $LIB/$pkg.png $LIB/$pkg.home $LIB/$pkg.form $LIB/$pkg.background $APPS/$pkg.png \
-      $M/aot/$pkg $M/aot/$pkg.wanted $M/aot/$pkg.framework $STORAGE/put-data/$pkg
+      $M/aot/$pkg $M/aot/$pkg.wanted $M/aot/$pkg.framework $STORAGE/put-data/$pkg $M/shared-files/$pkg
     apps_list
     echo "done: remove $pkg"
     ;;
@@ -234,7 +273,10 @@ case $op in
     ;;
   launch)
     # As root, by the launcher (when the app's invoke target does not answer).
-    "$P" --tool launch megler.$1 || fail "launch $1"
+    # (Not an app of the phone's: taken off the home screen by the phone itself, which tells nobody. It is no app of the home screen's then, and the library puts it there anew.)
+    "$P" --tool launch megler.$1; r=$?
+    if [ $r = 3 ]; then rm -f $LIB/$1.home; fail "not-home $1"; fi
+    [ $r = 0 ] || fail "launch $1"
     echo "done: launch $1"
     ;;
   root-check)
@@ -245,21 +287,43 @@ case $op in
     # The Android root out of the library's own package, when the one in the shared folder is not this library's.
     stamp=$(cat app/native/android-root.stamp 2>/dev/null)
     [ -n "$stamp" ] || fail "no android-root.stamp in the package"
-    [ "$(cat $M/android/.megler-stamp 2>/dev/null)" = "$stamp" ] && { echo "done: android-root -"; exit 0; }
+    [ "$(cat $M/android/.megler-stamp 2>/dev/null)" = "$stamp" ] && { players; echo "done: android-root -"; exit 0; }
     echo "step: android"
-    rm -rf $M/android.new
-    mkdir -p $M/android.new
+    # (Where the root in use is whole, what a newer one has otherwise is changed in it: ten to thirty files of 725, some seconds and not forty. app/bb10/untar.c, player_root_update.)
+    if [ -s $M/android/.megler-stamp ] && [ -f app/native/android-large.txt ] &&
+       "$P" --tool root-update "$(pwd)/app/native/android-root.tar" "$(pwd)/app/native/android-large" app/native/android-large.txt $M/android; then
+      echo "$stamp" > $M/android/.megler-stamp
+      players
+      echo "done: android-root -"
+      exit 0
+    fi
+    # (A folder that was renamed may be found by the name it had for as long as the phone runs: at the second update since the phone's start "android.new" was the root in use, and was taken away as what an update that ended half way
+    # had left, all apps' root with it -- the Leap, 2026-12-28. So no such name is used twice, and what is left over is what the folder's own list has.)
+    for d in $(ls -a $M | grep -E '^android\.(new|old)'); do rm -rf "$M/$d"; done
+    new=$M/android.new.$$
+    old=$M/android.old.$$
+    mkdir -p $new
     tarfile=$(pwd)/app/native/android-root.tar
-    (cd $M/android.new && tar -xf $tarfile) || fail "android root not unpacked"
-    echo "$stamp" > $M/android.new/.megler-stamp
-    rm -rf $M/android.old
-    [ -d $M/android ] && mv $M/android $M/android.old
+    # (By the player, which gives a file that the root before has too a second name in the new one and unpacks the others: app/bb10/untar.c. Only of a root that came to its end.)
+    had=$M/android
+    [ -s $had/.megler-stamp ] || had=
+    "$P" --tool untar $tarfile $new $had || {
+      rm -rf $new
+      new=$new.tar
+      mkdir -p $new
+      (cd $new && tar -xf $tarfile)
+    } || fail "android root not unpacked"
+    # (Its large files are the package's own, by second names: tools/bb10-root-split.py.)
+    [ ! -f app/native/android-large.txt ] || "$P" --tool links "$(pwd)/app/native/android-large" app/native/android-large.txt $new || fail "android root not unpacked"
+    echo "$stamp" > $new/.megler-stamp
+    [ -d $M/android ] && mv $M/android $old
     # (The phone's file system may go on finding a renamed folder by its old name for as long as the folder is there: the new one would be put into it, and
     # go with it. Seen on the Leap, 2026-12-27, with the services' folder; what brings it about is not known, probe/renamedir.c.)
-    [ -e $M/android ] && rm -rf $M/android.old
-    mv $M/android.new $M/android || fail "android root not in place"
+    [ -e $M/android ] && rm -rf $old
+    mv $new $M/android || fail "android root not in place"
     [ "$(cat $M/android/.megler-stamp 2>/dev/null)" = "$stamp" ] || fail "android root not in place"
-    rm -rf $M/android.old
+    players
+    rm -rf $old
     echo "done: android-root -"
     ;;
   bundled)
@@ -298,6 +362,16 @@ case $op in
     if [ -f app/native/platform-apps/AndroidSettings.apk ] && [ ! -f $LIB/android-settings.offered ]; then
       import_file app/native/platform-apps/AndroidSettings.apk && echo "$(date)" > $LIB/android-settings.offered
     fi
+    # (Once for each Megler: its package's files are new ones, whatever is in them. The two of a size are read through, a quarter of a minute in all.)
+    if [ "$(cat $M/services/once.txt 2>/dev/null)" != "$(cat app/native/version.txt)" ]; then
+      here=$(pwd)/app/native
+      once $here/google/PrebuiltGmsCore.apk $APKS/com.google.android.gms.apk
+      once $here/google/Phonesky.apk $APKS/com.android.vending.apk
+      once $here/google/MicroGGmsCore.apk $M/services/microg.apk
+      once $here/google/GoogleServicesFramework.apk $M/services/gsf.apk
+      once $here/platform-apps/AndroidSettings.apk $APKS/com.android.settings.apk
+      cat app/native/version.txt > $M/services/once.txt
+    fi
     # (the phone's apps described for the others: a library of before wrote no activities.json and services.json)
     apps_list
     echo "done: bundled -"
@@ -309,6 +383,15 @@ case $op in
     cat $M/ota/install.txt
     grep -q 'result::success' $M/ota/install.txt || fail "Megler not installed: $(grep -E 'result|error|root' $M/ota/install.txt | sed -n 1p)"
     echo "done: self-install -"
+    ;;
+  put-in-place)
+    # A newer Megler's files that are others than this one's, made by the update (the player's, update.c), where this one's are. BB10's installer has four minutes for the whole package.
+    echo "step: install Megler"
+    "$P" --tool put-in-place "$1" "${P%/native/megler-player}" > $M/ota/install.txt 2>&1
+    cat $M/ota/install.txt
+    grep -q 'result::success' $M/ota/install.txt || fail "Megler not installed: $(grep -E 'error|root' $M/ota/install.txt | sed -n 1p)"
+    rm -rf "$1"
+    echo "done: put-in-place -"
     ;;
   data-zip|sdcard-zip|sdcard-remove)
     # An app's data from a ZIP (a game's OBB, its Android/data), a ZIP into /sdcard, or what that put there taken away:

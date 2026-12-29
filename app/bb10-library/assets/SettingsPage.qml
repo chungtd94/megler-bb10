@@ -367,6 +367,7 @@ Page {
                     + "a7ex-turcan: " + megler.t("settings.thanks.a7ex") + "\n\n"
                     + "Pedro1234-code: " + megler.t("settings.thanks.pedro") + "\n\n"
                     + "airisu-dev: " + megler.t("settings.thanks.airisu") + "\n\n"
+                    + "vietsman: " + megler.t("settings.thanks.vietsman") + "\n\n"
                     + "Starkka15: " + megler.t("settings.thanks.starkka") + "\n\n"
                     + megler.t("settings.thanks.testers") + ": " + megler.tf("settings.thanks.testers.names", { "names": "wukenadela, DimaSWE, JOHN-decm, Jevil7452, Xaker-USSR, dascaluvlad01-ux, msydh, sur-f0x" })
             }

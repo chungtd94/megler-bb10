@@ -9,7 +9,8 @@
 #   closeall                   every Megler app ended: tests keep one open at a time
 #   tap <x> <y>, swipe <x0> <y0> <x1> <y1> <ms>   on the screen, in its pixels
 #   backlight                  how bright the screen is (0.000: off)
-#   wake                       the power key, where the screen is off (a locked phone stays locked: its owner unlocks it)
+#   wake                       the power key, where the screen is off (a locked phone stays locked: its owner unlocks it; at night a lit
+#                              screen may say 0.000 too, and the key would lock it)
 #
 # The phone over USB, 169.254.0.1, unless MEGLER_BB10_HOST says otherwise.
 cd "$(dirname "$0")/.."
@@ -23,6 +24,6 @@ closeall() { slay -f megler-player >/dev/null 2>&1; }
 tap() { $P --tool tap $1 $2 >/dev/null 2>&1; }
 swipe() { $P --tool swipe $1 $2 $3 $4 $5 >/dev/null 2>&1; }
 backlight() { grep Current /pps/services/backlight/display0/state | cut -d: -f3; }
-wake() { [ "$(backlight)" = "0.000" ] && { print "bid_power::b_down" > /pps/system/buttons/status; sleep 0.2; print "bid_power::b_up" > /pps/system/buttons/status; sleep 2; }; }
+wake() { cat /pps/services/navigator/state | grep -q "::notLocked" && return 0; [ "$(backlight)" = "0.000" ] && { print "bid_power::b_down" > /pps/system/buttons/status; sleep 0.2; print "bid_power::b_up" > /pps/system/buttons/status; sleep 2; }; }
 H
 echo "$1"; } | tools/bb10-ssh.sh "sh -s"

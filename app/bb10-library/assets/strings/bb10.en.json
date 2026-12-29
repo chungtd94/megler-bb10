@@ -1,4 +1,5 @@
 {
+ "player.openWith": "Open with",
  "bb10.open": "Open",
  "bb10.home": "Add to Home Screen",
  "bb10.home.again": "Make Again for the Home Screen",
@@ -39,6 +40,7 @@
  "library.empty": "Choose an Android app's APK on this phone, or a bundle of split APKs (.apks, .xapk, .apkm): Megler reads it here, says whether it can run, and makes it an app of its own on the home screen.",
  "app.uninstall.message": "Its app will be taken off the home screen together with its private files. What it keeps in Android's storage stays in the shared folder, and the APK stays in Megler: \"Add to Home Screen\" brings it back.",
  "bb10.ota.offer": "A newer Megler is on GitHub: {version} (this one is {current}). Its BAR for BlackBerry 10 is {size}: Megler downloads it, checks it and installs it as root. Megler closes while BlackBerry 10 installs it, about two minutes; then open Megler again: it updates the apps on the home screen by itself.",
+ "bb10.ota.inPart": "(only what changed of it is downloaded)",
  "bb10.ota.noRoom": "The phone has {free} free: {needed} are needed for the file and for BlackBerry 10 to install it",
  "bb10.folders.footer": "The phone's folders every Android app finds in its storage, /sdcard: what you turn off here an app does not see. An app's own settings may choose otherwise. From the app's next start. A memory card is the folder SD Card.",
  "bb10.updates.footer": "New versions of Megler come from its releases on GitHub (Computershik73/megler-bb10): this Megler takes the BAR named Megler-BB10-<version>.bar, checked against the SHA-256 GitHub gives.",

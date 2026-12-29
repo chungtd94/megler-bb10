@@ -69,12 +69,17 @@ zsrcs="$zsrcs $(find $JT -name '*.c' ! -name 'jccolext.c' ! -name 'jdcolext.c' !
 # Compiled MEGLER_JOBS at once (4 by default: the PC this is built on powers off under more), each object again only when its
 # source or a header it hangs on is newer: the core's objects on the core's headers alone; the player's on the player's too.
 newest() { find "$@" -name '*.h' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-; }
+# What the loader's patcher is, core/src/ld and core/src/arm: what one Megler found of a library is good for the next while they are the same (mg_ld_text.c, record_build).
+PATCHER_SUM=0x$(cat core/src/ld/* core/src/arm/* | tr -d '\r' | sha256sum | cut -c1-8)u
+if [ "$(cat $OUT/patcher.sum 2>/dev/null)" != "$PATCHER_SUM" ]; then rm -f "$OBJ/core_src_ld_mg_ld_text_c.o"; echo "$PATCHER_SUM" > $OUT/patcher.sum; fi
+export PATCHER_SUM
 NEW_CORE="$(newest core/src core/include)"; NEW_APP="$(newest core/src core/include app/bb10)"
 export QCC CF OBJ LOG
 compile_one() {
 	s=$1; o="$OBJ/${s//[\/.]/_}.o"
 	case "$s" in core/third_party/zlib/*) f="-Wc,-std=gnu11 -D_QNX_SOURCE -Icore/third_party/zlib -O2 -w" ;;
-	app/bb10/libjpeg-turbo/*) f="-Wc,-mfpu=neon -D_QNX_SOURCE -Iapp/bb10/libjpeg-turbo -Iapp/bb10/libjpeg-turbo/simd -O2 -w" ;; *) f=$CF ;; esac
+	app/bb10/libjpeg-turbo/*) f="-Wc,-mfpu=neon -D_QNX_SOURCE -Iapp/bb10/libjpeg-turbo -Iapp/bb10/libjpeg-turbo/simd -O2 -w" ;;
+	core/src/ld/mg_ld_text.c) f="$CF -DMG_PATCHER_SUM=$PATCHER_SUM" ;; *) f=$CF ;; esac
 	if $QCC $f -c "$s" -o "$o" 2>"$o.err"; then echo built; else rm -f "$o"; echo "FAIL $s"; fi
 	[ -s "$o.err" ] && cat "$o.err" >> "$LOG"
 	rm -f "$o.err"

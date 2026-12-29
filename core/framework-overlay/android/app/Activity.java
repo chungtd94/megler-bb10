@@ -164,6 +164,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
                     + " applied=" + getTheme());
         }
         if (info != null && info.label != 0) { try { mTitle = getResources().getText(info.label); } catch (Exception e) {} }
+        else if (info != null) mTitle = info.labelText;
         if (mTitle == null) mTitle = megler.AppRunner.appLabel(this);
         if (info != null && info.screenOrientation >= 0) mRequestedOrientation = info.screenOrientation;
     }
@@ -222,9 +223,26 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         fragmentHost(FragmentManager.HOST_STARTED);
         if (mLoaders != null) { mLoaders.doStart(); mLoaders.doReportStart(); }
         each(c -> c.onActivityPostStarted(this));
+        mEnters = true;
+    }
+    /* It has come onto the screen since it was started, and has not been told that it is there (onEnterAnimationComplete), or that it is the first of all (onTopResumedActivityChanged). */
+    private boolean mEnters, mTopResumed;
+    /*
+     * Android tells an activity once its window has come in (Activity.dispatchEnterAnimationComplete), at every coming, with an animation or without: some
+     * begin what they show, or put the focus somewhere, only then. Here once the frame it is first seen in is drawn.
+     */
+    private void entered() {
+        final View decor = mWindow != null ? mWindow.peekDecorView() : null;
+        if (decor == null) return;
+        android.view.Choreographer.getInstance().postFrameCallback(t -> decor.post(() -> {
+            if (!mStarted || mDestroyed) return;
+            onEnterAnimationComplete();
+            decor.getViewTreeObserver().dispatchOnEnterAnimationComplete();
+        }));
     }
     public final void meglerRestart() { instrumentation().callActivityOnRestart(this); }
     public final void meglerResume() {
+        onStateNotSaved();                 /* as ActivityThread.performResumeActivity: what the fragments saved is not their last word any more */
         each(c -> c.onActivityPreResumed(this));
         mLastNonConfig = null;             /* as Activity.performResume: only onCreate and onStart had it */
         mCalled = false;
@@ -233,11 +251,16 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         fragmentHost(FragmentManager.HOST_RESUMED);
         onPostResume();
         each(c -> c.onActivityPostResumed(this));
+        if (mParent == null) { mTopResumed = true; onTopResumedActivityChanged(true); }
         // (A child's decor is no window of its own: its group's TabHost shows it, android.app.LocalActivityManager.)
-        if (mParent == null && mVisibleFromClient && !mStartedActivity) makeVisible();
+        if (mParent == null && mVisibleFromClient && !mStartedActivity) {
+            makeVisible();
+            if (mEnters) { mEnters = false; entered(); }
+        }
         mStartedActivity = false;
     }
     public final void meglerPause() {
+        if (mTopResumed) { mTopResumed = false; onTopResumedActivityChanged(false); }
         instrumentation().callActivityOnPause(this);
         android.content.MeglerSharedPreferences.flushAll();      /* as QueuedWork after onPause */
     }
@@ -407,6 +430,12 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         for (Application.ActivityLifecycleCallbacks c : callbacks()) c.onActivitySaveInstanceState(this, out);
     }
     public void onSaveInstanceState(Bundle out, android.os.PersistableBundle p) { onSaveInstanceState(out); }
+    /* Android's performSaveInstanceState, which Instrumentation calls: with what is told before and after. */
+    final void meglerPerformSave(Bundle out, android.os.PersistableBundle p) {
+        each(c -> c.onActivityPreSaveInstanceState(this, out));
+        if (p != null) onSaveInstanceState(out, p); else onSaveInstanceState(out);
+        each(c -> c.onActivityPostSaveInstanceState(this, out));
+    }
     protected void onRestoreInstanceState(Bundle state) {
         Bundle views = state != null ? state.getBundle(WINDOW_HIERARCHY_TAG) : null;
         if (views != null) meglerRestoreViews(views);
@@ -439,6 +468,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         i = megler.Processes.forLoader(i, getClass().getClassLoader());
         boolean up = isResumedMegler();
         if (up) meglerPause();
+        onStateNotSaved();
         // The new intent's referrer while it hears it, as Instrumentation.callActivityOnNewIntent has it: the app's, which sent it.
         String was = mReferrer;
         mReferrer = megler.Native.packageName();
@@ -572,8 +602,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
         return mWindow;
     }
     public WindowManager getWindowManager() { return (WindowManager) getSystemService(WINDOW_SERVICE); }
+    private android.print.PrintManager mPrintManager;
     @Override public Object getSystemService(String name) {
         if (WINDOW_SERVICE.equals(name)) return new WindowManagerImpl(this);
+        if (PRINT_SERVICE.equals(name)) {
+            // (An activity's own, as on Android: one prints from an activity only.)
+            if (mPrintManager == null) mPrintManager = new android.print.PrintManager(this);
+            return mPrintManager;
+        }
         return super.getSystemService(name);
     }
     public final boolean requestWindowFeature(int f) { return getWindow().requestFeature(f); }
@@ -948,9 +984,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
     public boolean onPrepareOptionsMenu(Menu m) { return true; }
     public boolean onOptionsItemSelected(MenuItem item) { if (item.getItemId() == android.R.id.home && mInfo != null && mInfo.parentActivity != null) return onNavigateUp(); return false; }
     public void onOptionsMenuClosed(Menu m) {}
-    public void openOptionsMenu() {}
-    public void closeOptionsMenu() {}
-    public void invalidateOptionsMenu() { if (mActionBar != null) mActionBar.invalidateOptionsMenu(); }
+    public void openOptionsMenu() { if (mActionBar == null || !mActionBar.openOptionsMenu()) getWindow().openPanel(Window.FEATURE_OPTIONS_PANEL, null); }
+    public void closeOptionsMenu() { if (mActionBar == null || !mActionBar.closeOptionsMenu()) getWindow().closePanel(Window.FEATURE_OPTIONS_PANEL); }
+    public void invalidateOptionsMenu() { if (mActionBar == null || !mActionBar.invalidateOptionsMenu()) getWindow().invalidatePanelMenu(Window.FEATURE_OPTIONS_PANEL); }
     public void onCreateContextMenu(ContextMenu m, View v, ContextMenu.ContextMenuInfo i) {}
     public void registerForContextMenu(View v) { v.setOnCreateContextMenuListener(this); }
     public void unregisterForContextMenu(View v) { v.setOnCreateContextMenuListener(null); }
@@ -992,7 +1028,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
             public static final int FULLSCREEN_MODE_REQUEST_ENTER = 1;
             public static final int FULLSCREEN_MODE_REQUEST_EXIT = 0;
             public boolean addDumpable(android.util.Dumpable p0) { return false; }
-            public boolean canStartActivityForResult() { return false; }
+            public boolean canStartActivityForResult() { return true; }
             public android.content.ComponentName contentCaptureClientGetComponentName() { return null; }
             public void convertFromTranslucent() {}
             public boolean convertToTranslucent(android.app.Activity.TranslucentConversionListener p0, android.app.ActivityOptions p1) { return false; }
@@ -1080,7 +1116,25 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
                 // the phone has one user
                 startActivity(p0);
             }
-            public void startActivityForResult(java.lang.String p0, android.content.Intent p1, int p2, android.os.Bundle p3) {}
+            /**
+             * What a view asks for a result of its own (View.startActivityForResult: a text's words given to a translator): the result is that
+             * view's onActivityResult's, found by its name in the activity's windows, as Android's dispatchActivityResult gives it. Nothing started.
+             */
+            @Override public void startActivityForResult(final java.lang.String who, android.content.Intent i, final int request, android.os.Bundle o) {
+                android.net.Uri referrer = onProvideReferrer();
+                if (referrer != null && i != null) i.putExtra(Intent.EXTRA_REFERRER, referrer);
+                int code = -1;
+                if (request >= 0 && who != null) {
+                    code = MEGLER_REQUESTS + (sMeglerNextRequest++ & 0xffff);
+                    sMeglerRequests.put(code, (result, data) -> {
+                        for (megler.ViewRoot r : new java.util.ArrayList<>(megler.ViewRoot.roots())) {
+                            final View v = r.getView();
+                            if (v != null && v.dispatchActivityResult(who, request, result, data)) return;
+                        }
+                    });
+                }
+                megler.AppRunner.startActivity(this, i, code, o);
+            }
             public void startActivityForResultAsUser(android.content.Intent p0, int p1, android.os.Bundle p2, android.os.UserHandle p3) {
                 // the phone has one user
                 startActivityForResult(p0, p1, p2);

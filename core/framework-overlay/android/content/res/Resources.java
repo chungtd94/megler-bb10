@@ -532,7 +532,7 @@ public class Resources {
             if (e == null) return false;
             out.resourceId = id;
             out.changingConfigurations = 0;
-            out.assetCookie = (id >>> 24) == 1 ? 1 : 0;
+            out.assetCookie = AssetManager.meglerCookie(id >>> 24);
             out.sourceResourceId = id;
             if (e.complex()) { out.type = TypedValue.TYPE_NULL; out.data = 0; out.string = null; out.density = e.density; return true; }
             t.value(e, out);
@@ -671,6 +671,8 @@ public class Resources {
                 v.type = TypedValue.TYPE_INT_COLOR_ARGB8;
                 v.string = null;
             }
+            // (Words are not broken at hyphens unless an app asks: Android's own since Android 10, where Android 9's styles of text views say NORMAL.)
+            if (t == sFramework && name == android.R.attr.hyphenationFrequency) v.data = android.text.Layout.HYPHENATION_FREQUENCY_NONE;
             b.put(name, v.type, v.data, v.string, v.density);
         }
         cache.put(id, b);
@@ -998,7 +1000,9 @@ public class Resources {
     public Drawable meglerInflateDrawable(org.xmlpull.v1.XmlPullParser p, Theme t) throws org.xmlpull.v1.XmlPullParserException, java.io.IOException {
         return megler.ResInflate.drawable(this, p, t);
     }
-    public android.graphics.Movie getMovie(int id) { return null; }
+    public android.graphics.Movie getMovie(int id) {
+        try (java.io.InputStream in = openRawResource(id)) { return android.graphics.Movie.decodeStream(in); } catch (java.io.IOException e) { return null; }
+    }
 
     // ---- files
     /** The bytes of a file in the APK that holds resource id (res/...). */
@@ -1065,9 +1069,20 @@ public class Resources {
         getValue(id, v, true);
         String file = v.string == null ? "" : v.string.toString();
         if (file.endsWith(".xml")) t = megler.ResInflate.fontFamily(this, meglerXml(file, id));
-        else t = Typeface.meglerFromData(meglerFile(file, id));
+        else {
+            long face = meglerFontFace(file, id);
+            t = face != 0 ? Typeface.meglerFromFace(face) : Typeface.meglerFromData(meglerFile(file, id));
+        }
         cache.put(id, t);
         return t;
+    }
+    /** Megler: the core's face of a font file of resource id's APK (megler.Gfx.tfFromApk); 0 where it is to be read (meglerFile), a small one or none. */
+    public long meglerFontFace(String path, int id) {
+        final int apk = fileApk(path, id);
+        long h = megler.Gfx.tfFromApk(apk, path);
+        // (a split of the app's may hold it)
+        if (h == 0 && apk == 0 && megler.Native.apkFileLength(0, path) < 0) for (int k = 2; k < splitsEnd() && h == 0; k++) h = megler.Gfx.tfFromApk(k, path);
+        return h;
     }
 
     // ---- animations (megler.ResInflate)

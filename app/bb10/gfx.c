@@ -300,7 +300,8 @@ float text_advance(face *f, FT_UInt g) { return glyph_advance(f, g); }
 
 static bool ignorable(uint32_t c)
 {
-    return c < 0x20 || (c >= 0x7F && c <= 0x9F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064) ||
+    /* (A soft hyphen too: where a line ends at one the framework draws a hyphen after it. And U+FEFF, with which Android fills the place of what an ellipsis stands for.) */
+    return c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x2064) ||
            (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF || (c >= 0xE0100 && c <= 0xE01EF);
 }
 
@@ -357,6 +358,7 @@ typedef struct kept_run {
     face *mainf;
     uint16_t *text;
     int count, n;
+    bool leftward;                               /* of a line that goes from right to left */
     glyph_at *glyphs;                            /* advance, x (what it is moved by) and y in ems */
 } kept_run;
 #define RUNS 256
@@ -440,9 +442,9 @@ static int part_glyphs(const uint16_t *text, int count, const letter *l, int a, 
     return n;
 }
 
-static kept_run *run_shaped(const uint16_t *given, int count, face *mainf)
+static kept_run *run_shaped(const uint16_t *given, int count, bool leftward, face *mainf)
 {
-    unsigned h = (unsigned)(uintptr_t)mainf * 2654435761u;
+    unsigned h = (unsigned)(uintptr_t)mainf * 2654435761u + leftward;
     kept_run *k;
     letter *l;
     direction_run *dirs;
@@ -451,7 +453,7 @@ static kept_run *run_shaped(const uint16_t *given, int count, face *mainf)
     int i, n = 0, nd, d, cap = 3 * count + 16, units;
     for (i = 0; i < count; i++) h = (h ^ given[i]) * 16777619u;
     k = &g_runs[(h ^ (h >> 16)) & (RUNS - 1)];
-    if (k->glyphs && k->mainf == mainf && k->count == count && memcmp(k->text, given, sizeof(uint16_t) * (size_t)count) == 0) return k;
+    if (k->glyphs && k->mainf == mainf && k->count == count && k->leftward == leftward && memcmp(k->text, given, sizeof(uint16_t) * (size_t)count) == 0) return k;
     text = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)count);
     l = (letter *)malloc(sizeof(letter) * (size_t)count);
     dirs = (direction_run *)malloc(sizeof(direction_run) * (size_t)count);
@@ -462,6 +464,7 @@ static kept_run *run_shaped(const uint16_t *given, int count, face *mainf)
     k->glyphs = (glyph_at *)malloc(sizeof(glyph_at) * (size_t)cap);
     k->mainf = mainf;
     k->count = count;
+    k->leftward = leftward;
     k->n = 0;
     if (text && l && dirs && starts && k->text && k->glyphs) {
         memcpy(k->text, given, sizeof(uint16_t) * (size_t)count);
@@ -477,7 +480,7 @@ static kept_run *run_shaped(const uint16_t *given, int count, face *mainf)
         /* What goes with any writing goes with the one before it, or after it at the beginning. */
         for (i = 1; i < n; i++) if (!l[i].writing) l[i].writing = l[i - 1].writing;
         for (i = n - 2; i >= 0; i--) if (!l[i].writing) l[i].writing = l[i + 1].writing;
-        nd = shape_directions(text, count, dirs, count);
+        nd = shape_directions(text, count, leftward, dirs, count);
         for (d = 0; d < nd; d++) {
             const int from = dirs[d].start, to = dirs[d].start + dirs[d].len;
             int a = 0, b, e;
@@ -515,7 +518,7 @@ static kept_run *run_shaped(const uint16_t *given, int count, face *mainf)
 static int lay_out_shaped(const uint16_t *text, int count, const megler_gfx_paint *paint, face *mainf, glyph_at *out, int cap, float *width)
 {
     const float size = paint->text_size, sx = paint->text_scale_x > 0 ? paint->text_scale_x : 1.0f, spacing = paint->letter_spacing * size * sx;
-    const kept_run *k = run_shaped(text, count, mainf);
+    const kept_run *k = run_shaped(text, count, (paint->flags & MEGLER_GFX_TEXT_RTL) != 0, mainf);
     float pen = 0;
     int i;
     *width = 0;
@@ -534,10 +537,11 @@ static int lay_out_shaped(const uint16_t *text, int count, const megler_gfx_pain
     return i;
 }
 
-/* How many glyphs a run may have. */
-static int glyphs_room(const uint16_t *text, int count)
+/* How many glyphs a run may have. (One of a line that goes from right to left is always shaped: its marks and brackets have their places to be found.) */
+static int glyphs_room(const uint16_t *text, int count, const megler_gfx_paint *paint)
 {
     int i, units;
+    if (count > 0 && (paint->flags & MEGLER_GFX_TEXT_RTL)) return 3 * count + 16;
     for (i = 0; i < count; i++)
         if (text[i] >= 0x0590 && needs_shaping(code_at(text, count, i, &units))) return 3 * count + 16;
     return count;
@@ -598,7 +602,7 @@ static int lay_out(const uint16_t *text, int count, const megler_gfx_paint *pain
 
 /* A run's clusters into a buffer of the caller's or a malloc'd one. */
 #define LAY_OUT_BEGIN(text, count, paint, t)                                                                                   \
-    const int room = glyphs_room(text, count);                                                                                  \
+    const int room = glyphs_room(text, count, paint);                                                                                  \
     glyph_at stack_glyphs[64], *glyphs = room <= 64 ? stack_glyphs : (glyph_at *)malloc(sizeof(glyph_at) * (size_t)room);       \
     float width = 0;                                                                                                            \
     int n;                                                                                                                      \
@@ -1102,7 +1106,7 @@ static int MEGLER_CB t_break(void *user, const uint16_t *text, int count, float 
             lf = i;
             break;
         }
-    if (glyphs_room(text, count) > count) {
+    if (glyphs_room(text, count, paint) > count) {
         /* (Shaped: its glyphs stand from left to right, a line is filled in the order it is read.) */
         float *advance = (float *)calloc((size_t)count + 1, sizeof(float)), pen = 0;
         int *reach = (int *)calloc((size_t)count + 1, sizeof(int));
@@ -1191,16 +1195,13 @@ static void *MEGLER_CB t_derive(void *user, void *tf, int weight, bool italic)
     return t;
 }
 
-static void *MEGLER_CB t_from_data(void *user, const void *data, size_t size)
+/* A face of a font file's bytes; `copy`: they are the face's own, to be freed with it, NULL where they stay as long as the process. */
+static typeface *t_of_bytes(const void *data, size_t size, void *copy)
 {
     typeface *t = NULL;
-    void *copy = malloc(size);
     face *f;
-    (void)user;
-    if (!copy) return NULL;
-    memcpy(copy, data, size);
     pthread_mutex_lock(&g_ft_lock);
-    f = face_open(NULL, copy, size);
+    f = face_open(NULL, data, size);
     if (f) {
         f->data = copy;
         t = (typeface *)calloc(1, sizeof(*t));
@@ -1210,8 +1211,26 @@ static void *MEGLER_CB t_from_data(void *user, const void *data, size_t size)
         snprintf(t->family, sizeof(t->family), "%s", f->ft->family_name ? f->ft->family_name : "app");
     }
     pthread_mutex_unlock(&g_ft_lock);
+    return t;
+}
+
+static void *MEGLER_CB t_from_data(void *user, const void *data, size_t size)
+{
+    void *copy = malloc(size);
+    typeface *t;
+    (void)user;
+    if (!copy) return NULL;
+    memcpy(copy, data, size);
+    t = t_of_bytes(copy, size, copy);
     if (!t) free(copy);
     return t;
+}
+
+/* Bytes that stay where they are, a view of a file: FreeType reads of them what is drawn, and nobody copies 4.6 MB of Google Sans. */
+static void *MEGLER_CB t_from_kept(void *user, const void *data, size_t size)
+{
+    (void)user;
+    return t_of_bytes(data, size, NULL);
 }
 
 void player_gfx_fonts(const char *android_root)
@@ -1230,6 +1249,11 @@ megler_gfx_host player_gfx_host(void)
 {
     megler_gfx_host h;
     g_base = *mg_gfx_standin();
+    /* (Its PDF files are the tests' own, a page of colours for a file that is none: an app's are read by PDFium, megler.Pdfium.) */
+    g_base.pdf_open = NULL;
+    g_base.pdf_page = NULL;
+    g_base.pdf_draw = NULL;
+    g_base.pdf_close = NULL;
     /* (Its shapes, clips and pictures smooth -- smooth.c --, and so what the text asks of it: turned, stroked, very large.) */
     player_smooth_host(&g_base);
     /* (The core flushes a canvas before its memory is read, as the contract says: a window's clear and the black under a
@@ -1250,6 +1274,7 @@ megler_gfx_host player_gfx_host(void)
     h.typeface_create = t_create;
     h.typeface_derive = t_derive;
     h.typeface_from_data = t_from_data;
+    h.typeface_from_kept = t_from_kept;
     /* (pictures: JPEG, GIF and BMP by the phone's libraries, the rest the stand-in's -- images.c) */
     player_images_host(&h);
     /* (gradients of the player's own, drawn through the stand-in point by point -- shaders.c) */

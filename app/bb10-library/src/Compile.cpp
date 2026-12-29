@@ -6,9 +6,11 @@
  *
  * On BlackBerry 10 an app's own process cannot be had for that: a card of its BAR lives as long as who asked, and its data is its
  * sandbox's alone. So this app runs the player's --compile itself (player.c), below everything else, and the code is kept in Megler's
- * shared folder, aot/<package>, where the app's process takes it from. One app at a time, those of the home screen that have none
- * for this Megler and this APK: when the library has nothing else to do, and with it in the background too. An app can be opened
- * meanwhile: it runs without, and is compiled later; and while one is in front of its user, nothing is compiled (inFront below).
+ * shared folder, aot/<package>, where the app's process takes it from. Those of the home screen that have none for this Megler and this APK, the ones used last first: when the
+ * library has nothing else to do, and with it in the background too. An app can be opened meanwhile: it runs without, and is compiled later; and while one is in front of its
+ * user, nothing is compiled (inFront below).
+ *
+ * Two at a time, where the phone has the memory: one thread does much of what a compile is once it takes the code of the last one (docs/ART-PLAN.md), and waits for the flash.
  */
 #include "Library.hpp"
 
@@ -23,6 +25,7 @@
 
 #include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static QString sharedPath(const QString &rel) { return QString("/accounts/1000/shared/misc/megler/") + rel; }
@@ -52,6 +55,10 @@ QString Library::codeOf(const QString &package) const
 }
 
 static QString made(const QString &package) { return text(sharedPath("aot/" + package + "/made")); }
+
+/* The data folder of a compile's process, which goes with it: a name of its own for each, as the last one's is still being taken away while the next begins. */
+static QString compileFolder(int which) { return sharedPath(QString("aot/work%1-%2").arg(which).arg(QDateTime::currentMSecsSinceEpoch(), 0, 36)); }
+static void takeAway(const QString &folder) { QProcess::startDetached("rm", QStringList() << "-rf" << folder); }
 
 /*
  * What the core finds of the system's libraries and the WebView's as it first loads them is one Megler's own (aot/ld-cache), and made by the first process that compiles, 15 to 19 s:
@@ -93,22 +100,75 @@ void Library::installedFor(const QString &package)
     m_askedBy[package] = by;
 }
 
+/* When the app was used last, by its log; one that has had no code at all is new as a rule, and its user about to open it: as if used when it came. */
+static qint64 usedLast(const QString &package)
+{
+    const QFileInfo log(sharedPath("logs/" + package + ".log")), apk(sharedPath("apks/" + package + ".apk"));
+    const qint64 used = log.exists() ? log.lastModified().toMSecsSinceEpoch() : 0;
+    return made(package).isEmpty() && apk.exists() ? qMax(used, apk.lastModified().toMSecsSinceEpoch()) : used;
+}
+
+int Library::compilesNow() const
+{
+    int n = 0;
+    for (int i = 0; i < COMPILES; i++) n += m_compiles[i].process != 0;
+    return n;
+}
+
+int Library::compileOf(const QObject *process) const
+{
+    for (int i = 0; i < COMPILES; i++)
+        if (process && m_compiles[i].process == process) return i;
+    return -1;
+}
+
+bool Library::compiling(const QString &package) const
+{
+    for (int i = 0; i < COMPILES; i++)
+        if (m_compiles[i].process && m_compiles[i].package == package) return true;
+    return false;
+}
+
+/*
+ * What an app's compile takes of the phone's memory at the most, as far as it can be told: 240 MB and its largest file of code (core/src/artvm/mg_aot.c), which it had from its last
+ * compile; one that has none yet, at the most as much as its APK and splits have.
+ */
+static qint64 compileNeeds(const QString &package)
+{
+    qint64 code = 0;
+    foreach (const QFileInfo &f, QDir(sharedPath("aot/" + package + "/dalvik-cache/arm")).entryInfoList(QStringList() << "*.dex" << "*.before", QDir::Files)) code = qMax(code, f.size());
+    if (!code) {
+        const QString apk = sharedPath("apks/" + package + ".apk");
+        code = QFileInfo(apk).size();
+        foreach (const QFileInfo &f, QDir(apk + ".splits").entryInfoList(QDir::Files)) code += f.size();
+    }
+    return (qint64(240) << 20) + code;
+}
+
+/* Whether the phone has the memory for the app's compile beside the one under way, which has its own still to take if it has just begun: BB10 ends apps once less than 150 MB are free. */
+bool Library::roomForAnother(const QString &package) const
+{
+    struct stat64 memory;
+    qint64 more = compileNeeds(package) + (qint64(220) << 20);
+    for (int i = 0; i < COMPILES; i++)
+        if (m_compiles[i].process) more += m_compiles[i].since.elapsed() < 30000 ? m_compiles[i].needs : m_compiles[i].needs / 3;
+    return stat64("/proc", &memory) == 0 && qint64(memory.st_size) >= more;
+}
+
 /* The apps of the home screen without it, put in the queue: at the library's start, and as it has nothing else to do. */
 void Library::compileMissing()
 {
+    QMultiMap<qint64, QString> none, other;
     foreach (const QVariant &v, m_apps) {
         const QVariantMap a = v.toMap();
         const QString pkg = a.value("package").toString();
-        if (!a.value("home").toBool() || m_toCompile.contains(pkg) || m_compiling == pkg || m_notCompiled.contains(pkg)) continue;
-        if (made(pkg) != codeOf(pkg)) m_toCompile << pkg;
+        if (!a.value("home").toBool() || compiling(pkg) || m_notCompiled.contains(pkg)) continue;
+        if (made(pkg) != codeOf(pkg)) none.insert(-usedLast(pkg), pkg);
+        else if (wanted(pkg)) other.insert(-usedLast(pkg), pkg);
     }
     /* (Those that have code and would start sooner with other after the ones that have none.) */
-    foreach (const QVariant &v, m_apps) {
-        const QVariantMap a = v.toMap();
-        const QString pkg = a.value("package").toString();
-        if (a.value("home").toBool() && wanted(pkg) && !m_toCompile.contains(pkg) && m_compiling != pkg && !m_notCompiled.contains(pkg)) m_toCompile << pkg;
-    }
-    if (m_toCompile.isEmpty() && m_compiling.isEmpty() && recordsOf() != version()) {
+    m_toCompile = QStringList(none.values()) + QStringList(other.values());
+    if (m_toCompile.isEmpty() && !compilesNow() && recordsOf() != version()) {
         foreach (const QVariant &v, m_apps) {
             const QVariantMap a = v.toMap();
             if (!a.value("home").toBool() || m_notCompiled.contains(a.value("package").toString())) continue;
@@ -121,7 +181,10 @@ void Library::compileMissing()
 
 void Library::compileNext()
 {
-    if (m_compileProc || m_proc || !m_queue.isEmpty() || m_toCompile.isEmpty()) return;
+    const int now = compilesNow();
+    if (now == COMPILES || m_proc || !m_queue.isEmpty() || m_toCompile.isEmpty()) return;
+    /* (Not beside this Megler's first, whose finds are every app's.) */
+    if (now && (recordsOf() != version() || !roomForAnother(m_toCompile.first()))) return;
     bb::device::BatteryInfo battery;
     if (battery.level() < 20 && battery.chargingState() != bb::device::BatteryChargingState::Charging && battery.chargingState() != bb::device::BatteryChargingState::Full) {
         log(QString("library: compile: the battery is at %1% and not charging: later").arg(battery.level()));
@@ -160,47 +223,61 @@ void Library::compileNext()
         compileNext();
         return;
     }
+    const int which = m_compiles[0].process ? 1 : 0;
+    Compile &c = m_compiles[which];
+    /* (Those of a Megler that was closed in the middle.) */
+    static bool looked = false;
+    if (!looked) foreach (const QString &left, QDir(sharedPath("aot")).entryList(QStringList() << "work*", QDir::Dirs)) takeAway(sharedPath("aot/" + left));
+    looked = true;
+    c.folder = compileFolder(which);
     const QString apk = sharedPath("apks/" + pkg + ".apk");
     QStringList args;
     args << apk;
     if (QFileInfo(apk + ".splits").isDir()) args << "--splits" << apk + ".splits";
-    args << "--data" << sharedPath("aot/work") << "--root" << sharedPath("android") << "--compile";
+    args << "--data" << c.folder << "--root" << sharedPath("android") << "--compile";
     if (!front.isEmpty()) args << "--beside" << front;
-    m_compiling = pkg;
-    m_compilePercent = -1;
-    m_compileProc = new QProcess(this);
-    m_compileProc->setProcessChannelMode(QProcess::MergedChannels);
-    connect(m_compileProc, SIGNAL(readyRead()), this, SLOT(onCompileOutput()));
-    connect(m_compileProc, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onCompiled(int, QProcess::ExitStatus)));
-    log(QString("library: compile %1 (%2 more after it)").arg(pkg).arg(m_toCompile.size()));
+    if (!m_toCompile.isEmpty() || now) args << "--more";
+    c.package = pkg;
+    c.percent = -1;
+    c.needs = compileNeeds(pkg);
+    c.since.start();
+    c.process = new QProcess(this);
+    c.process->setProcessChannelMode(QProcess::MergedChannels);
+    connect(c.process, SIGNAL(readyRead()), this, SLOT(onCompileOutput()));
+    connect(c.process, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onCompiled(int, QProcess::ExitStatus)));
+    log(QString("library: compile %1 (%2 more after it%3)").arg(pkg).arg(m_toCompile.size()).arg(now ? QString("; beside %1").arg(m_compiles[1 - which].package) : QString()));
     nothingOfOurs();
-    m_compileProc->start(player(), args);
+    c.process->start(player(), args);
     emit statusChanged();
+    if (!now) compileNext();
 }
 
-void Library::onCompileOutput()
+void Library::onCompileOutput() { readCompile(compileOf(sender())); }
+
+void Library::readCompile(int which)
 {
-    while (m_compileProc && m_compileProc->canReadLine()) {
-        const QString line = QString::fromUtf8(m_compileProc->readLine()).trimmed();
+    while (which >= 0 && m_compiles[which].process && m_compiles[which].process->canReadLine()) {
+        const QString line = QString::fromUtf8(m_compiles[which].process->readLine()).trimmed();
         if (line.startsWith("step: compile ")) {
-            m_compilePercent = line.section(' ', -1, -1).toInt();
+            m_compiles[which].percent = line.section(' ', -1, -1).toInt();
             emit statusChanged();
         } else if (!line.isEmpty()) {
-            log("  " + line);
+            log("  " + m_compiles[which].package + ": " + line);
         }
     }
 }
 
 void Library::onCompiled(int code, QProcess::ExitStatus status)
 {
-    const QString pkg = m_compiling;
-    onCompileOutput();
-    m_compileProc->deleteLater();
-    m_compileProc = 0;
-    m_compiling.clear();
+    const int which = compileOf(sender());
+    if (which < 0) return;
+    readCompile(which);
+    const QString pkg = m_compiles[which].package;
+    m_compiles[which].process->deleteLater();
+    m_compiles[which].process = 0;
     log(QString("library: compile %1: %2").arg(pkg, status != QProcess::NormalExit ? QString("its process ended") : code == 0 ? QString("done") : code == 3 ? QString("the app runs: later") : code == 6 ? QString("an app is in front: after it")
                                                                                                                                   : QString("ended with %1").arg(code)));
-    QProcess::execute("rm", QStringList() << "-rf" << sharedPath("aot/work"));
+    takeAway(m_compiles[which].folder);
     if (status == QProcess::NormalExit && (code == 0 || code == 1 || code == 4)) {
         /* (Compiled; or it cannot be: not tried again until the app or Megler is another.) */
         /* (An app without code of its own has no such folder, and was asked for at every look.) */
@@ -252,20 +329,32 @@ void Library::compileLeave()
         m_proc->setParent(0);
         m_proc = 0;
     }
-    if (!m_compileProc) return;
-    disconnect(m_compileProc, 0, this, 0);
-    m_compileProc->terminate();
-    m_compileProc->waitForFinished(2000);
+    for (int i = 0; i < COMPILES; i++) {
+        if (!m_compiles[i].process) continue;
+        disconnect(m_compiles[i].process, 0, this, 0);
+        m_compiles[i].process->terminate();
+    }
+    for (int i = 0; i < COMPILES; i++)
+        if (m_compiles[i].process) m_compiles[i].process->waitForFinished(1500);
 }
 
 QString Library::compileStatus() const
 {
     QVariantMap args;
+    QStringList names;
     QString s;
-    if (m_compiling.isEmpty()) return QString();
-    args["app"] = app(m_compiling).value("label").toString().isEmpty() ? m_compiling : app(m_compiling).value("label").toString();
-    args["percent"] = m_compilePercent;
-    s = tf(m_compilePercent > 0 ? "library.compiling.percent" : "library.compiling", args);
+    int percent = 0;
+    for (int i = 0; i < COMPILES; i++) {
+        if (!m_compiles[i].process) continue;
+        const QString label = app(m_compiles[i].package).value("label").toString();
+        names << (label.isEmpty() ? m_compiles[i].package : label);
+        percent += qMax(m_compiles[i].percent, 0);
+    }
+    if (names.isEmpty()) return QString();
+    percent /= names.size();
+    args["app"] = names.join(", ");
+    args["percent"] = percent;
+    s = tf(percent > 0 ? "library.compiling.percent" : "library.compiling", args);
     if (!m_toCompile.isEmpty()) s += " " + tn("library.compiling.waiting", m_toCompile.size(), QVariantMap());
     return s;
 }

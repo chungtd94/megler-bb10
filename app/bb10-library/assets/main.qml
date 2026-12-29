@@ -6,7 +6,12 @@ import bb.cascades.pickers 1.0
 NavigationPane {
     id: nav
 
+    property int shown: -1
+
+    // (Asked after every step of the library's and every compile: the list is made anew, and goes to its top, only where an app of it is another.)
     function showApps() {
+        if (shown == megler.appsRevision) return;
+        shown = megler.appsRevision;
         appsModel.clear();
         appsModel.append(megler.apps);
         emptyBox.visible = megler.apps.length == 0;

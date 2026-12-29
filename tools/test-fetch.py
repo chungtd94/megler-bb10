@@ -7,56 +7,22 @@ It is built with BearSSL's source (build/bearssl, tools/build-bearssl-qnx.sh bri
 of this script's own, whose certificate is of an authority made here: connections cut at random places, servers that go on from where it was
 and servers that do not, answers in pieces, redirects, a server that falls silent, a full disk, a wrong sum, an authority nobody knows.
 """
-import glob, hashlib, os, random, ssl, subprocess, sys, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib, os, random, sys, time
+from http.server import BaseHTTPRequestHandler
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WORK = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser('~/fetchtest'))
-os.makedirs(WORK, exist_ok=True)
+from fetchtest import BEAR, ROOT, RUN, SHORT, WORK, authority, bearssl, program, run, serve
+
 random.seed(7)
 DATA = random.Random(1).randbytes(3_000_017)
 SUM = hashlib.sha256(DATA).hexdigest()
 
 
-def run(*cmd, **kw):
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **kw)
-    return r.returncode, r.stdout
-
-
 def build():
-    bear = os.path.join(ROOT, 'build/bearssl/bearssl-0.6')
-    lib, exe = os.path.join(WORK, 'libbearssl.a'), os.path.join(WORK, 'fetch')
-    if not os.path.exists(lib):
-        o = os.path.join(WORK, 'o')
-        os.makedirs(o, exist_ok=True)
-        src = glob.glob(bear + '/src/**/*.c', recursive=True)
-        parts = [src[i::8] for i in range(8)]
-        ps = [subprocess.Popen(['gcc', '-O2', '-w', '-c', '-I' + bear + '/inc', '-I' + bear + '/src'] + p, cwd=o) for p in parts]
-        if any(p.wait() for p in ps): sys.exit('BearSSL did not build')
-        run('ar', 'cr', lib, *glob.glob(o + '/*.o'))
     main = os.path.join(WORK, 'main.c')
     open(main, 'w').write('#include "fetch.h"\n#include <stdarg.h>\n#include <stdio.h>\n#include <string.h>\n'
                           'void player_log(const char *f, ...) { va_list a; va_start(a, f); fputs("log: ", stdout); vprintf(f, a); putchar(10); va_end(a); }\n'
                           'int main(int c, char **v) { (void)c; return player_fetch(v[1], v[2], strcmp(v[3], "-") ? v[3] : 0, v[4]); }\n')
-    code, said = run('gcc', '-g', '-O1', '-Wall', '-Wextra', '-fsanitize=address,undefined', '-D_GNU_SOURCE', '-DMG_HAVE_BEARSSL=1', '-DFETCH_WAITS_S=1', '-DFETCH_PAUSE_MS=15', '-DFETCH_LOOK_MS=400', '-DFETCH_WORTH_S=3',
-                     '-I' + ROOT + '/app/bb10', '-I' + bear + '/inc', main, ROOT + '/app/bb10/fetch.c', lib, '-o', exe)
-    print('fetch.c: ' + ('did not build' if code else 'built') + (', with warnings' if 'warning' in said else ''))
-    if said: print(said[:3000])
-    if code: sys.exit(1)
-    return exe
-
-
-def authority(name):
-    d = os.path.join(WORK, name)
-    os.makedirs(d, exist_ok=True)
-    key, pem = os.path.join(d + '.key'), os.path.join(d, 'authority.0')
-    if not os.path.exists(pem):
-        run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650', '-subj', '/CN=Megler test ' + name, '-keyout', key, '-out', pem)
-        csr, crt, ext = d + '.csr', d + '.crt', d + '.ext'
-        run('openssl', 'req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-subj', '/CN=localhost', '-keyout', d + '-server.key', '-out', csr)
-        open(ext, 'w').write('subjectAltName=DNS:localhost\n')
-        run('openssl', 'x509', '-req', '-in', csr, '-CA', pem, '-CAkey', key, '-CAcreateserial', '-days', '3650', '-extfile', ext, '-out', crt)
-    return d
+    return program('fetch', '-DMG_HAVE_BEARSSL=1', *SHORT, '-I' + ROOT + '/app/bb10', '-I' + BEAR + '/inc', main, ROOT + '/app/bb10/fetch.c', bearssl())
 
 
 class Server(BaseHTTPRequestHandler):
@@ -152,19 +118,9 @@ class Server(BaseHTTPRequestHandler):
         elif what == 'mute': self.connection.close()
 
 
-def serve(name):
-    s = ThreadingHTTPServer(('127.0.0.1', 0), Server)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(os.path.join(WORK, name + '.crt'), os.path.join(WORK, name + '-server.key'))
-    s.socket = ctx.wrap_socket(s.socket, server_side=True)
-    s.handle_error = lambda *a: None
-    threading.Thread(target=s.serve_forever, daemon=True).start()
-    return s.server_port
-
-
 exe = build()
 ours, theirs = authority('ours'), authority('theirs')
-port, other = serve('ours'), serve('theirs')
+port, other = serve('ours', Server), serve('theirs', Server)
 bad = 0
 
 
@@ -173,7 +129,7 @@ def case(what, path, good, want='', sum_=SUM, out='got', at=None):
     f = '/dev/full' if out == 'full' else os.path.join(WORK, out)
     Server.asked.clear()
     began = time.time()
-    code, said = run(exe, 'https://localhost:%d/%s' % (at or port, path), f, sum_, ours, timeout=60)
+    code, said = run(*RUN, exe, 'https://localhost:%d/%s' % (at or port, path), f, sum_, ours, timeout=60)
     ok = (code == 0) == good and want in said and 'Sanitizer' not in said and 'runtime error' not in said
     if good and ok: ok = open(f, 'rb').read() == DATA
     if not ok: bad += 1

@@ -56,10 +56,16 @@ public final class Native {
     public static native void share(String text);
     public static native void setOrientation(int androidOrientation);
     public static native int[] insets();
+    /** What the phone's own system is called where the user reads of it (megler.Words.here): "Windows", "BlackBerry". */
+    public static native String systemName();
     public static native boolean nightMode();                // the phone is in dark mode                     // left, top, right, bottom of the screen the app must keep clear
     /** Whether the screen is to stay on while the app runs (megler.h, megler_display_host.keep_awake; megler.PhoneSettings). */
     public static native void keepScreenAwake(boolean awake);
     public static native void openUrl(String url);
+    /** A file of the app's to Windows' app of its kind (megler.OpenFile): whether the shell has it; of null, whether there is such a way here. */
+    public static native boolean openFile(String path);
+    /** A picture of the app's files to the start screen (1), the lock screen (2) or both (megler.Wallpaper): which were set; of null, which may be. */
+    public static native int wallpaper(String path, int which);
     public static native void exit();
     /** The class scope of the service (Google Play services hosted here) whose thread threw it, else 0 (core: mg_java.c). */
     public static native int thrownInService(Throwable t);

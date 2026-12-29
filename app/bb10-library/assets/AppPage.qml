@@ -281,7 +281,8 @@ Page {
         } else {
             told.title = megler.t("app.data.installed");
             told.body = what == "sdcard-zip" ? megler.tn("app.data.doneSdcard", r.files, { "size": Math.round(r.bytes / 1048576) + " MB", "folder": "/sdcard" })
-                : megler.tn("app.data.done", r.files, { "size": Math.round(r.bytes / 1048576) + " MB", "obbs": r.obbs, "app": a.label });
+                : megler.tn("app.data.done", r.files, { "size": Math.round(r.bytes / 1048576) + " MB", "obbs": r.obbs, "app": a.label })
+                    + (r["private"] ? " " + megler.tn("app.data.private", r["private"], { "app": a.label }) : "");
         }
         told.show();
     }

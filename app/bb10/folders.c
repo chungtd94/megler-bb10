@@ -109,6 +109,17 @@ static bool listed(const char *list, const char *name)
     return false;
 }
 
+bool player_storage_name(const char *path, char *name, size_t cap)
+{
+    int i;
+    for (i = 0; i < g_count; i++) {
+        const size_t n = strlen(g_paths[i]);
+        if (strncmp(path, g_paths[i], n) || path[n] != '/' || !path[n + 1]) continue;
+        return (size_t)snprintf(name, cap, "%s/%s", g_links[i].name, path + n + 1) < cap;
+    }
+    return false;
+}
+
 megler_storage_host player_storage_host(const char *package)
 {
     megler_storage_host h;

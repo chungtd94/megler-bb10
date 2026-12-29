@@ -161,8 +161,7 @@ static bool rightward_only(const uint16_t *text, int count)
     return true;
 }
 
-/* A line begins from the left, as the framework has every line laid out (Paint's text direction is not asked). */
-int shape_directions(const uint16_t *text, int count, direction_run *out, int cap)
+int shape_directions(const uint16_t *text, int count, bool leftward, direction_run *out, int cap)
 {
     static void *(*open_)(void);
     static void (*set_)(void *, const uint16_t *, int32_t, uint8_t, uint8_t *, int *);
@@ -175,7 +174,7 @@ int shape_directions(const uint16_t *text, int count, direction_run *out, int ca
     out[0].start = 0;
     out[0].len = count;
     out[0].rtl = false;
-    if (rightward_only(text, count)) return 1;
+    if (!leftward && rightward_only(text, count)) return 1;
     if (!tried) {
         /* (BlackBerry's ICU, 4.9, is built without the version in its functions' names.) */
         void *lib = dlopen("libicuuc.so.49", RTLD_NOW);
@@ -191,10 +190,10 @@ int shape_directions(const uint16_t *text, int count, direction_run *out, int ca
         if (!bidi) player_log("text: the phone's ICU is not to be had (%s): a line right to left is taken whole", lib ? "a function of its bidi is missing" : dlerror());
     }
     if (!bidi) {
-        out[0].rtl = true;
+        out[0].rtl = !rightward_only(text, count);
         return 1;
     }
-    set_(bidi, text, count, 0, NULL, &error);
+    set_(bidi, text, count, leftward ? 1 : 0, NULL, &error);
     n = error > 0 ? 0 : runs_(bidi, &error);
     if (error > 0 || n <= 0 || n > cap) return 1;
     for (i = 0; i < n; i++) {

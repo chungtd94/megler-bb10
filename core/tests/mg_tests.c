@@ -60,6 +60,7 @@
 #include "../src/ndk/mg_egl.h"
 #include "../src/ndk/mg_gpuname.h"
 #include "../src/ndk/mg_audio.h"
+#include "../src/ndk/mg_audio_fx.h"
 #include "../src/ndk/mg_audio_stretch.h"
 #include "../src/ndk/mg_media.h"
 #include "../src/sqlite/mg_sqlite.h"
@@ -2688,11 +2689,12 @@ static void test_small_reads(const char *scratch)
  * mg_fd_seek): TikTok's player asks a file with some of its own, 0x7000 and others, between two reads of it.
  */
 #if MG_ARCH_ARM32
-/* Whether an instruction the patcher's walks look for begins at `p` (`word`: at a word's edge). */
-static bool patch_site_here(const u8 *p, bool word)
+/* Whether an instruction the patcher's walks look for begins at `p` (mg_patch_test_next's `what`: at a word's edge but for 0). */
+static bool patch_site_here(const u8 *p, int what)
 {
     const u32 h = mg_rd16(p), w = mg_rd32(p);
-    if (!word) return (h == 0xEE1D && (w >> 16 & 0x0FFF) == 0x0F70) || h == 0xDF00 || (w & 0xFFFF0FFFu) == 0xEE1D0F70u;
+    if (what == 2) return (w & 0xFFFFF000u) == 0xE28FC000u || w == 0xE59FC004u;
+    if (!what) return (h == 0xEE1D && (w >> 16 & 0x0FFF) == 0x0F70) || h == 0xDF00 || (w & 0xFFFF0FFFu) == 0xEE1D0F70u;
     return w == 0xEF000000u || w >> 8 == 0xFFFF0Fu || (w & 0x0FB00FF0u) == 0x01000090u;
 }
 
@@ -2703,17 +2705,18 @@ static bool patch_site_here(const u8 *p, bool word)
 static void test_patch_walk(void)
 {
     enum { SIZE = 40000 };
-    static const u32 planted[] = { 0x0F70EE1D, 0x3F70EE1D, 0xEE1D0F70, 0xEE1D2F70, 0xEF000000, 0xFFFF0FC0, 0xFFFF0FA0, 0xE1012093, 0x11432095, 0x0000DF00, 0xDF00BF00 };
+    static const u32 planted[] = { 0x0F70EE1D, 0x3F70EE1D, 0xEE1D0F70, 0xEE1D2F70, 0xEF000000, 0xFFFF0FC0, 0xFFFF0FA0, 0xE1012093, 0x11432095, 0x0000DF00, 0xDF00BF00,
+                                   0xE28FC600, 0xE28FC000, 0xE59FC004 };
     u8 *b = (u8 *)mg_alloc(SIZE + 8), *at = (u8 *)MG_ALIGN_UP((mg_addr)b, 4);
     u32 seed = 12345;
     int round, passed = 0, found = 0, stops = 0;
     size_t i, k;
-    unsigned speed[2];
+    unsigned speed[3];
     u64 t;
-    for (round = 0; round < 24; round++) {
+    for (round = 0; round < 36; round++) {
         const size_t size = SIZE - 2 * (size_t)(round % 7);
-        const bool words = round & 1;
-        const size_t step = words ? 4 : 2;
+        const int words = round % 3;
+        const size_t step = words ? 4 : 2, whole = words == 2 ? 12 : 4;       /* (an entry of a PLT is three words) */
         for (i = 0; i + 2 <= SIZE; i += 2) mg_wr16(at + i, (u16)((seed = seed * 1103515245u + 12345u) >> 13));
         for (k = 0; k < 300; k++) {
             seed = seed * 1103515245u + 12345u;
@@ -2724,10 +2727,10 @@ static void test_patch_walk(void)
         }
         mg_wr32(at + (size & ~(size_t)3) - 4, planted[round % MG_COUNT(planted)]);
         i = 0;
-        while (i + 4 <= size) {
+        while (i + whole <= size) {
             const size_t next = mg_patch_test_next(at, i, size, words);
-            for (k = i; k < next && k + 4 <= size; k += step) passed += patch_site_here(at + k, words);
-            if (next + 4 > size) break;
+            for (k = i; k < next && k + whole <= size; k += step) passed += patch_site_here(at + k, words);
+            if (next + whole > size) break;
             if (words && (next & 3)) passed++;
             found += patch_site_here(at + next, words);
             stops++;
@@ -2735,16 +2738,16 @@ static void test_patch_walk(void)
         }
     }
     CHECK_INT(passed, 0);
-    CHECK(found > 24 * 60 && found <= stops);
+    CHECK(found > 36 * 30 && found <= stops);
     memset(at, 0x47, SIZE);
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < 3; k++) {
         t = mg_time_monotonic_ns();
-        for (round = 0; round < 100; round++) passed += mg_patch_test_next(at, 4 * (size_t)(round & 3), SIZE, k != 0) != SIZE;
+        for (round = 0; round < 100; round++) passed += mg_patch_test_next(at, 4 * (size_t)(round & 3), SIZE, (int)k) != SIZE;
         speed[k] = (unsigned)(100ull * SIZE * 1000 / (mg_time_monotonic_ns() - t + 1));
     }
     CHECK_INT(passed, 0);
-    say("the patcher's walk: %d places to patch in %d looked at of %d halfwords, none passed over; where there is nothing %u MB/s by halfwords, %u by words", found, stops, 24 * SIZE / 2,
-        speed[0], speed[1]);
+    say("the patcher's walk: %d places to patch in %d looked at of %d halfwords, none passed over; where there is nothing %u MB/s by halfwords, %u by words, %u by a PLT's", found, stops, 36 * SIZE / 2,
+        speed[0], speed[1], speed[2]);
     free(b);
 }
 #endif
@@ -7215,6 +7218,10 @@ static void test_aot_plan(void)
     CHECK(p.threads == 2);
     mg_aot_plan_for(3277 * mb, 0, &p);
     CHECK(p.threads == 4);
+    /* (No swap file where the code has room in memory, as a BlackBerry says it; as ever where the host does not say.) */
+    CHECK(!mg_aot_room_for_code(~(u64)0, 0, false) && !mg_aot_room_for_code(~(u64)0, 60 * mb, true));
+    CHECK(mg_aot_room_for_code(300 * mb, 60 * mb, false) && !mg_aot_room_for_code(300 * mb - 1, 60 * mb, false));
+    CHECK(mg_aot_room_for_code(480 * mb, 60 * mb, true) && !mg_aot_room_for_code(480 * mb - 1, 60 * mb, true) && !mg_aot_room_for_code(0, 0, true));
 }
 
 /*
@@ -13851,6 +13858,177 @@ static void test_audio_limit(void)
 }
 
 
+/* How much louder a sine of `hz`, on both sides, comes out of the effects, in dB, once they have settled. */
+static double fx_gain(const mg_fx *fx, double hz)
+{
+    static mg_fx_state s;
+    static float lr[2 * MG_AUDIO_CHUNK];
+    double in = 0, out = 0;
+    int k, i, at = 0;
+    memset(&s, 0, sizeof(s));
+    mg_fx_set(&s, fx);
+    for (k = 0; k < 200; k++) {
+        for (i = 0; i < MG_AUDIO_CHUNK; i++, at++) {
+            lr[2 * i] = lr[2 * i + 1] = (float)(0.05 * sin(2.0 * 3.14159265358979 * hz * at / MG_AUDIO_RATE));
+            if (k >= 100) in += (double)lr[2 * i] * (double)lr[2 * i];
+        }
+        mg_fx_run(&s, lr, MG_AUDIO_CHUNK);
+        for (i = 0; k >= 100 && i < MG_AUDIO_CHUNK; i++) out += (double)lr[2 * i + 1] * (double)lr[2 * i + 1];
+    }
+    return 10.0 * log10(out / in);
+}
+static struct { float most; int frames; } g_fx_heard;
+static void fx_tap(void *user, const float *mix, int frames)
+{
+    int i;
+    (void)user;
+    for (i = 0; i < 2 * frames; i++) {
+        const float a = mix[i] < 0 ? -mix[i] : mix[i];
+        if (a > g_fx_heard.most) g_fx_heard.most = a;
+    }
+    g_fx_heard.frames += frames;
+}
+/* The most that is heard of a tenth of full scale played for a fifth of a second in a session; and what the session is heard as meanwhile, where it is listened to. */
+static float fx_session(int session, float *captured)
+{
+    static i16 pcm[2 * MG_AUDIO_RATE / 5];
+    static float mono[1024];
+    mg_pcm *p = mg_pcm_open(MG_AUDIO_RATE, 2, 1, 100);
+    int i, waited;
+    CHECK(p != NULL);
+    if (!p) return 0;
+    for (i = 0; i < MG_AUDIO_RATE / 5; i++) pcm[2 * i] = pcm[2 * i + 1] = (i16)(3276.8 * sin(2.0 * 3.14159265358979 * 1000.0 * i / MG_AUDIO_RATE));
+    mg_pcm_session(p, session);
+    g_fx_heard.most = 0;
+    mg_audio_tap(fx_tap, NULL);
+    mg_pcm_play(p, true);
+    CHECK_INT(mg_pcm_write(p, pcm, MG_AUDIO_RATE / 5, true), MG_AUDIO_RATE / 5);
+    if (captured) {
+        *captured = 0;
+        for (waited = 0; waited < 100 && mg_pcm_position(p) < MG_AUDIO_RATE / 10; waited++) mg_sleep_ns(5000000ull);
+        CHECK(mg_audio_captured(session, mono, 1024));
+        for (i = 0; i < 1024; i++) *captured = mono[i] > *captured ? mono[i] : *captured;
+    }
+    mg_pcm_stop(p);
+    for (waited = 0; waited < 200 && mg_pcm_pending(p); waited++) mg_sleep_ns(5000000ull);
+    mg_sleep_ns(30000000ull);
+    mg_audio_tap(NULL, NULL);
+    mg_pcm_close(p);
+    return g_fx_heard.most;
+}
+
+/*
+ * A session's sound effects (ndk/mg_audio_fx.c, for android.media.audiofx): each band of the equalizer as much louder at its centre as it is set, and little elsewhere; the bass,
+ * the width and the loudness; and in the mixer, a session's own sound changed and no other's, as it is heard and as it is listened to.
+ */
+static void test_audio_effects(void)
+{
+    static mg_fx_state s;
+    mg_fx fx, none;
+    float lr[2 * MG_AUDIO_CHUNK], heard, captured;
+    double g;
+    int i, k;
+    u64 t;
+    say("a session's sound effects");
+    memset(&none, 0, sizeof(none));
+    CHECK(!mg_fx_any(&none));
+    for (i = 0; i < MG_FX_BANDS; i++)
+        for (k = -1; k <= 1; k += 2) {
+            fx = none;
+            fx.band_db[i] = 12.0f * (float)k;
+            g = fx_gain(&fx, mg_fx_band_hz[i]);
+            CHECK(g > 12.0 * k - 0.3 && g < 12.0 * k + 0.3);
+            g = fx_gain(&fx, i < 2 ? 5000 : 40);
+            CHECK(g > -0.5 && g < 0.5);
+        }
+    fx = none;
+    fx.bass = 1;
+    g = fx_gain(&fx, 25);
+    CHECK(g > 13 && g < 15.5);
+    CHECK(fx_gain(&fx, 5000) < 0.3 && fx_gain(&fx, 5000) > -0.3);
+    fx = none;
+    fx.wide = 1;
+    CHECK(fx_gain(&fx, 1000) < 0.01);                   /* (both sides the same: as it was) */
+    memset(&s, 0, sizeof(s));
+    mg_fx_set(&s, &fx);
+    lr[0] = 0.2f;
+    lr[1] = 0;
+    mg_fx_run(&s, lr, 1);
+    CHECK(lr[0] > 0.299f && lr[0] < 0.301f && lr[1] < -0.099f && lr[1] > -0.101f);
+    fx = none;
+    fx.loud_db = 12;
+    g = fx_gain(&fx, 1000);
+    CHECK(g > 11.9 && g < 12.1);
+    mg_fx_set(&s, &fx);
+    for (i = 0; i < 2 * MG_AUDIO_CHUNK; i++) lr[i] = 0.9f;
+    mg_fx_run(&s, lr, MG_AUDIO_CHUNK);
+    CHECK(lr[0] > 0.95f && lr[0] <= 1.0f);
+    fx.bass = fx.wide = 0.5f;
+    for (i = 0; i < MG_FX_BANDS; i++) fx.band_db[i] = i & 1 ? 9.0f : -7.0f;
+    mg_fx_set(&s, &fx);
+    t = mg_time_monotonic_ns();
+    for (k = 0; k < 1000; k++) {
+        for (i = 0; i < 2 * MG_AUDIO_CHUNK; i++) lr[i] = (float)((i * 7919 + k * 104729) % 2001 - 1000) / 4000.0f;
+        mg_fx_run(&s, lr, MG_AUDIO_CHUNK);
+    }
+    say("  all of them at once: %.1f ms for ten seconds of sound", (double)(mg_time_monotonic_ns() - t) / 1e6);
+    /* A room: noise for half a second comes back as loud as it is asked for, and falls by 60 dB in the time it is given. */
+    {
+        const float decay = 1.2f;
+        double before = 0, during = 0, after[2] = { 0, 0 };
+        u32 seed = 1;
+        mg_fx_clear(&s);
+        fx = none;
+        fx.room = 1;
+        fx.room_decay = decay;
+        fx.room_high = 1.1f;                            /* (high notes as long as the low ones) */
+        fx.room_dull = 1;
+        mg_fx_set(&s, &fx);
+        for (k = 0; k < 250; k++) {
+            for (i = 0; i < 2 * MG_AUDIO_CHUNK; i += 2) {
+                seed = seed * 1664525u + 1013904223u;
+                lr[i] = lr[i + 1] = k < 150 ? (float)(int)(seed >> 16 & 0x3FFF) / 81920.0f - 0.1f : 0;
+                if (k >= 100 && k < 150) before += (double)lr[i] * (double)lr[i];
+            }
+            mg_fx_run(&s, lr, MG_AUDIO_CHUNK);
+            for (i = 0; i < 2 * MG_AUDIO_CHUNK; i += 2) {
+                if (k >= 100 && k < 150) during += (double)lr[i] * (double)lr[i];
+                if (k >= 160 && k < 170) after[0] += (double)lr[i] * (double)lr[i];
+                if (k >= 220 && k < 230) after[1] += (double)lr[i] * (double)lr[i];
+            }
+        }
+        g = 10.0 * log10(after[0] / after[1]);
+        say("  a room: with it noise is %.1f dB louder; it falls by %.1f dB in 0.6 s, %.1f expected", 10.0 * log10(during / before), g, 60.0 * 0.6 / (double)decay);
+        CHECK(10.0 * log10(during / before) > 1.5 && 10.0 * log10(during / before) < 4.5);
+        CHECK(g > 24 && g < 38);
+        CHECK(mg_fx_rings(&s) > MG_AUDIO_RATE);
+        t = mg_time_monotonic_ns();
+        for (k = 0; k < 1000; k++) mg_fx_run(&s, lr, MG_AUDIO_CHUNK);
+        say("  its own cost: %.1f ms for ten seconds of sound", (double)(mg_time_monotonic_ns() - t) / 1e6);
+        mg_fx_clear(&s);
+        CHECK(!s.echo);
+    }
+    /* In the mixer. */
+    fx = none;
+    fx.loud_db = 6.0206f;
+    CHECK(mg_audio_session_fx(5, &fx));
+    CHECK(mg_audio_capture(5, true));
+    heard = fx_session(5, &captured);
+    say("  a tenth of full scale, twice as loud by its session's effect: heard at %.3f, listened to at %.3f", (double)heard, (double)captured);
+    CHECK(heard > 0.198f && heard < 0.202f && captured > 0.198f && captured < 0.202f);
+    heard = fx_session(6, NULL);
+    CHECK(heard > 0.099f && heard < 0.101f);
+    CHECK(mg_audio_session_fx(5, NULL));
+    heard = fx_session(5, &captured);
+    CHECK(heard > 0.099f && heard < 0.101f && captured > 0.099f && captured < 0.101f);
+    CHECK(mg_audio_capture(5, false));
+    CHECK(!mg_audio_captured(5, lr, 100));
+    CHECK(mg_audio_session_fx(0, &fx));                 /* (all that is heard) */
+    heard = fx_session(6, NULL);
+    CHECK(heard > 0.198f && heard < 0.202f);
+    CHECK(mg_audio_session_fx(0, NULL));
+}
+
 /*
  * Whether the app is heard (mg_audio_heard_within): the mixer says of each chunk whether a sample of it is not zero in the
  * output's 16 bits. A voice that plays silence is not heard, one that plays a tone is, and no more a moment after its last
@@ -15413,6 +15591,18 @@ static void test_stack_region_guest(mg_lib *lib)
         CHECK(size2 < 640 * kb && size2 >= (size_t)mg_pthread_stack_cap() * kb && size2 <= ((size_t)mg_pthread_stack_cap() + 64) * kb);
         CHECK(mg_pthread_stack_cap_said(capped, sizeof(capped)) > 0 && strstr(capped, "libt_basic.so") != NULL);
     }
+    /* With many threads alive less yet for ART's (stack_of_many), and native code's as before: room for a frame of 300 KB. "Many" is one here. */
+    if (mg_pthread_stack_cap() == 384 && sizeof(void *) == 4) {
+        const u32 many = mg_pthread_many();
+        const i32 alive = mg_gthreads_alive();
+        CHECK_INT((int)many, 128);
+        CHECK(alive >= 1);
+        mg_pthread_set_many(1);
+        CHECK_INT(threads(4, 0, 384 * kb, 0, host_stack_seen, NULL, NULL), 0);
+        CHECK_INT(FN(lib, int (*)(int), "t_big_frame")(10), 56);
+        mg_pthread_set_many(many);
+        CHECK(mg_gthreads_alive() <= alive);   /* (one of a test before may have ended meanwhile) */
+    }
     CHECK(size3 >= 320 * kb && size3 < 640 * kb);
     CHECK_INT(FN(lib, int (*)(int, int), "t_stack_churn")(20, 64), 20 * 16 + 64);
     CHECK(stack_region_settled(before.stacks));
@@ -15774,18 +15964,32 @@ static void test_library(mg_lib *lib, const char *what, const char *scratch)
         say("  a hundred signals to a thread whose alternate stack lies below its own: %s", r == 1 ? "no place for one found" : r ? "FAILED" : "handled there");
         CHECK(r == 0 || r == 1);
     }
+    /* And one handled inside a system call the library makes itself on a small stack, its handler stopped by another. */
+    {
+        const long r = FN(lib, long (*)(int), "t_signal_in_call")(60);
+        say("  sixty signals handled inside a system call made on a small stack, each handler stopped by another: %s (%ld)",
+            r == 0 ? "handled on an alternate stack below the thread's own" : r == 1 ? "handled on an alternate stack" : r == 2 ? "not here" : "FAILED", r);
+        CHECK(r >= 0 && r <= 2);
+    }
     /* A thread on a stack of 2 KB, a goroutine's, sent SIGURG by four threads at once: nothing is written below it (its alternate
        stack takes the handler, and all of an interruption). Not looked at where an interruption is a signal of the host's own, whose
        frame the kernel lays below the thread's stack pointer: some kilobytes, and one at a time (host/mg_host_posix.c). */
+    /* And the same thread blocking the signal and letting it through by system calls it makes there: whoever stops it for a signal finds one
+       that it is to take. */
     {
-        const long r = FN(lib, long (*)(int, int), "t_small_stack")(4, 3000);
-        say("  12000 signals to a thread on a stack of 2 KB: its handler ran %ld times, %ld bytes written outside that stack, as far as %ld below it", FN(lib, long (*)(int), "t_small_stack_seen")(0), r,
-            FN(lib, long (*)(int), "t_small_stack_seen")(1));
+        int calls;
+        for (calls = 0; calls < 2; calls++) {
+        const u32 late = mg_signals_late();
+        const long r = FN(lib, long (*)(int, int), calls ? "t_small_stack_calls" : "t_small_stack")(4, 3000);
+        say("  12000 signals to a thread on a stack of 2 KB%s: its handler ran %ld times, %ld bytes written outside that stack, as far as %ld below it; stopped for a signal it had taken or blocked by then %u times",
+            calls ? ", which blocks them and lets them through there" : "", FN(lib, long (*)(int), "t_small_stack_seen")(0), r, FN(lib, long (*)(int), "t_small_stack_seen")(1), (unsigned)(mg_signals_late() - late));
 #if MG_HOST_WINDOWS
         CHECK_INT(r, 0);
+        CHECK_INT(mg_signals_late() - late, 0);
 #else
         CHECK(r >= 0 && FN(lib, long (*)(int), "t_small_stack_seen")(1) < 32768);
 #endif
+        }
     }
     {
         char report[640];
@@ -16145,8 +16349,8 @@ static void test_library(mg_lib *lib, const char *what, const char *scratch)
     mg_jni_init();
     CHECK_INT(FN(lib, int (*)(void *const *, void *const *), "t_jni_table_in_maps")((void *const *)mg_jni_env(), (void *const *)mg_jni_vm()), 0);
 #if MG_ARCH_X86_64
-    /* System calls of the library's own (x86/mg_patch_x86.c): six of its seven led out to the core, the seventh left. */
-    CHECK_INT(st.svc_sites, 6);
+    /* System calls of the library's own (x86/mg_patch_x86.c): seven of its eight led out to the core, the eighth left. */
+    CHECK_INT(st.svc_sites, 7);
     CHECK_INT(FN(lib, int (*)(void), "t_raw_syscall")(), 0);
     /* Accesses of the thread pointer's segment through a register, Go's and C's initial-exec ones (x86/mg_patch_x86.c):
        nineteen led out to pieces of island, t_fs_left's left; on this thread and a new one, registers and flags kept, a
@@ -17263,6 +17467,28 @@ static void test_pristine_sites(void)
     }
     /* A count alone, with no room given. */
     CHECK_INT(mg_patch_pristine_sites(&anywhere, (const u8 *)code, sizeof(thumb) + sizeof(arm), NULL, 0), MG_COUNT(want));
+    /* mg_patch_count_tp_reads across every 16-byte NEON alignment offset (Thumb TP, ARM TP, ARM svc 0, decoys). */
+    {
+        u8 buf[64];
+        size_t off;
+        for (off = 0; off <= 14; off += 2) {
+            /* Thumb TP read (EE1D 0F70) at every even offset, including across the 16-byte boundary at off=14. */
+            memset(buf, 0x11, sizeof(buf));
+            mg_wr16(buf + off, 0xEE1Du);
+            mg_wr16(buf + off + 2, 0x0F70u);
+            CHECK_INT(mg_patch_count_tp_reads(buf, sizeof(buf)), 1);
+            /* Decoy EE1D followed by non-TP halfword must not match. */
+            mg_wr16(buf + off + 2, 0x0F10u);
+            CHECK_INT(mg_patch_count_tp_reads(buf, sizeof(buf)), 0);
+        }
+        for (off = 0; off <= 12; off += 4) {
+            /* ARM TP read (EE1D 2F70) and ARM svc 0 (EF000000, counted as 2) at every 4-byte offset. */
+            memset(buf, 0x11, sizeof(buf));
+            mg_wr32(buf + off, 0xEE1D2F70u);
+            mg_wr32(buf + off + 16, 0xEF000000u);
+            CHECK_INT(mg_patch_count_tp_reads(buf, sizeof(buf)), 3);
+        }
+    }
 }
 
 /*
@@ -22970,6 +23196,7 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     GROUP("audio_callback_stack", test_audio_callback_stack());
     GROUP("audio_queue_max", test_audio_queue_max());
     GROUP("audio_limit", test_audio_limit());
+    GROUP("audio_effects", test_audio_effects());
     GROUP("audio_heard", test_audio_heard());
     GROUP("audio_continuity", test_audio_continuity());
     GROUP("audio_speed", test_audio_speed());

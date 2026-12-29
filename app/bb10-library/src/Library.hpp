@@ -10,7 +10,9 @@
 #define MEGLER_BB10_LIBRARY_HPP
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
+#include <QPair>
 #include <QProcess>
 #include <QMap>
 #include <QStringList>
@@ -25,6 +27,7 @@ class QNetworkReply;
 class Library : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList apps READ apps NOTIFY appsChanged)
+    Q_PROPERTY(int appsRevision READ appsRevision NOTIFY appsChanged)
     Q_PROPERTY(QString status READ status NOTIFY statusChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
     Q_PROPERTY(bool otaRuns READ otaRuns NOTIFY statusChanged)
@@ -36,6 +39,7 @@ public:
     explicit Library(QObject *parent = 0);
 
     QVariantList apps() const { return m_apps; }
+    int appsRevision() const { return m_appsRevision; }     /* another number whenever anything of them is other */
     /* What the library is doing; and while it does nothing else, whose code is being compiled (Compile.cpp). */
     QString status() const { return !m_status.isEmpty() ? m_status : otaRuns() ? m_otaState : compileStatus(); }
     bool busy() const { return m_proc != 0 || otaRuns(); }
@@ -153,6 +157,7 @@ private slots:
     void onInvokedWith(const bb::system::InvokeRequest &request);
     void onUninstallAnswered(bb::system::SystemUiResult::Type result);
     void onReleases(int code, QProcess::ExitStatus status);
+    void onOtaSays();
     void onOtaProgress();
     void onOtaDownloaded(int code, QProcess::ExitStatus status);
     void onFreeLooked();
@@ -161,6 +166,7 @@ private slots:
     void onSettleLate();
     void onChildCardDone(const bb::system::CardDoneMessage &message);
     void compileNext();
+    void onRestart();
     void compileAgain();
     void compileLeave();
     void onFront();
@@ -181,12 +187,16 @@ private:
     QString stepText(const QString &line) const;
 
     QVariantList m_apps;
+    int m_appsRevision;
+    QHash<QString, QPair<QString, QVariantMap> > m_described;      /* what each APK was read to be, and of which file that is */
     QString m_status, m_language, m_out, m_error, m_lastDone;
     QList<Step> m_queue;
     Step m_current;
     QProcess *m_proc;
     QVariantMap m_strings, m_english;
     QStringList m_launchAfterHome, m_openAfterInbox;
+    /* Apps found gone from the home screen as they were opened, and put there again: once each while the library runs. */
+    QStringList m_homeAgain;
     /* Apps an app handed over to install (from-apps/), on their way to the home screen: package -> the name it gave. */
     QMap<QString, QString> m_appInstalls;
     bool m_homeAll, m_updateAll, m_otaAtStart;
@@ -194,16 +204,32 @@ private:
     QProcess *m_otaProc;
     class QTimer *m_otaTimer;
     void otaFailed(const QString &why);
+    QString m_putFrom;                               /* an update's files that are to be put in place */
+    QString m_restarts;                              /* the app that is to be opened again once it has ended */
+    int m_restartsTurns;
+    class QTimer *m_restartTimer;
+    bool putInPlaceLeft();
+    void putInPlace();
+    void readForm();
+    QString m_form;                                  /* of the library that runs, as its package says it (library.form) */
+    bool m_otaNotInPlace;                            /* its files could not be put in this one's place: the package, the next time */
     QString m_otaState, m_otaUrl, m_otaVersion, m_otaDigest, m_otaFile;
     bool m_otaStopped;
     qint64 m_otaSize;
+    /* Its download in part (app/bb10/update.h): what the player said, how much has come of how much, and how much of the new package is put together (-1: none of it). */
+    QByteArray m_otaRead;
+    QStringList m_otaSaid, m_otaRoom;
+    qint64 m_otaCame, m_otaToCome;
+    int m_otaPut;
     void googlePlayTick();
     void keepAwake(bool on);
     void nothingOfOurs();
     void readFlags();
     /* Update All by itself at the first start of a new Megler (LibraryMore.cpp), and whether one is under way. */
     void afterUpdateStart();
-    bool m_afterUpdate;
+    void afterUpdateSame(const QString &said);
+    bool m_afterUpdate, m_afterUpdateOff;            /* it runs; it was put off, the battery being low */
+    QStringList m_afterUpdateApps;                   /* those that the step home-same looks at */
     bb::system::InvokeManager *m_invoke;
     /* An app's cache cleared by its own BAR, and Free Up Space's removal under way (FreeSpace.cpp). */
     void settle(const QString &package);
@@ -218,15 +244,25 @@ private:
     qint64 m_settleHad, m_freed;
     int m_freeFailed;
     bool m_freeing;
-    /* The apps' code compiled ahead of time (Compile.cpp): those that wait, the one under way, those left for a while. */
+    /* The apps' code compiled ahead of time (Compile.cpp): those that wait, those under way, two at the most, those left for a while. */
     void compileMissing();
     void installedFor(const QString &package);
     QString compileStatus() const;
     QString codeOf(const QString &package) const;
-    QProcess *m_compileProc;
+    enum { COMPILES = 2 };
+    struct Compile {
+        QProcess *process;                           /* 0: none under way */
+        QString package, folder;
+        int percent;
+        qint64 needs;                                /* of the phone's memory, at the most */
+        QElapsedTimer since;
+    } m_compiles[COMPILES];
+    int compilesNow() const;
+    int compileOf(const QObject *process) const;
+    bool compiling(const QString &package) const;
+    bool roomForAnother(const QString &package) const;
+    void readCompile(int which);
     QStringList m_toCompile, m_notCompiled;
-    QString m_compiling;
-    int m_compilePercent;
     bool m_compileReady;
     class QTimer *m_compileTimer;
     /* While an app is in front of its user nothing is compiled, but for the app that this one asked to have installed: which app each was asked for by. */

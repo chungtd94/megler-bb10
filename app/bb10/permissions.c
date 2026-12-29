@@ -58,23 +58,22 @@ static bool megler_decides(const char *g)
     return false;
 }
 
-/* A string of Megler's, out of strings/<language>.json in the shared folder; `fallback` where it has none. */
-static void text_of(const char *key, const char *fallback, char *out, size_t cap)
+/* A string of a file of Megler's strings (strings/ in the shared folder); false where it has none of the key. */
+static bool text_in(const char *file, const char *key, char *out, size_t cap)
 {
-    char lang[16] = "en", path[300], pat[160], *buf = NULL;
+    char path[300], pat[160], *buf;
     const char *p;
+    bool found = false;
     FILE *f;
     long n;
-    if (player_setting(NULL, "language", lang, sizeof(lang)) == NULL || !strcmp(lang, "phone")) snprintf(lang, sizeof(lang), "%s", player_language());
-    snprintf(out, cap, "%s", fallback);
-    snprintf(path, sizeof(path), SHARED_DIR "/strings/%s.json", lang);
+    snprintf(path, sizeof(path), SHARED_DIR "/strings/%s.json", file);
     f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) return false;
     fseek(f, 0, SEEK_END);
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
     buf = (char *)malloc((size_t)n + 1);
-    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return; }
+    if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(buf); return false; }
     fclose(f);
     buf[n] = 0;
     snprintf(pat, sizeof(pat), "\"%s\":", key);
@@ -88,9 +87,20 @@ static void text_of(const char *key, const char *fallback, char *out, size_t cap
                 else out[o++] = *p;
             }
             out[o] = 0;
+            found = true;
         }
     }
     free(buf);
+    return found;
+}
+
+/* A string of Megler's in its language, this port's own (bb10.<language>.json) or what it has of Windows 10 Mobile's; `fallback` where there is none. */
+void player_text(const char *key, const char *fallback, char *out, size_t cap)
+{
+    char lang[16] = "en", own[32];
+    if (player_setting(NULL, "language", lang, sizeof(lang)) == NULL || !strcmp(lang, "phone")) snprintf(lang, sizeof(lang), "%s", player_language());
+    snprintf(own, sizeof(own), "bb10.%s", lang);
+    if (!text_in(own, key, out, cap) && !text_in(lang, key, out, cap)) snprintf(out, cap, "%s", fallback);
 }
 
 static void replace_app(char *s, size_t cap, const char *app)
@@ -121,10 +131,10 @@ static void adb_apply(void)
     snprintf(text, sizeof(text), "%s", g_adb_text);
     pthread_mutex_unlock(&g_lock);
     if (!text[0] || g_adb_dialog || g_dialog) return;
-    text_of("adb.title", "Allow USB debugging?", title, sizeof(title));
-    text_of("adb.deny", "Don't allow", no, sizeof(no));
-    text_of("adb.once", "Allow once", once, sizeof(once));
-    text_of("adb.always", "Always allow", always, sizeof(always));
+    player_text("adb.title", "Allow USB debugging?", title, sizeof(title));
+    player_text("adb.deny", "Don't allow", no, sizeof(no));
+    player_text("adb.once", "Allow once", once, sizeof(once));
+    player_text("adb.always", "Always allow", always, sizeof(always));
     dialog_request_events(0);
     if (dialog_create_alert(&g_adb_dialog) != BPS_SUCCESS) {
         pthread_mutex_lock(&g_lock);
@@ -156,10 +166,10 @@ void player_permissions_apply(void)
     if (g_adb_dialog) return;
     if (!group[0] || g_dialog) return;
     snprintf(key, sizeof(key), "permission.%s.question", group);
-    text_of(key, "Allow {app} to have this?", question, sizeof(question));
+    player_text(key, "Allow {app} to have this?", question, sizeof(question));
     replace_app(question, sizeof(question), g_label);
-    text_of("permissions.allow", "Allow", allow, sizeof(allow));
-    text_of("permissions.ask.deny", "Don't allow", deny, sizeof(deny));
+    player_text("permissions.allow", "Allow", allow, sizeof(allow));
+    player_text("permissions.ask.deny", "Don't allow", deny, sizeof(deny));
     dialog_request_events(0);
     if (dialog_create_alert(&g_dialog) != BPS_SUCCESS) {
         pthread_mutex_lock(&g_lock);
@@ -308,10 +318,10 @@ static int MEGLER_CB s_adb_key(void *user, const char *fingerprint, const char *
     struct timespec until;
     int answer;
     (void)user;
-    text_of("adb.fingerprint", "The computer's RSA key fingerprint is:\n{fingerprint}", text, sizeof(text));
+    player_text("adb.fingerprint", "The computer's RSA key fingerprint is:\n{fingerprint}", text, sizeof(text));
     replace_word(text, sizeof(text), "{fingerprint}", fingerprint ? fingerprint : "?");
     if (comment && comment[0]) {
-        text_of("adb.name", "It calls itself {name}.", line, sizeof(line));
+        player_text("adb.name", "It calls itself {name}.", line, sizeof(line));
         replace_word(line, sizeof(line), "{name}", comment);
         snprintf(text + strlen(text), sizeof(text) - strlen(text), "\n\n%s", line);
     }

@@ -98,18 +98,30 @@ else
 	NO_GOOGLE=1
 fi
 echo "$VERSION.$BUILD" > "$STAGE/version.txt"
+# (What the library itself is, its program, its pages, its script: an update that leaves it as it was goes on in the one that runs, LibraryMore.cpp, putInPlace.)
+find $SRC/src $SRC/assets $SRC/megler-lib.sh -type f | LC_ALL=C sort | xargs sha256sum | tr -d '\\*' | sha256sum | cut -c1-32 > "$STAGE/library.form"
 sed "s/@VERSION@/$VERSION/; s/@BUILD@/$BUILD/" $SRC/bar-descriptor.xml > "$STAGE/bar-descriptor.xml"
 [ "${NO_SETTINGS:-0}" = 1 ] && sed -i '/platform-apps/d' "$STAGE/bar-descriptor.xml"
 [ "${NO_GOOGLE:-0}" = 1 ] && sed -i '/path="google"/d' "$STAGE/bar-descriptor.xml"
 if [ "${MEGLER_BB10_NO_ROOT:-0}" = 1 ] || [ ! -f build/android-root.tar ]; then
 	[ -f build/android-root.tar ] || echo "(no build/android-root.tar: the BAR goes without the Android root -- tools/bb10-android-root.sh makes it)"
-	sed -i '/android-root/d' "$STAGE/bar-descriptor.xml"
+	sed -i '/android-root\|android-large/d' "$STAGE/bar-descriptor.xml"
 else
-	cp build/android-root.tar "$STAGE/android-root.tar"
+	# (Its large files as files, the others in a tar.)
+	python tools/bb10-root-split.py build/android-root.tar "$STAGE" || exit 1
 	# Its stamp: what the app compares with the shared folder's to know whether to unpack it again.
 	(md5sum build/android-root.tar 2>/dev/null || certutil -hashfile build/android-root.tar MD5) | grep -o -E '^[0-9a-f]{32}|[0-9a-f]{32}' | sed -n 1p > "$STAGE/android-root.stamp"
 fi
+# The map of the blocks its files are of, by which the next Megler is downloaded in part (app/bb10/blocks.h): of the files as they are now, and a file of the package itself.
+MAPPED=1
+bash tools/bar-blocks.sh map "$STAGE" "$STAGE/blocks.map" || {
+	echo "(the BAR goes without blocks.map: whoever has it installed downloads the next one whole)"
+	MAPPED=0
+	sed -i '/blocks.map/d' "$STAGE/bar-descriptor.xml"
+}
 BAR="Megler_${VERSION}.${BUILD}_BB10.bar"
 (cd "$STAGE" && "$QNX_HOST/usr/bin/blackberry-nativepackager.bat" -package "../$BAR" -devMode bar-descriptor.xml) | grep -v "^$" || true
 [ -f "$OUT/$BAR" ] || { echo "no BAR made" >&2; exit 1; }
+# (The packager packs each file as one: written anew by those blocks.)
+if [ $MAPPED = 1 ]; then bash tools/bar-blocks.sh pack "$OUT/$BAR" "$OUT/$BAR.blocks" && mv "$OUT/$BAR.blocks" "$OUT/$BAR" || { echo "the BAR could not be packed by blocks" >&2; exit 1; }; fi
 echo "BAR_OK $OUT/$BAR $(du -k "$OUT/$BAR" | cut -f1) KB"

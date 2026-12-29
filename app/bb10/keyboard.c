@@ -156,11 +156,27 @@ megler_keyboard_host player_keyboard_host(void)
 
 /* ------------------------------------------------------------------------------------------------- the phone's asks */
 
+/*
+ * The phone's own screens, which the framework opens by Windows' names of them (megler.AppRunner: Android's location, notification, screen lock and wallpaper settings; the mail and the messages app), as BlackBerry
+ * 10 has them: a page of its Settings by settings://<page>, the letters and messages all in the Hub.
+ */
+static const char *phone_screen(const char *uri)
+{
+    static const char *const k[][2] = {
+        { "ms-settings:privacy-location", "settings://location" }, { "ms-settings:notifications", "settings://notification" }, { "ms-settings:signinoptions", "settings://password" },
+        { "ms-settings:personalization", "settings://display" }, { "ms-settings:speech", "settings://language" }, { "ms-settings:", "settings://" },
+        { "mailto:", "pim:application/vnd.blackberry.hub" }, { "sms:", "pim:application/vnd.blackberry.hub" },
+    };
+    size_t i;
+    for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (!strcmp(uri, k[i][0])) return k[i][1];
+    return strncmp(uri, "ms-settings:", 12) ? uri : "settings://";
+}
+
 static void MEGLER_CB s_open_url(void *user, const char *uri)
 {
     (void)user;
     pthread_mutex_lock(&g_lock);
-    snprintf(g_url, sizeof(g_url), "%s", uri ? uri : "");
+    snprintf(g_url, sizeof(g_url), "%s", uri ? phone_screen(uri) : "");
     pthread_mutex_unlock(&g_lock);
     player_wake();
 }
@@ -195,6 +211,15 @@ static bool MEGLER_CB s_launch(void *user, const char *package, const char *acti
 #define SHARED_DIR "/accounts/1000/shared/misc/megler"
 #endif
 #define FROM_APPS SHARED_DIR "/from-apps"
+
+static int g_handing;                        /* installs on their way to the library: being copied, or the library being asked. Under g_lock */
+
+static void handing(int by)
+{
+    pthread_mutex_lock(&g_lock);
+    g_handing += by;
+    pthread_mutex_unlock(&g_lock);
+}
 
 typedef struct install_job {
     char from[700], name[200], to[900];
@@ -329,10 +354,12 @@ static void *install_main(void *arg)
         }
         player_log("install: %s handed to Megler as %s%s", j->name, j->to, j->moved ? " (moved)" : "");
         pthread_mutex_lock(&g_lock);
+        if (!g_install[0]) g_handing++;      /* (until the library is asked: player_keyboard_apply) */
         snprintf(g_install, sizeof(g_install), "%s", j->to);
         pthread_mutex_unlock(&g_lock);
         player_wake();
     }
+    handing(-1);
     free(j);
     return NULL;
 }
@@ -352,7 +379,9 @@ static bool MEGLER_CB s_install_apk(void *user, const char *host_path, const cha
     pthread_t t;
     (void)user;
     if (!j) return false;
+    handing(1);
     if (pthread_create(&t, NULL, install_main, j) != 0) {
+        handing(-1);
         free(j);
         return false;
     }
@@ -378,9 +407,28 @@ static bool MEGLER_CB s_install_folder(void *user, const char *host_path, const 
         return false;
     }
     j->moved = true;
+    handing(1);
     if (pthread_create(&t, NULL, install_main, j) == 0) pthread_detach(t);
     else install_main(j);
     return true;
+}
+
+/*
+ * The app ends: not before an APK that it handed over last is with the library, a minute at most. Bilibili's updater asks for its install and ends its process two milliseconds later
+ * (megler-w10m issue #166); on Android the installer is another process, which reads the APK itself. The library is asked on the main loop, so this is not for the main loop's thread.
+ */
+void player_installs_settle(void)
+{
+    int i, left = 0;
+    for (i = 0; i < 1200; i++) {
+        pthread_mutex_lock(&g_lock);
+        left = g_handing;
+        pthread_mutex_unlock(&g_lock);
+        if (left <= 0) break;
+        if (!i) player_log("install: the app ends, %d of its installs on their way to Megler: waited for", left);
+        usleep(50000);
+    }
+    if (left > 0) player_log("install: not handed over in a minute");
 }
 
 /*
@@ -459,16 +507,41 @@ static void invoke_library_install(const char *path)
     navigator_invoke_invocation_destroy(inv);
 }
 
-/* The library opened on its page Free Up Space, for Android's Settings' Storage ("Free up space"). */
-static void invoke_library_storage(void)
+/* The library opened on its page Free Up Space, for Android's Settings' Storage ("Free up space"); or, by the same target, asked to open the app of `restart` once it has ended (Library::onInvokedWith). */
+static void invoke_library_storage(const char *restart)
 {
     navigator_invoke_invocation_t *inv = NULL;
+    char data[300];
     if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS) return;
     navigator_invoke_invocation_set_target(inv, "megler.library.storage");
     navigator_invoke_invocation_set_action(inv, "bb.action.OPEN");
     navigator_invoke_invocation_set_type(inv, "application/x-megler-storage");
-    player_log("open: Megler's Free Up Space (%s)", navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "invoked" : "not invoked");
+    if (restart) {
+        snprintf(data, sizeof(data), "restart %s", restart);
+        navigator_invoke_invocation_set_data(inv, data, (int)strlen(data));
+    }
+    player_log(restart ? "start again: Megler asked to open the app once it has ended (%s)" : "open: Megler's Free Up Space (%s)", navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "invoked" : "not invoked");
     navigator_invoke_invocation_destroy(inv);
+}
+
+/*
+ * The app that is ending is to be opened again (player.c, start_again): asked by the main loop, whose BPS is, and waited for, from the thread the app ends on. An app of BlackBerry 10 cannot do that itself: what it starts is
+ * ended with it, and so is a program that takes its process' place.
+ */
+static char g_restart[256];                /* under g_lock */
+static volatile int g_restarted;
+void player_start_again(const char *package)
+{
+    int i;
+    pthread_mutex_lock(&g_lock);
+    snprintf(g_restart, sizeof(g_restart), "%s", package);
+    pthread_mutex_unlock(&g_lock);
+    if (pthread_equal(pthread_self(), player_main_loop())) {
+        player_keyboard_apply();
+        return;
+    }
+    player_wake();
+    for (i = 0; i < 150 && !g_restarted; i++) usleep(20000);
 }
 
 static void invoke_megler_app(const char *package)
@@ -489,7 +562,7 @@ static void invoke_megler_app(const char *package)
 void player_keyboard_apply(void)
 {
     int want, vibrate, how;
-    char url[2048], launch[512], install[700];
+    char url[2048], launch[512], install[700], restart[256];
     pthread_mutex_lock(&g_lock);
     want = g_want;
     g_want = 0;
@@ -502,6 +575,8 @@ void player_keyboard_apply(void)
     g_launch[0] = 0;
     snprintf(install, sizeof(install), "%s", g_install);
     g_install[0] = 0;
+    snprintf(restart, sizeof(restart), "%s", g_restart);
+    g_restart[0] = 0;
     pthread_mutex_unlock(&g_lock);
     if (want == 1) {
         virtualkeyboard_change_options(g_layout, g_enter);
@@ -511,14 +586,21 @@ void player_keyboard_apply(void)
         virtualkeyboard_hide();
     }
     if (!strcmp(url, "megler:storage")) {
-        invoke_library_storage();
+        invoke_library_storage(NULL);
     } else if (url[0]) {
         char *err = NULL;
         player_log("open: %s (%s)", url, navigator_invoke(url, &err) == BPS_SUCCESS ? "the phone opens it" : err ? err : "refused");
         bps_free(err);
     }
     if (launch[0]) invoke_megler_app(launch);
-    if (install[0]) invoke_library_install(install);
+    if (restart[0]) {
+        invoke_library_storage(restart);
+        g_restarted = 1;
+    }
+    if (install[0]) {
+        invoke_library_install(install);
+        handing(-1);
+    }
     vibrate_apply(vibrate, how);
 }
 

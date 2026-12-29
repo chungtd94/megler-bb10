@@ -63,19 +63,24 @@ static void forgottenRemoved()
 }
 
 Library::Library(QObject *parent)
-    : QObject(parent), m_proc(0), m_homeAll(false), m_updateAll(false), m_otaAtStart(false), m_net(0), m_otaProc(0), m_otaTimer(0), m_otaSize(0),
-      m_invoke(new bb::system::InvokeManager(this)), m_settleTimer(0), m_settleHad(0), m_freed(0), m_freeFailed(0), m_freeing(false),
-      m_compileProc(0), m_compilePercent(-1)
+    : QObject(parent), m_proc(0), m_homeAll(false), m_updateAll(false), m_otaAtStart(false), m_net(0), m_otaProc(0), m_otaTimer(0), m_otaSize(0), m_otaCame(0), m_otaToCome(0), m_otaPut(-1),
+      m_invoke(new bb::system::InvokeManager(this)), m_settleTimer(0), m_settleHad(0), m_freed(0), m_freeFailed(0), m_freeing(false)
 {
-    m_afterUpdate = false;
+    for (int i = 0; i < COMPILES; i++) m_compiles[i].process = 0;
+    m_afterUpdate = m_afterUpdateOff = false;
     m_compileReady = false;
     m_compileTimer = new QTimer(this);
     connect(m_compileTimer, SIGNAL(timeout()), this, SLOT(compileAgain()));
+    m_appsRevision = 0;
+    m_restartTimer = new QTimer(this);
+    m_restartsTurns = 0;
+    connect(m_restartTimer, SIGNAL(timeout()), this, SLOT(onRestart()));
     m_compileWait = new QTimer(this);
     m_compileWait->setSingleShot(true);
     connect(m_compileWait, SIGNAL(timeout()), this, SLOT(compileNext()));
     m_front = false;
     m_otaStopped = false;
+    m_otaNotInPlace = false;
     m_frontFor.start();
     m_compileRests = false;
     connect(QCoreApplication::instance(), SIGNAL(fullscreen()), this, SLOT(onFront()));
@@ -90,19 +95,25 @@ Library::Library(QObject *parent)
     log(QString("library: Megler %1 started").arg(version()));
     loadStrings();
     reload();
-    /* The Android root out of this package where the shared folder's is not this one's, then whatever waits in inbox/. */
-    queue("android-root", "-");
-    queue("bundled", "-");
-    queue("inbox", "-");
+    readForm();
+    /* The Android root out of this package where the shared folder's is not this one's, then whatever waits in inbox/. Before all else what an update left half done. */
+    if (putInPlaceLeft()) {
+        queue("put-in-place", m_putFrom);
+    } else {
+        queue("android-root", "-");
+        queue("bundled", "-");
+        queue("inbox", "-");
+    }
     readFlags();
     /* Megler's strings where the players read their words (permissions.c). */
     QDir().mkpath(shared("strings"));
     foreach (const QString &f, QDir(appDir() + "/assets/strings").entryList(QStringList() << "*.json", QDir::Files)) {
-        QString to = shared("strings/" + f);
-        if (QFileInfo(to).size() != QFileInfo(appDir() + "/assets/strings/" + f).size()) {
-            QFile::remove(to);
-            QFile::copy(appDir() + "/assets/strings/" + f, to);
-        }
+        QFile from(appDir() + "/assets/strings/" + f), to(shared("strings/" + f));
+        if (from.open(QIODevice::ReadOnly) && to.open(QIODevice::ReadOnly) && from.readAll() == to.readAll()) continue;
+        to.close();
+        to.remove();
+        from.close();
+        from.copy(to.fileName());
     }
     /* Updates asked of GitHub at the start unless Megler's settings say only when asked (as W10M's, hourly at most). */
     m_otaAtStart = setting("megler.ota") != "asked";
@@ -225,7 +236,11 @@ void Library::reload()
     foreach (const QString &file, files) {
         QString pkg = file.left(file.length() - 4);
         QVariantMap a;
-        QVariantMap r = json.load(shared("library/" + pkg + ".json")).toMap();
+        /* (Read again where the file is another: this is called after every step, with the user's finger on the list.) */
+        const QFileInfo told(shared("library/" + pkg + ".json"));
+        const QString stamp = QString("%1 %2").arg(told.lastModified().toMSecsSinceEpoch()).arg(told.size());
+        if (m_described.value(pkg).first != stamp) m_described[pkg] = qMakePair(stamp, json.load(told.filePath()).toMap());
+        const QVariantMap r = m_described.value(pkg).second;
         QFile home(shared("library/" + pkg + ".home"));
         a["package"] = pkg;
         a["label"] = r.value("label", pkg).toString().isEmpty() ? pkg : r.value("label", pkg).toString();
@@ -255,6 +270,7 @@ void Library::reload()
         a["state"] = st;
         list << a;
     }
+    if (list != m_apps) m_appsRevision++;
     m_apps = list;
     emit appsChanged();
 }
@@ -335,10 +351,37 @@ void Library::openUrl(const QString &url)
     }
 }
 
+/*
+ * An app that ended itself to be started again ("restart to apply"): opened once its process is gone, which has a lock on its code's folder for as long as it runs (app/bb10/player.c, code_folder). It cannot do that itself:
+ * BlackBerry 10 ends with an app whatever it has started.
+ */
+void Library::onRestart()
+{
+    struct flock l;
+    const int fd = ::open(shared("aot/" + m_restarts + "/lock").toUtf8().constData(), O_RDWR);
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    const bool runs = fd >= 0 && fcntl(fd, F_GETLK, &l) == 0 && l.l_type != F_UNLCK;
+    if (fd >= 0) ::close(fd);
+    if (runs && ++m_restartsTurns < 50) return;
+    m_restartTimer->stop();
+    if (!runs) open(m_restarts);
+    else log("library: " + m_restarts + " has not ended in a quarter of a minute: not opened again");
+}
+
 void Library::onInvokedWith(const bb::system::InvokeRequest &request)
 {
     /* (Android's Settings, Storage: "Free up space" -- megler:storage, the player's keyboard.c.) */
     if (request.mimeType() == "application/x-megler-storage") {
+        const QString asked = QString::fromUtf8(request.data());
+        if (asked.startsWith("restart ")) {
+            m_restarts = asked.mid(8).trimmed();
+            m_restartsTurns = 0;
+            log("library: asked to open " + m_restarts + " again, which is ending");
+            m_restartTimer->start(300);
+            return;
+        }
         log("library: asked for Free Up Space");
         emit askFreeSpace();
         return;
@@ -448,6 +491,7 @@ void Library::next()
             m_afterUpdate = false;
             setSetting("megler.afterUpdate.done", version());
             log("library: after the update: done");
+            emit appsChanged();
         }
         if (!m_proc && m_compileReady) compileMissing();
         return;
@@ -510,8 +554,8 @@ QString Library::stepText(const QString &line) const
     if (verb == "zip") return t("app.data.installing") + ": " + name.section('/', -1, -1);
     if (verb == "probe") return t("checks.running.probe").section(QChar(0x2026), 0, 0) + QChar(0x2026);
     if (verb == "inbox") return t("library.reading");
-    if (verb == "bundled") return t("library.reading");
-    if (verb == "self-install" || verb == "Megler") return tf("ota.summary.installing", args);
+    if (verb == "bundled" || verb == "home-same") return t("library.reading");
+    if (verb == "self-install" || verb == "put-in-place" || verb == "Megler") return tf("ota.summary.installing", args);
     return rest;
 }
 
@@ -544,10 +588,29 @@ void Library::onFinished(int code, QProcess::ExitStatus status)
     }
     bool ok = status == QProcess::NormalExit && code == 0 && m_error.isEmpty();
     Step s = m_current;
+    /* (An app its user took off the home screen by the phone's own way: made and put there again, and then opened. It said "launch failed" and did nothing: the logs of
+       2026-12-28, Facebook Lite's.) */
+    const bool again = s.what == "launch" && m_error.startsWith("not-home ") && !m_homeAgain.contains(s.arg);
     m_proc->deleteLater();
     m_proc = 0;
     log(QString("library: %1 %2 %3").arg(s.what, s.arg, ok ? "done" : "failed: " + m_error));
     reload();
+    if (again) {
+        m_homeAgain << s.arg;
+        log("library: open " + s.arg + ": the phone has it no more: put on the home screen again");
+        open(s.arg);
+        next();
+        return;
+    }
+    if (s.what == "put-in-place" && ok) putInPlace();
+    if (s.what == "home-same") afterUpdateSame(m_out);
+    if (s.what == "put-in-place" && !ok) {
+        /* (What a start does first is still to be done where it began with this.) */
+        m_otaNotInPlace = true;
+        queue("android-root", "-");
+        queue("bundled", "-");
+        queue("inbox", "-");
+    }
     QString pkg = s.what == "import" ? m_lastDone : s.arg;
     if (s.what == "root-check") emit rootChecked(ok, m_out);
     /* An app's install (from-apps/): taken in, then onto the home screen; what failed told to the app. */

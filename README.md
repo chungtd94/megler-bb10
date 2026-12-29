@@ -5,20 +5,20 @@ Android apps on BlackBerry 10 (QNX 8, ARMv7), by the core of
 BlackBerry process, and the core stands in for the Linux kernel, bionic and the system's services. BlackBerry's own Android
 runtime (4.3) is not used.
 
-**State, 2026-12-28.** The library, now 0.1.0.52, installs APKs, each an app of its own on the home screen. What ran on a
+**State, 2026-12-28.** The library, now 0.1.0.53, installs APKs, each an app of its own on the home screen. What ran on a
 BlackBerry Leap with 10.3.3, with the versions up to 0.1.0.50: Google Play with an account signed in, TikTok Lite at 25 to 30
 frames a second, Reddit, AIDA64, Google's Calculator, Android's Settings, a WebView of Chromium's, sound behind other apps,
 notifications in the Hub, BlackBerry's keyboard, its file picker and camera. On a BlackBerry Classic, by
 [vietsman](https://github.com/vietsman): Open Camera, FX File Explorer, Spotify, TextNow, its keys, Back and trackpad. On a
-BlackBerry Passport 0.1.0.51 installs, and Google Play Store and Spotify start and draw; what ended them there, at a sign-in page and
-at a video, is in 0.1.0.52 no more. The Z10, Z30, Q5 and Q10 have not been tried. What is open is in [docs/PORT-STATUS.md](docs/PORT-STATUS.md).
+BlackBerry Passport Google Play Store works with 0.1.0.52 ([mishoang](https://github.com/mishoang)), and Spotify starts and draws;
+what kept Facebook Lite at its logo there, from its second start on, is mended in 0.1.0.53. The Z10, Z30, Q5 and Q10 have not been tried. What is open is in [docs/PORT-STATUS.md](docs/PORT-STATUS.md).
 
 **It needs a rooted phone**: BlackBerry's signing servers are gone, and a package without their signature is only installed with
 root ([docs/ROOT-LEAP.md](docs/ROOT-LEAP.md) is how the Leap was rooted).
 
 **To install it**: `Megler-BB10-<version>.zip` of the [releases](https://github.com/Computershik73/megler-bb10/releases) has Megler's
 package, scripts for a PC with Windows, and what to do in English and Russian; `Megler-BB10-<version>.bar` is that package by itself, which
-Megler offers to install as its new version from then on. The package has everything it needs, Google Play Store, Google Play services,
+Megler offers to install as its new version from then on (from 0.1.0.53 on it downloads only what changed of it). The package has everything it needs, Google Play Store, Google Play services,
 microG and Android's Settings included.
 What goes wrong belongs in the [issues](https://github.com/Computershik73/megler-bb10/issues), with the logs that `3-logs.cmd` makes.
 

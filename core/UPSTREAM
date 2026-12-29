@@ -1,14 +1,13 @@
 core/ is Megler's shared core, taken whole from the megler-w10m repository, branch
-bb10-1226, commit f01baa79f (2026-12-28): the candidate of Megler for Windows 10 Mobile
-0.1.0.1033 as of that afternoon, merged with this port's own. With it came tools/build-tests.sh,
+bb10-1226, commit 4cdcdd56e (2026-12-29): what Megler for Windows 10 Mobile is to have after
+0.1.0.1034 (its branch after-1031, 77ad24f96), merged with this port's own. With it came tools/build-tests.sh,
 tools/build-framework.sh, tools/build-libcore-overlay.sh, tools/build-test-app.sh,
-tools/build-guest.sh, tools/framework-access.py, tools/framework-sources.py,
+tools/build-guest.sh, tools/build-pdfium.sh with tools/pdfium, tools/framework-access.py, tools/framework-sources.py,
 tools/framework-stub-bits.py, tools/framework-supertypes.py and
 tools/libcore-overlay-check.py.
 
 Since 2026-12-19 the BlackBerry 10 / QNX port lives in that core itself, and every
-core commit of this repository up to 87ddf92 is in f01baa79f, but f731c2f (blurred
-layers drawn again in part), which came from W10M's next version. Those after it (git
+core commit of this repository up to b22efef is in it. Those after it (git
 log -- core) are to be brought there. Only core/tests/app/sound (the BB10 sound test app)
 is this repository's own.
 

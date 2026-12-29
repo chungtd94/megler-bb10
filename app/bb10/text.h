@@ -45,9 +45,10 @@ typedef struct shaped {
     int unit;                                    /* the first code unit of the cluster it draws */
     float advance, dx, dy;                       /* in the em's units; dy up */
 } shaped;
-/* The runs of one direction, in the order they stand from left to right: the text's `start` and `len`, and whether it runs right to left. */
+/* The runs of one direction, in the order they stand from left to right: the text's `start` and `len`, and whether it runs right to left. `leftward`: the text is
+ * part of a line that goes from right to left (MEGLER_GFX_TEXT_RTL), which says where its spaces and marks stand. */
 typedef struct direction_run { int start, len; bool rtl; } direction_run;
-int shape_directions(const uint16_t *text, int count, direction_run *out, int cap);
+int shape_directions(const uint16_t *text, int count, bool leftward, direction_run *out, int cap);
 /* A run of one face, direction and writing, shaped: its glyphs from left to right, at most `cap`; -1 where the phone has no HarfBuzz. */
 int shape_run(face *f, const uint16_t *text, int count, int start, int len, bool rtl, shaped *out, int cap);
 #endif

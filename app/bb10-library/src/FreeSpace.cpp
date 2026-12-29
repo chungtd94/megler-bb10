@@ -126,7 +126,9 @@ static QList<FreeThing> freeLook(const FreeAsk &ask)
     if (!ask.busy) {
         foreach (const QString &f, QDir(sharedPath("from-apps")).entryList(all)) left.paths << sharedPath("from-apps/" + f);
         foreach (const QString &f, QDir(sharedPath("bars")).entryList(QDir::Files)) left.paths << sharedPath("bars/" + f);
-        foreach (const QString &f, QStringList() << ".import" << "android.new" << "android.old") if (QFileInfo(sharedPath(f)).exists()) left.paths << sharedPath(f);
+        /* (By the folder's list, not by asking for the names: the root in use may be found by the one it had as it was made, megler-lib.sh, android-root.) */
+        foreach (const QString &f, QDir(sharedPath("")).entryList(QStringList() << ".import" << "android.new*" << "android.old*", QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot))
+            left.paths << sharedPath(f);
         foreach (const QString &f, QDir(sharedPath("apks")).entryList(all)) {
             QString pkg = packageOf(f, QStringList() << ".apk.splits");
             if (!pkg.isEmpty() && !has.contains(pkg)) left.paths << sharedPath("apks/" + f);
@@ -139,6 +141,10 @@ static QList<FreeThing> freeLook(const FreeAsk &ask)
             QString name = f.fileName(), pkg = f.isDir() ? name.section('~', 0, 0) : packageOf(name, QStringList() << ".png");
             if (!pkg.isEmpty() && pkg.contains('.') && !has.contains(pkg)) left.paths << f.absoluteFilePath();
         }
+        /* (An app's private files out of a ZIP that wait for its start, and what it shared last with the phone's other apps.) */
+        foreach (const QString &in, QStringList() << "storage/put-data" << "shared-files")
+            foreach (const QString &pkg, QDir(sharedPath(in)).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+                if (!has.contains(pkg)) left.paths << sharedPath(in + "/" + pkg);
         foreach (const QString &f, QDir(sharedPath("ota")).entryList(QStringList() << "Megler_*_BB10.bar", QDir::Files))
             if (versionCompare(f.section('_', 1, 1), ask.version) <= 0) left.paths << sharedPath("ota/" + f);
         foreach (const QString &pkg, QDir(sharedPath("storage/apps")).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
@@ -157,6 +163,14 @@ static QList<FreeThing> freeLook(const FreeAsk &ask)
                 packages.paths << QString(DOWNLOADS) + "/" + f;
                 names << f;
             }
+        /* (As the releases have named it since 0.1.0.50; a browser's second one of the name is "... (1).bar".) */
+        foreach (const QString &f, QDir(DOWNLOADS).entryList(QStringList() << "Megler-BB10-*.bar", QDir::Files)) {
+            QRegExp v("^Megler-BB10-([0-9]+(\\.[0-9]+)+)\\b.*");
+            if (v.exactMatch(f) && versionCompare(v.cap(1), ask.version) <= 0) {
+                packages.paths << QString(DOWNLOADS) + "/" + f;
+                names << f;
+            }
+        }
         packages.names = QStringList(names.mid(0, 3)).join(", ") + (names.size() > 3 ? QString::fromUtf8(", \xE2\x80\xA6") : QString());
     }
     out << packages;

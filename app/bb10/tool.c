@@ -7,6 +7,12 @@
  *   open <package>                        a Megler app opened in front (its invoke target)
  *   fetch <url> <out> [ca-dir | sha256:<what it has to be>]
  *                                         an HTTPS GET into a file (fetch.c)
+ *   update <url> <out> sha256:<what it has to be> <its size> <the installed package's folder> [ca-dir]
+ *                                         a newer Megler's package, of which only what changed is downloaded (update.c)
+ *   untar <tar> <folder> [<folder of the root before>]
+ *                                         the Android root unpacked, but for what is there already (untar.c)
+ *   root-update <tar> <large files' folder> <their list> <root>
+ *                                         the root in use made that one, where it is whole: only what is other in it
  *   report <apk> [splits]                 the APK's report (megler_apk_report): package, label, version, kind, ...
  *   icon <apk> <out.png> [splits]         its launcher icon as a PNG (megler_apk_icon)
  *   unpack <bundle> <apk> <splits> <dpi> <languages>
@@ -16,6 +22,7 @@
  *                                         here as BlackBerry's packager makes one (docs/PORT-STATUS.md, "Apps on the home
  *                                         screen"), whose program is the player with these arguments
  *   root <script>                         runs a shell script as root (see root_run) and prints what it printed
+ *   same <file> <file>                    whether they have the same bytes: 0; 1 they have not, 2 they are one file by two names
  *   root-check                            whether root is to be had, and how
  *   install <bar>                         installs a BAR through the Application Installer, as root
  *   uninstall <id>                        takes away the installed apps whose id starts <id>. (megler.<package>.)
@@ -29,6 +36,8 @@
  *                                         a finger on the screen, in the display's pixels (root: an input provider)
  */
 #include "fetch.h"
+#include "untar.h"
+#include "update.h"
 #include "player.h"
 
 #include <bps/bps.h>
@@ -583,6 +592,36 @@ static int tool_root(const char *script)
     return ok ? 0 : 1;
 }
 
+bool player_root(const char *script)
+{
+    return root_run(script, NULL, 0, NULL);
+}
+
+/* (BlackBerry 10 has no cmp.) */
+static int tool_same(const char *a, const char *b)
+{
+    const int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY);
+    const size_t some = 256u << 10;
+    char *p = (char *)malloc(some * 2);
+    struct stat sa, sb;
+    off_t left;
+    int r = 1;
+    if (fa >= 0 && fb >= 0 && p && fstat(fa, &sa) == 0 && fstat(fb, &sb) == 0 && sa.st_size == sb.st_size) {
+        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) r = 2;
+        else {
+            for (left = sa.st_size; left > 0; left -= (off_t)some) {
+                const size_t n = left < (off_t)some ? (size_t)left : some;
+                if (read(fa, p, n) != (ssize_t)n || read(fb, p + some, n) != (ssize_t)n || memcmp(p, p + some, n)) break;
+            }
+            r = left > 0;
+        }
+    }
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    free(p);
+    return r;
+}
+
 static int tool_root_check(void)
 {
     static char out[8192];
@@ -628,7 +667,8 @@ static int tool_install(const char *bar)
 /*
  * player-put <id> <player>: this Megler's player in place of the one an installed app has, as the package's own file is there: its owner, its group, all may run it. Under a new
  * name first, so an app that runs goes on with the one it has. (BlackBerry 10 does not look at an installed program's sum as it starts it.) 24 apps are updated in the time one
- * took to be installed anew: 7 to 10 minutes of the phone's installer, of its flash and of its heat (the Leap, 2026-12-27).
+ * took to be installed anew: 7 to 10 minutes of the phone's installer, of its flash and of its heat (the Leap, 2026-12-27). And as another name of the one file where all may run that: 25 copies were 213 MB, and each app
+ * that runs beside another had the program's 6 MB in the phone's memory for itself.
  */
 static int tool_player_put(const char *id, const char *player)
 {
@@ -636,11 +676,66 @@ static int tool_player_put(const char *id, const char *player)
     snprintf(script, sizeof(script),
              "D=$(ls -d /apps/%s.testDev_*/native 2>/dev/null | sed -n 1p)\n"
              "[ -n \"$D\" ] && [ -f $D/megler-player ] || { echo 'error: %s is not installed'; exit 1; }\n"
-             "set -- $(ls -ln $D/megler-player)\n"
-             "cp '%s' $D/megler-player.new && chown $3:$4 $D/megler-player.new && chmod 755 $D/megler-player.new && mv -f $D/megler-player.new $D/megler-player "
-             "|| { rm -f $D/megler-player.new; echo 'error: the player could not be put there'; exit 1; }\n"
+             "if [ ! $D/megler-player -ef '%s' ]; then\n"
+             "set -- $(ls -ln $D/megler-player); O=$3:$4; ONE=\n"
+             /* (Another name each time: a file that was renamed may be found by the name it had, megler-lib.sh, android-root, and what was written to it went into the program that runs.) */
+             "N=$D/megler-player.$$; rm -f $D/megler-player.new\n"
+             "case $(ls -l '%s') in -??x??xr-x*) ln '%s' $N 2>/dev/null && ONE=1 ;; esac\n"
+             "[ -n \"$ONE\" ] || { cp '%s' $N && chown $O $N && chmod 755 $N; } || { rm -f $N; echo 'error: the player could not be put there'; exit 1; }\n"
+             "mv -f $N $D/megler-player || { rm -f $N; echo 'error: the player could not be put there'; exit 1; }\n"
+             /* (Where both are names of one file, that leaves both.) */
+             "rm -f $N\n"
+             "fi\n"
              "echo 'result::success'\n",
-             id, id, player);
+             id, id, player, player, player, player);
+    return tool_root(script);
+}
+
+/*
+ * players-put <player>: this Megler's player for every app at once, as player-put has it for one, in the moment that the Android root is changed for the one it goes with (megler-lib.sh, android-root). The apps are gone
+ * through one by one after that, a second or two each, and an app opened meanwhile had the player before on the new root.
+ */
+static int tool_players_put(const char *player)
+{
+    char script[2048];
+    snprintf(script, sizeof(script),
+             "P='%s'; n=0\n"
+             "case $(ls -l \"$P\") in -??x??xr-x*) ;; *) P= ;; esac\n"
+             "for D in /apps/megler.*.testDev_*/native; do\n"
+             "  [ -n \"$P\" ] && [ -f $D/megler-player ] && [ ! $D/megler-player -ef \"$P\" ] || continue\n"
+             "  N=$D/megler-player.$$; ln \"$P\" $N 2>/dev/null && mv -f $N $D/megler-player && n=$((n+1)); rm -f $N\n"
+             "done\n"
+             "echo \"the players of $n apps are this Megler's\"\n",
+             player);
+    return tool_root(script);
+}
+
+/*
+ * put-in-place <folder> <package's folder>: the files of a newer Megler that update.c made in `folder`, by its files.txt, in the place of those that BlackBerry 10's installer put there, as they are: their owner, their
+ * group, their rights. Each goes there at once, by its name. One that is there already is in the folder no more: what is ended half way is gone on with by asking again (the library, at its start),
+ * and until its end the program and its version are the ones before.
+ */
+static int tool_put(const char *from, const char *package)
+{
+    char script[4096];
+    snprintf(script, sizeof(script),
+             "F='%s'; D='%s'\n"
+             "[ -f \"$F/files.txt\" ] && [ -f \"$D/native/version.txt\" ] || { echo 'error: nothing is there to be put in place'; exit 1; }\n"
+             "set -- $(ls -ln \"$D/native/version.txt\"); O=$3:$4\n"
+             /* (Their rights they have by now. The owner of all at once: a program started for each file is a hundredth of a second or two.) */
+             "[ ! -d \"$F/native\" ] || chown -R $O \"$F/native\"; [ ! -d \"$F/META-INF\" ] || chown -R $O \"$F/META-INF\"\n"
+             "folder() { [ -d \"$1\" ] || { folder \"${1%%/*}\" && mkdir \"$1\" && chown $O \"$1\" && chmod 770 \"$1\"; }; }\n"
+             "while read -r what a b; do\n"
+             "  case $what in\n"
+             "    file) [ -f \"$F/$b\" ] || continue\n"
+             "      folder \"$D/${b%%/*}\"\n"
+             "      mv -f \"$F/$b\" \"$D/$b\" || { echo \"error: $b could not be put in place\"; exit 1; } ;;\n"
+             "    gone) rm -f \"$D/$a\" ;;\n"
+             "  esac\n"
+             "done < \"$F/files.txt\"\n"
+             "sync\n"
+             "echo 'result::success'\n",
+             from, package);
     return tool_root(script);
 }
 
@@ -656,15 +751,21 @@ static int tool_uninstall(const char *id)
     return tool_root(script);
 }
 
+/* (3: the phone has no such app. Its user takes one off the home screen by the phone's own way, which tells Megler nothing.) */
 static int tool_launch(const char *id)
 {
+    static char out[8192];
     char script[2048];
+    bool ran;
     snprintf(script, sizeof(script),
              "A=$(cat /pps/system/installer/registeredapps/applications | grep '^%s\\.' | sed 's/::.*//' | sed -n 1p)\n"
-             "[ -n \"$A\" ] || { echo 'not installed: %s'; exit 1; }\n"
-             "print \"msg::launchApp\\ndat::$A\\nid::megler\" > /pps/system/navigator/control; echo started $A\n",
+             "if [ -n \"$A\" ]; then print \"msg::launchApp\\ndat::$A\\nid::megler\" > /pps/system/navigator/control; echo started $A\n"
+             "else echo 'not installed: %s'; fi\n",
              id, id);
-    return tool_root(script);
+    ran = root_run(script, out, sizeof(out), NULL);
+    fputs(out, stdout);
+    if (!ran) fputc('\n', stdout);
+    return !ran ? 1 : strstr(out, "not installed: ") ? 3 : 0;
 }
 
 /* -------------------------------------------------------------------------------------------------- screen and touch */
@@ -1247,6 +1348,15 @@ int player_tool(int argc, char **argv)
         const char *sum = argc > 4 && !strncmp(argv[4], "sha256:", 7) ? argv[4] + 7 : NULL;
         return player_fetch(argv[2], argv[3], sum, sum || argc < 5 ? NULL : argv[4]);
     }
+    /* (update <url> <out> sha256:<sum> <size> <installed> [<folder for files in place, or -> [<authorities>]]) */
+    if (!strcmp(t, "update") && argc >= 7)
+        return player_update(argv[2], argv[3], !strncmp(argv[4], "sha256:", 7) && argv[4][7] ? argv[4] + 7 : NULL, atoll(argv[5]), argv[6], argc > 8 ? argv[8] : NULL,
+                             argc > 7 && strcmp(argv[7], "-") ? argv[7] : NULL);
+    if (!strcmp(t, "put-in-place") && argc >= 4) return tool_put(argv[2], argv[3]);
+    if (!strcmp(t, "players-put") && argc >= 3) return tool_players_put(argv[2]);
+    if (!strcmp(t, "untar") && argc >= 4) return player_untar(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
+    if (!strcmp(t, "links") && argc >= 5) return player_links(argv[2], argv[3], argv[4]);
+    if (!strcmp(t, "root-update") && argc >= 6) return player_root_update(argv[2], argv[3], argv[4], argv[5]);
     if (!strcmp(t, "version")) { printf("%s\n", megler_version()); return 0; }
     if (!strcmp(t, "report") && argc >= 3) return tool_report(argv[2], argc > 3 ? argv[3] : NULL);
     if (!strcmp(t, "icon") && argc >= 4) return tool_icon(argv[2], argv[3], argc > 4 ? argv[4] : NULL);
@@ -1256,6 +1366,7 @@ int player_tool(int argc, char **argv)
     if (!strcmp(t, "bar")) return tool_bar(argc, argv);
     if (!strcmp(t, "root") && argc >= 3) return tool_root(argv[2]);
     if (!strcmp(t, "root-check")) return tool_root_check();
+    if (!strcmp(t, "same") && argc >= 4) return tool_same(argv[2], argv[3]);
     if (!strcmp(t, "install") && argc >= 3) return tool_install(argv[2]);
     if (!strcmp(t, "player-put") && argc >= 4) return tool_player_put(argv[2], argv[3]);
     if (!strcmp(t, "uninstall") && argc >= 3) return tool_uninstall(argv[2]);

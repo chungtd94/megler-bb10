@@ -2,6 +2,10 @@
  * The phone's cameras for a Java app's android.hardware.Camera (megler_camera_host), with BlackBerry 10's camera API: a
  * viewfinder in NV12 that makes no window of its own (CAMERA_IMGPROP_CREATEWINDOW 0), each buffer handed to the core as it
  * comes, on the camera service's thread; focus by the camera's focus modes; the torch as the video light.
+ *
+ * A photo is taken while that viewfinder goes on where the camera can do both ("video snapshot"); else the viewfinder is
+ * stopped for one of the photo mode's, and begun again after it. Where neither is had the core makes a photo of the last
+ * picture.
  */
 #include "player.h"
 
@@ -18,6 +22,8 @@ typedef struct cam {
     megler_camera_focus_fn focus_done;
     void *focus_core;
     bool running;
+    bool snapshot, flash;               /* photos beside the viewfinder; its light flashes for them */
+    int width, height, fps;             /* the viewfinder's, as it was asked for */
 } cam;
 
 static int g_count = -1;
@@ -72,6 +78,15 @@ static bool MEGLER_CB c_info(void *user, int index, megler_camera_info *info)
     return true;
 }
 
+static bool can_mode(camera_handle_t h, camera_vfmode_t mode)
+{
+    camera_vfmode_t modes[CAMERA_VFMODE_NUM_MODES];
+    uint32_t n = 0, i;
+    if (camera_get_supported_vf_modes(h, CAMERA_VFMODE_NUM_MODES, &n, modes) != CAMERA_EOK) return false;
+    for (i = 0; i < n && i < CAMERA_VFMODE_NUM_MODES; i++) if (modes[i] == mode) return true;
+    return false;
+}
+
 static void *MEGLER_CB c_open(void *user, int index, megler_camera_caps *caps, int *error)
 {
     cam *c;
@@ -98,7 +113,8 @@ static void *MEGLER_CB c_open(void *user, int index, megler_camera_caps *caps, i
         return NULL;
     }
     /* A video viewfinder: NV12 buffers to the app, no window of the camera's own (the default mode takes neither). */
-    if ((e = camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO)) != CAMERA_EOK) player_log("camera: the video viewfinder mode refused (error %d)", (int)e);
+    c->snapshot = can_mode(c->h, CAMERA_VFMODE_VIDEO_SNAPSHOT) && camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO_SNAPSHOT) == CAMERA_EOK;
+    if (!c->snapshot && (e = camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO)) != CAMERA_EOK) player_log("camera: the video viewfinder mode refused (error %d)", (int)e);
     if (camera_get_supported_vf_resolutions(c->h, MEGLER_CAMERA_MAX_SIZES, &n, res) != CAMERA_EOK) n = 0;
     if (n > MEGLER_CAMERA_MAX_SIZES) n = MEGLER_CAMERA_MAX_SIZES;
     for (i = 0; i < n; i++) {
@@ -121,9 +137,10 @@ static void *MEGLER_CB c_open(void *user, int index, megler_camera_caps *caps, i
     caps->focus = camera_has_feature(c->h, CAMERA_FEATURE_AUTOFOCUS);
     caps->macro = camera_has_feature(c->h, CAMERA_FEATURE_MACROFOCUS);
     caps->torch = camera_has_feature(c->h, CAMERA_FEATURE_VIDEOLIGHT);
+    caps->flash = c->flash = camera_has_feature(c->h, CAMERA_FEATURE_FLASH);
     *error = MEGLER_CAMERA_OK;
-    player_log("camera: %s camera open, %u sizes (largest %dx%d)", c->unit == CAMERA_UNIT_FRONT ? "front" : "rear", n, n ? caps->sizes[0].width : 0,
-               n ? caps->sizes[0].height : 0);
+    player_log("camera: %s camera open, %u sizes (largest %dx%d), photos %s", c->unit == CAMERA_UNIT_FRONT ? "front" : "rear", n, n ? caps->sizes[0].width : 0,
+               n ? caps->sizes[0].height : 0, c->snapshot ? "beside the viewfinder" : can_mode(c->h, CAMERA_VFMODE_PHOTO) ? "in its place" : "made of its pictures");
     return c;
 }
 
@@ -171,6 +188,9 @@ static bool MEGLER_CB c_start(void *user, void *camera, int width, int height, i
     (void)user;
     c->frame = frame;
     c->core = core;
+    c->width = width;
+    c->height = height;
+    c->fps = fps;
     e = camera_set_vf_property(c->h, CAMERA_IMGPROP_CREATEWINDOW, 0, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_NV12, CAMERA_IMGPROP_WIDTH, width,
                                CAMERA_IMGPROP_HEIGHT, height, CAMERA_IMGPROP_FRAMERATE, (double)(fps > 0 ? fps : 30));
     if (e != CAMERA_EOK) player_log("camera: the viewfinder's %dx%d at %d fps refused (error %d): as it is", width, height, fps, (int)e);
@@ -192,6 +212,90 @@ static void MEGLER_CB c_stop(void *user, void *camera)
     c->running = false;
     camera_config_videolight(c->h, CAMERA_VIDEOLIGHT_OFF);
     camera_stop_viewfinder(c->h);
+}
+
+/* The sizes of its photos, the largest first. */
+static int MEGLER_CB c_photo_sizes(void *user, void *camera, megler_camera_size *sizes, int most)
+{
+    cam *c = (cam *)camera;
+    camera_res_t res[64];
+    unsigned int n = 0;
+    int i, k, got;
+    (void)user;
+    if (!c->snapshot && !can_mode(c->h, CAMERA_VFMODE_PHOTO)) return 0;
+    if (camera_get_photo_output_resolutions(c->h, CAMERA_FRAMETYPE_JPEG, 64, &n, res) != CAMERA_EOK) return 0;
+    if (n > 64) n = 64;
+    for (i = 1; i < (int)n; i++) {
+        const camera_res_t r = res[i];
+        for (k = i - 1; k >= 0 && res[k].width * res[k].height < r.width * r.height; k--) res[k + 1] = res[k];
+        res[k + 1] = r;
+    }
+    got = (int)n < most ? (int)n : most;
+    for (i = 0; i < got; i++) {
+        memset(&sizes[i], 0, sizeof(sizes[i]));
+        sizes[i].width = (int)res[i].width;
+        sizes[i].height = (int)res[i].height;
+    }
+    return got;
+}
+
+typedef struct taken {
+    uint8_t *data;
+    size_t size;
+} taken;
+
+static void photo_image(camera_handle_t h, camera_buffer_t *b, void *arg)
+{
+    taken *t = (taken *)arg;
+    (void)h;
+    if (!b || b->frametype != CAMERA_FRAMETYPE_JPEG || !b->framedesc.jpeg.bufsize || t->data) return;
+    t->size = (size_t)b->framedesc.jpeg.bufsize;
+    if ((t->data = (uint8_t *)malloc(t->size)) != NULL) memcpy(t->data, b->framebuf, t->size);
+}
+
+static bool MEGLER_CB c_photo(void *user, void *camera, int width, int height, int quality, int flash, megler_camera_photo_fn photo, void *core)
+{
+    cam *c = (cam *)camera;
+    const bool instead = !c->snapshot, was = c->running;
+    taken t = { NULL, 0 };
+    camera_error_t e;
+    const char *what = "the photo mode";
+    if (instead) {
+        /* (No window here either, and nothing asked of its pictures.) */
+        c_stop(user, camera);
+        e = camera_set_vf_mode(c->h, CAMERA_VFMODE_PHOTO);
+        if (e == CAMERA_EOK) {
+            camera_set_vf_property(c->h, CAMERA_IMGPROP_CREATEWINDOW, 0);
+            what = "the photo's viewfinder";
+            e = camera_start_viewfinder(c->h, NULL, NULL, c);
+        }
+    } else {
+        e = CAMERA_EOK;
+    }
+    if (e == CAMERA_EOK) {
+        what = "the photo's size";
+        /* (As the sensor sees it: the core writes into the file how it is to be turned.) */
+        e = camera_set_photo_property(c->h, CAMERA_IMGPROP_FORMAT, CAMERA_FRAMETYPE_JPEG, CAMERA_IMGPROP_WIDTH, width, CAMERA_IMGPROP_HEIGHT, height, CAMERA_IMGPROP_ROTATION, 0,
+                                      CAMERA_IMGPROP_JPEGQFACTOR, quality > 0 && quality <= 100 ? quality : 90);
+    }
+    if (e == CAMERA_EOK) {
+        if (c->flash) camera_config_flash(c->h, flash == MEGLER_CAMERA_FLASH_ON ? CAMERA_FLASH_ON : flash == MEGLER_CAMERA_FLASH_AUTO ? CAMERA_FLASH_AUTO : CAMERA_FLASH_OFF);
+        what = "the photo";
+        e = camera_take_photo(c->h, NULL, NULL, NULL, photo_image, &t, true);
+    }
+    if (instead) {
+        camera_stop_viewfinder(c->h);
+        camera_set_vf_mode(c->h, CAMERA_VFMODE_VIDEO);
+        if (was) c_start(user, camera, c->width, c->height, c->fps, c->frame, c->core);
+    }
+    if (e != CAMERA_EOK || !t.data) {
+        player_log("camera: no photo of %dx%d: %s (error %d)", width, height, what, (int)e);
+        free(t.data);
+        return false;
+    }
+    photo(core, t.data, t.size);
+    free(t.data);
+    return true;
 }
 
 static bool MEGLER_CB c_focus(void *user, void *camera, int mode, megler_camera_focus_fn done, void *core)
@@ -237,5 +341,7 @@ megler_camera_host player_camera_host(void)
     h.focus = c_focus;
     h.torch = c_torch;
     h.close = c_close;
+    h.photo_sizes = c_photo_sizes;
+    h.photo = c_photo;
     return h;
 }

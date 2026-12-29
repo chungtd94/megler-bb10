@@ -57,7 +57,22 @@ static void *native(const char *name)
         static void *(*gpa)(const char *);
         if (!gpa) gpa = (void *(*)(const char *))dlsym(g_egl, "eglGetProcAddress");
         if (gpa) p = gpa(name);
-        if (!p) player_log("egl: %s is not BB10's: NULL to whoever asks", name);
+        if (!p) {
+            static char said[32][48];
+            static int nsaid;
+            static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+            int i, known = 0;
+            pthread_mutex_lock(&lock);
+            for (i = 0; i < nsaid; i++)
+                if (!strcmp(said[i], name)) { known = 1; break; }
+            if (!known && nsaid < 32) {
+                strncpy(said[nsaid], name, sizeof(said[0]) - 1);
+                said[nsaid][sizeof(said[0]) - 1] = 0;
+                nsaid++;
+            }
+            pthread_mutex_unlock(&lock);
+            if (!known) player_log("egl: %s is not BB10's: NULL to whoever asks", name);
+        }
     }
     return p;
 }

@@ -194,6 +194,8 @@ public final class ViewRoot implements ViewParent {
         sRoots.add(at, r);
         if (under) for (int i = at + 1; i < sRoots.size(); i++) if (sRoots.get(i).focusable() && !sRoots.get(i).mOwnerStopped) { r.mHasFocus = false; break; }
         if (v.getLayoutParams() == null) v.setLayoutParams(r.mLp);
+        r.mOwnDirection = v.getRawLayoutDirection() != View.LAYOUT_DIRECTION_INHERIT;
+        r.direct(v.getResources().getConfiguration());
         fullRedraw("a window added: " + r.windowName());
         /*
          * A sub-window (a PopupWindow's, a drop-down's, a panel's: types 1000 to 1999) hears it is attached at its first
@@ -217,6 +219,9 @@ public final class ViewRoot implements ViewParent {
         scheduleFrame();
         return r;
     }
+    /* A window whose views were not told to go one way goes the way of the language: from the right to the left in Arabic, Hebrew, Persian, Urdu (where the app's manifest has supportsRtl). */
+    private boolean mOwnDirection;
+    private void direct(android.content.res.Configuration c) { if (!mOwnDirection && mView.getRawLayoutDirection() != c.getLayoutDirection()) mView.setLayoutDirection(c.getLayoutDirection()); }
     private WindowInsets computeInsets() {
         mAdjust = adjustMode();
         return insetsWithIme(sImeBottom);
@@ -309,6 +314,7 @@ public final class ViewRoot implements ViewParent {
         sRoots.remove(this);
         PhoneSettings.windowsChanged();
         if (sTouchTarget == this) sTouchTarget = null;
+        Drag.gone(this);
         // (one removed before its first frame was never attached, and is not detached)
         if (!mAttachPending) {
             sRemoving.add(mView);
@@ -825,10 +831,37 @@ public final class ViewRoot implements ViewParent {
      * whose full-screen controller gives its flags again as the window's insets come (ReVanced Extended, 0.1.0.734), was laid
      * out at every frame for as long as it was open -- 57 layouts a second, none of them drawing anything, on a user's Lumia.
      */
-    public void systemUiChanged(int v) {
+    public void systemUiChanged() {
+        final int v = mView.meglerSystemUiOfAll();
         if (v == mSystemUi) return;
         mSystemUi = v;
         requestApplyInsets();
+    }
+    /* The flags the views were told (View.onWindowSystemUiVisibilityChanged: AppCompat's window with its action bar over the page hides and shows the bar
+       by them), before the layout they lead to; and what the listener was told is hidden of the phone's bars, on a message of its own, as on Android. */
+    private int mSystemUiTold, mBarsTold;
+    private boolean mSystemUiAsked;
+    /** They may be others once what is under way is done: asked again before the next layout. */
+    public void systemUiLater() { mSystemUiAsked = true; scheduleFrame(); }
+    private void tellSystemUi() {
+        if (mSystemUi == mSystemUiTold) return;
+        mSystemUiTold = mSystemUi;
+        mView.dispatchWindowSystemUiVisiblityChanged(mSystemUi);
+    }
+    private int hiddenBars() {
+        final DecorView decor = mView instanceof DecorView ? (DecorView) mView : null;
+        final Window w = decor != null ? decor.getWindowMegler() : null;
+        final int hidden = decor != null ? decor.meglerHiddenBars() : 0;
+        int bars = 0;
+        if ((w != null && w.meglerFullscreen()) || (mSystemUi & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0 || (hidden & WindowInsets.Type.statusBars()) != 0) bars |= 1;
+        if ((mSystemUi & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0 || (hidden & WindowInsets.Type.navigationBars()) != 0) bars |= 2;
+        return bars;
+    }
+    private void tellBars(int bars) {
+        final int v = ((bars & 1) != 0 ? View.SYSTEM_UI_FLAG_FULLSCREEN : 0) | ((bars & 2) != 0 ? View.SYSTEM_UI_FLAG_HIDE_NAVIGATION : 0) | mSystemUi & View.SYSTEM_UI_FLAG_LOW_PROFILE;
+        if (v == mBarsTold) return;
+        mBarsTold = v;
+        handler().post(() -> { if (!mRemoved) mView.dispatchSystemUiVisibilityChanged(v); });
     }
     public void visibleDisplayFrame(Rect r) { r.set(sInsets[0], sInsets[1], screenW() - sInsets[2], screenH() - Math.max(sInsets[3], sImeBottom)); }
     public WindowInsetsController insetsController() {
@@ -938,6 +971,7 @@ public final class ViewRoot implements ViewParent {
      */
     private android.content.res.Configuration mConfigured;      /* a configuration its views have not heard of: it changed while the window was hidden */
     private void configured(android.content.res.Configuration c) {
+        direct(c);
         try { mView.dispatchConfigurationChanged(new android.content.res.Configuration(c)); }
         catch (RuntimeException e) { android.util.Log.e("ViewRoot", "a view's onConfigurationChanged threw", e); throw e; }
     }
@@ -1079,12 +1113,22 @@ public final class ViewRoot implements ViewParent {
             if (shown == roots) shown = new ArrayList<>(roots);
             shown.remove(r);
         }
-        if (!any) { Native.frameMark(3, 0); return; }
+        if (!any) { Native.frameMark(3, 0); firstFramePast(); return; }
         Native.frameMark(2, 0);
         drawAll(shown);
         for (ViewRoot r : shown) if (!r.mRemoved) r.mObserver.dispatchOnDraw();
         Native.frameMark(3, sRedrawn);
+        if (!roots.isEmpty()) firstFramePast();
     }
+    /* A window of the app's has been laid out, and drawn or held back by the app: what waited for that on the main thread goes on (megler.Later). */
+    private static boolean sFramePast;
+    private static void firstFramePast() {
+        if (sFramePast) return;
+        sFramePast = true;
+        Later.framePassed();
+    }
+    /** Whether a frame is to come that has something to draw. */
+    static boolean awaitsFrame() { return sScheduled && !sHostHidden && !sRoots.isEmpty(); }
 
     /*
      * The layout transitions whose views were moved by the layout that is to be drawn (LayoutTransition, by way of ViewGroup.requestTransitionStart): they
@@ -1267,12 +1311,10 @@ public final class ViewRoot implements ViewParent {
             ViewRoot r = roots.get(i);
             if (!r.mRemoved && r.mLp.type == WindowManager.LayoutParams.TYPE_BASE_APPLICATION && r.mView instanceof DecorView) top = r;
         }
+        for (int i = 0, n = roots.size(); i < n; i++) { final ViewRoot r = roots.get(i); if (!r.mRemoved) r.tellBars(r.hiddenBars()); }
         if (top == null) return;
         DecorView decor = (DecorView) top.mView;
-        Window w = decor.getWindowMegler();
-        int sys = top.mSystemUi, hidden = decor.meglerHiddenBars(), bars = 0;
-        if ((w != null && w.meglerFullscreen()) || (sys & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0 || (hidden & WindowInsets.Type.statusBars()) != 0) bars |= 1;
-        if ((sys & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0 || (hidden & WindowInsets.Type.navigationBars()) != 0) bars |= 2;
+        int sys = top.mSystemUi, bars = top.hiddenBars();
         if ((sys & View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0 || (decor.meglerAppearance() & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0) bars |= 4;
         if (bars == sBars) return;
         sBars = bars;
@@ -1420,6 +1462,8 @@ public final class ViewRoot implements ViewParent {
         // (a sub-window's first frame: attached now, before its first measure, as ViewRootImpl's first traversal does: add)
         if (mAttachPending) attach();
         int sw = screenW(), sh = screenH();
+        if (mSystemUiAsked) { mSystemUiAsked = false; systemUiChanged(); }
+        tellSystemUi();
         if (mInsetsDirty || mFirst) {
             mInsetsDirty = false;
             mWindowInsets = computeInsets();
@@ -1819,6 +1863,7 @@ public final class ViewRoot implements ViewParent {
             }
             c.restoreToCount(save);
         }
+        if (drew) Drag.draw(c);
         // Developer options' Show taps (megler.PhoneSettings): the fingers on the screen, over every window, as Android's
         // input manager draws them
         if (drew && PhoneSettings.showTouches()) drawTouches(c);
@@ -1972,9 +2017,54 @@ public final class ViewRoot implements ViewParent {
      * touch its native code read (megler.DecorView says more).
      */
     private boolean queueInput(android.view.InputEvent e) { return mView instanceof DecorView && ((DecorView) mView).meglerQueueInput(e); }
+    // ---- for what is dragged from one view to another (Drag)
+    private static float sTouchX, sTouchY;
+    static float touchX() { return sTouchX; }
+    static float touchY() { return sTouchY; }
+    /** Whether a finger or a button is down, on some window. */
+    static boolean touched() { return sTouchTarget != null && !sTouchTarget.mRemoved; }
+    /** The finger is another's from now on: the window that had its touch hears that it is cancelled. */
+    static void takeTouch() {
+        final ViewRoot r = sTouchTarget;
+        sTouchTarget = null;
+        if (r == null || r.mRemoved) return;
+        final long now = android.os.SystemClock.uptimeMillis();
+        final MotionEvent c = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, sTouchX - r.mX, sTouchY - r.mY, 0);
+        c.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        r.mView.dispatchTouchEvent(c);
+        c.recycle();
+    }
+    static ArrayList<ViewRoot> windows() {
+        final ArrayList<ViewRoot> all = new ArrayList<>();
+        for (ViewRoot r : sRoots) if (r.drawn() && !r.mAttachPending) all.add(r);
+        return all;
+    }
+    /** The highest window at a place of the screen that takes touches. */
+    static ViewRoot windowAt(float x, float y) {
+        for (int i = sRoots.size() - 1; i >= 0; i--) {
+            final ViewRoot r = sRoots.get(i);
+            if (r.drawn() && (r.mLp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0 && x >= r.mX && y >= r.mY && x < r.mX + r.mW && y < r.mY + r.mH) return r;
+        }
+        return null;
+    }
+    int leftOnScreen() { return mX; }
+    int topOnScreen() { return mY; }
+    boolean isAttached() { return !mRemoved && !mAttachPending; }
+    /** A rectangle of the screen drawn again, whichever windows are there. */
+    static void damage(RectF box) {
+        for (ViewRoot r : sRoots) {
+            if (!r.drawn()) continue;
+            final RectF b = new RectF(box);
+            b.offset(-r.mX, -r.mY);
+            r.meglerDirty(b, null);
+        }
+    }
     /** A touch in screen coordinates, to the window it is for. */
     public static boolean dispatchTouch(MotionEvent e) {
         int am = e.getActionMasked();
+        sTouchX = e.getRawX();
+        sTouchY = e.getRawY();
+        if (Drag.touch(e)) return true;
         if (am == MotionEvent.ACTION_DOWN) View.meglerTooltipGoes(null);
         if (am == MotionEvent.ACTION_DOWN || sTouchTarget == null || sTouchTarget.mRemoved) {
             sTouchTarget = null;

@@ -31,6 +31,9 @@ own licence; the texts are in `licenses/`. Where a licence asks for the source, 
 | Android System WebView: Chromium | BSD-3 and others | https://chromium.googlesource.com/chromium/src |
 | BoringSSL | OpenSSL and ISC | https://boringssl.googlesource.com/boringssl |
 | ICU and its data | Unicode/ICU | https://github.com/unicode-org/icu |
+| PDFium, as Android 14 has it: the pages of PDF files; with Anti-Grain Geometry 2.3, Little CMS 2 and OpenJPEG 2 | BSD-3; AGG's own, MIT, BSD-2 | https://android.googlesource.com/platform/external/pdfium, tag `android-14.0.0_r1`, `tools/build-pdfium.sh` |
+| FreeType, in that: portions of this software are copyright © 2022 The FreeType Project (www.freetype.org). All rights reserved | FTL | https://android.googlesource.com/platform/external/freetype, the same tag |
+| libjpeg-turbo 2.1, in that | IJG, BSD-3, zlib | https://android.googlesource.com/platform/external/libjpeg-turbo, the same tag |
 | Expat; Bouncy Castle | MIT | https://libexpat.github.io; https://www.bouncycastle.org |
 | Android's fonts, Noto Color Emoji | Apache-2.0; SIL OFL 1.1 | https://android.googlesource.com/platform/frameworks/base, https://github.com/googlefonts/noto-emoji |
 | The time zones | public domain | https://www.iana.org/time-zones |

@@ -122,7 +122,7 @@ public class PackageManager {
     private static String process(megler.Manifest.Component c) { return megler.Manifest.processOf(c); }
     private static ActivityInfo activity(megler.Manifest.Component c) {
         ActivityInfo a = new ActivityInfo();
-        a.name = c.name; a.packageName = megler.Native.packageName(); a.theme = c.theme; a.labelRes = c.label; a.icon = c.icon; a.screenOrientation = c.screenOrientation;
+        a.name = c.name; a.packageName = megler.Native.packageName(); a.theme = c.theme; a.labelRes = c.label; a.nonLocalizedLabel = c.labelText; a.icon = c.icon; a.screenOrientation = c.screenOrientation;
         a.configChanges = c.configChanges; a.launchMode = c.launchMode; a.exported = c.exported; a.enabled = c.enabled; a.metaData = c.metaData; a.parentActivityName = c.parentActivity;
         a.softInputMode = c.windowSoftInputMode; a.processName = process(c); a.taskAffinity = c.taskAffinity;
         a.splitName = c.split;
@@ -143,9 +143,9 @@ public class PackageManager {
      * settings tiles of Developer options by their services' icons (DevelopmentTilePreferenceController:
      * Preference.setIcon(serviceInfo.icon)), and with 0 there it ended on Resources$NotFoundException #0x0 (Megler 775).
      */
-    private static ServiceInfo service(megler.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = megler.Native.packageName(); s.labelRes = c.label; s.icon = c.icon; s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); s.splitName = c.split; return s; }
+    private static ServiceInfo service(megler.Manifest.Component c) { ServiceInfo s = new ServiceInfo(); s.name = c.name; s.packageName = megler.Native.packageName(); s.labelRes = c.label; s.nonLocalizedLabel = c.labelText; s.icon = c.icon; s.exported = c.exported; s.enabled = c.enabled; s.metaData = c.metaData; s.permission = c.permission; s.processName = process(c); s.splitName = c.split; return s; }
     private static ProviderInfo provider(megler.Manifest.Component c) {
-        ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = megler.Native.packageName(); p.labelRes = c.label; p.icon = c.icon; p.authority = megler.Manifest.authorities(c); p.exported = c.exported; p.enabled = c.enabled; p.metaData = c.metaData; p.processName = process(c);
+        ProviderInfo p = new ProviderInfo(); p.name = c.name; p.packageName = megler.Native.packageName(); p.labelRes = c.label; p.nonLocalizedLabel = c.labelText; p.icon = c.icon; p.authority = megler.Manifest.authorities(c); p.exported = c.exported; p.enabled = c.enabled; p.metaData = c.metaData; p.processName = process(c);
         p.splitName = c.split;
         // (Its permissions, as Android's: permission stands for whichever of the two is not given. Yandex's account library
         // finds its own provider by its read permission, and stopped Yandex Music at its start without it.)
@@ -240,7 +240,7 @@ public class PackageManager {
     private static ApplicationInfo windowsBrowser() {
         ApplicationInfo a = new ApplicationInfo();
         a.packageName = a.processName = megler.Resolver.WINDOWS_PACKAGE;
-        a.nonLocalizedLabel = "Windows' browser";
+        a.nonLocalizedLabel = megler.Words.here("Windows' browser");
         a.flags = ApplicationInfo.FLAG_INSTALLED | ApplicationInfo.FLAG_SYSTEM;
         a.enabled = true;
         a.uid = 1000;
@@ -587,9 +587,19 @@ public class PackageManager {
         if (system == null) system = megler.Speech.activityResolveInfo(i);
         // (or Android's Settings' screens of the phone's lock, SET_NEW_PASSWORD and the like: Windows' sign-in options open)
         if (system == null) system = megler.AppRunner.lockScreenResolveInfo(i);
+        // (or its equalizer, for a music player)
+        if (system == null) system = megler.AppRunner.equalizerResolveInfo(i);
         if (system != null) {
             if (c != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = activity(c); l.add(r); }
             l.add(system);
+            return l;
+        }
+        // What is shared: Android's sheet, which has Windows' apps besides (megler.Share) -- the answer of resolveActivity, as Android's ResolverActivity
+        // is where several take it --, and the screens that take it, this app's and the other apps'.
+        final ResolveInfo sheet = megler.Share.resolveInfo(i);
+        if (sheet != null) {
+            l.add(sheet);
+            megler.Resolver.shareTakers(i, l, flags);
             return l;
         }
         megler.Manifest.Component hosted = c == null ? megler.MicroG.activity(i) : null;
@@ -1374,7 +1384,7 @@ public class PackageManager {
     public android.graphics.drawable.Drawable getApplicationLogo(java.lang.String p0) { return null; }
     public android.content.pm.ArchivedPackageInfo getArchivedPackage(java.lang.String p0) { return null; }
     public java.lang.String getAttentionServicePackageName() { return null; }
-    public java.lang.CharSequence getBackgroundPermissionOptionLabel() { return null; }
+    public java.lang.CharSequence getBackgroundPermissionOptionLabel() { return megler.Words.of("Allow all the time"); }
     public android.content.Intent getCarLaunchIntentForPackage(java.lang.String p0) { return null; }
     public java.lang.String getContentCaptureServicePackageName() { return null; }
     public java.util.List getDeclaredSharedLibraries(java.lang.String p0, int p1) { return new java.util.ArrayList(); }

@@ -498,6 +498,11 @@ static void list_one(const mg_zip_entry *e, void *user)
 }
 
 /* megler.Native.traffic: what went over the app's sockets since its process started (mg_net_traffic), for android.net.TrafficStats. */
+/* sharedMemory(name, size), sharedMemorySize(fd), sharedMemoryProtect(fd, prot): ashmem for android.os.SharedMemory, which maps it by mmap as native code does. */
+N(Native_sharedMemory) { c->ret.i = mg_fd_shm_create(text_of(c->args[0].l), (u64)(u32)c->args[1].i); }
+N(Native_sharedMemorySize) { c->ret.i = (i32)mg_fd_shm_size(c->args[0].i); }
+N(Native_sharedMemoryProtect) { c->ret.z = mg_fd_shm_set_prot(c->args[0].i, c->args[1].i) == 0; }
+
 N(Native_traffic)
 {
     i64 count[4];
@@ -2167,6 +2172,15 @@ N(Native_notificationShow)
 /* nightMode(), accentColor(): the phone's look as the shell told it (megler_set_theme). paletteTone(seed, palette, tone). */
 N(Native_nightMode) { c->ret.z = g_theme_night != 0; }
 N(Native_accentColor) { c->ret.i = g_theme_accent; }
+/* systemName(): what the phone's own system is called where the user reads of it (megler.Words.here). */
+N(Native_systemName)
+{
+#if defined(__QNX__)
+    c->ret.l = mg_dvm_new_string("BlackBerry");
+#else
+    c->ret.l = mg_dvm_new_string("Windows");
+#endif
+}
 N(Native_paletteTone) { c->ret.i = (i32)megler_palette_tone((uint32_t)c->args[0].i, (int)c->args[1].i, (int)c->args[2].i); }
 
 /* share(text), openUrl(uri): to the shell (megler_system_host); said in the log either way. */
@@ -2176,11 +2190,65 @@ N(Native_share)
     mg_info("java: the app shares \"%s\"%s", text_of(c->args[0].l), s->share_text ? "" : " (nothing here to share it with)");
     if (s->share_text) s->share_text(s->user, text_of(c->args[0].l), NULL);
 }
+/*
+ * shareFiles(text, html, subject, paths): what the app shares with files in it (megler.Share has made copies of them), or its text in full
+ * (megler_system_host.share). False: the shell has no such sheet. The log has how much of what, and no text and no name.
+ */
+N(Native_shareFiles)
+{
+    const megler_system_host *s = &J.config->system;
+    const mg_jobj *paths = c->args[3].l;
+    const int n = paths ? (int)paths->u.oarr.len : 0;
+    char **files = (char **)calloc((size_t)n + 1, sizeof(char *));
+    char *kept[3] = { NULL, NULL, NULL };
+    megler_share w;
+    int i;
+    memset(&w, 0, sizeof(w));
+    for (i = 0; i < 3; i++) kept[i] = c->args[i].l ? mg_strdup(text_of(c->args[i].l)) : NULL;
+    for (i = 0; files && i < n; i++) {
+        char *host = paths->u.oarr.v[i] ? mg_fs_host_path(text_of(paths->u.oarr.v[i])) : NULL;
+        if (host) files[w.file_count++] = host;
+    }
+    w.text = kept[0];
+    w.html = kept[1];
+    w.subject = kept[2];
+    w.files = (const char *const *)files;
+    c->ret.z = s->share && s->share(s->user, &w);
+    mg_info("java: the app shares %s%d file%s%s", w.text ? "a text and " : "", w.file_count, w.file_count == 1 ? "" : "s",
+            c->ret.z ? "" : s->share ? ": there is no sheet for it" : ": nothing here shares it");
+    for (i = 0; i < w.file_count; i++) free(files[i]);
+    for (i = 0; i < 3; i++) free(kept[i]);
+    free(files);
+}
 N(Native_openUrl)
 {
     const megler_system_host *s = &J.config->system;
     mg_info("java: the app opens %s%s", text_of(c->args[0].l), s->open_url ? "" : " (nothing here to open it)");
     if (s->open_url) s->open_url(s->user, text_of(c->args[0].l));
+}
+
+/* openFile(path): a file of the app's for the phone's own app of its kind (megler_system_host.open_file, megler.OpenFile); true where the shell has it. Of null:
+   whether there is such a way here. */
+N(Native_openFile)
+{
+    const megler_system_host *s = &J.config->system;
+    char *host;
+    c->ret.z = s->open_file != NULL;
+    if (!s->open_file || !c->args[0].l) return;
+    host = mg_fs_host_path(text_of(c->args[0].l));
+    c->ret.z = host && s->open_file(s->user, host);
+    mg_info("java: the app opens a file with the phone's own app of its kind%s", c->ret.z ? "" : ": the shell could not get at it");
+    free(host);
+}
+
+/* wallpaper(path, which): the phone's background or its lock screen's picture (megler_system_host.set_wallpaper, megler.Wallpaper); which of them were set, of null
+   which may be. */
+N(Native_wallpaper)
+{
+    const megler_system_host *s = &J.config->system;
+    char *host = c->args[0].l ? mg_fs_host_path(text_of(c->args[0].l)) : NULL;
+    c->ret.i = s->set_wallpaper && (host || !c->args[0].l) ? s->set_wallpaper(s->user, host, c->args[1].i) : 0;
+    free(host);
 }
 
 /* webTabs(): whether a browser's Custom Tab is to be a screen of the app's own (megler_system_host.web_tabs, megler.BrowserTab). */
@@ -2385,7 +2453,7 @@ static const char *extension_of(const char *name)
  */
 N(Native_pick)
 {
-    static const char *const kinds[] = { "files", "a photo", "a video", "a folder" };
+    static const char *const kinds[] = { "files", "a photo", "a video", "a folder", "a place to save to" };
     const megler_system_host *s = &J.config->system;
     megler_pick_request r;
     char *host, *types, more[64] = "";
@@ -2393,7 +2461,7 @@ N(Native_pick)
     bool ok = false;
     memset(&r, 0, sizeof(r));
     r.id = (unsigned)c->args[0].i;
-    r.kind = c->args[1].i >= MEGLER_PICK_FILES && c->args[1].i <= MEGLER_PICK_FOLDER ? c->args[1].i : MEGLER_PICK_FILES;
+    r.kind = c->args[1].i >= MEGLER_PICK_FILES && c->args[1].i <= MEGLER_PICK_SAVE ? c->args[1].i : MEGLER_PICK_FILES;
     r.types = c->args[2].l ? text_of(c->args[2].l) : "";
     r.multiple = c->args[3].i != 0;
     r.max = c->args[4].i > 0 ? c->args[4].i : 0;
@@ -2402,9 +2470,9 @@ N(Native_pick)
     r.duration_s = c->args[6].i > 0 ? c->args[6].i : 0;
     r.quality = c->args[7].i >= 0 && c->args[7].i <= 1 ? c->args[7].i : -1;
     r.start = c->args[8].i >= MEGLER_PICK_START_DOCUMENTS && c->args[8].i <= MEGLER_PICK_START_MUSIC ? c->args[8].i : MEGLER_PICK_START_DOCUMENTS;
-    r.initial = r.kind == MEGLER_PICK_FOLDER && c->args[9].l ? text_of(c->args[9].l) : "";
-    if (r.kind == MEGLER_PICK_FOLDER) {
-        /* (its answer is a path, which mg_java_picked takes from the shell for this request alone) */
+    r.initial = (r.kind == MEGLER_PICK_FOLDER || r.kind == MEGLER_PICK_SAVE) && c->args[9].l ? text_of(c->args[9].l) : "";
+    if (r.kind == MEGLER_PICK_FOLDER || r.kind == MEGLER_PICK_SAVE) {
+        /* (its answer is a path, or may be, which mg_java_picked takes from the shell for such a request alone) */
         mg_lock_acquire(&J.lock);
         J.folder_picks[J.nfolder_picks++ % MAX_PICKED] = r.id;
         mg_lock_release(&J.lock);
@@ -2417,6 +2485,9 @@ N(Native_pick)
     if (r.kind == MEGLER_PICK_FOLDER) {
         mg_info("java: the app asks for the phone's picker (request %u): a folder%s%s", r.id, r.initial[0] ? ", opening in one it names" : "",
                 ok ? "" : s->pick ? ": the shell will not show one" : ": nothing here picks folders");
+    } else if (r.kind == MEGLER_PICK_SAVE) {
+        mg_info("java: the app asks for the phone's picker (request %u): a place to save a file of %s%s", r.id, types,
+                ok ? "" : s->pick ? ": the shell will not show one" : ": nothing here picks one");
     } else if (r.kind == MEGLER_PICK_FILES) {
         if (r.multiple && r.max) snprintf(more, sizeof(more), ", at most %d", r.max);
         mg_info("java: the app asks for the phone's picker (request %u): %s of %s%s%s", r.id, r.multiple ? "several files" : "a file", types, more,
@@ -3133,17 +3204,24 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "setClipboard", NULL, Native_setClipboard },
     { "megler/Native", "getClipboard", NULL, Native_getClipboard },
     { "megler/Native", "share", NULL, Native_share },
+    { "megler/Native", "shareFiles", NULL, Native_shareFiles },
     { "megler/Native", "setOrientation", NULL, Native_setOrientation },
     { "megler/Native", "insets", NULL, Native_insets },
     { "megler/Native", "nightMode", NULL, Native_nightMode },
     { "megler/Native", "accentColor", NULL, Native_accentColor },
+    { "megler/Native", "systemName", NULL, Native_systemName },
     { "megler/Native", "paletteTone", NULL, Native_paletteTone },
     { "megler/Native", "dnsServers", NULL, Native_dnsServers },
     { "megler/Native", "traffic", NULL, Native_traffic },
+    { "megler/Native", "sharedMemory", NULL, Native_sharedMemory },
+    { "megler/Native", "sharedMemorySize", NULL, Native_sharedMemorySize },
+    { "megler/Native", "sharedMemoryProtect", NULL, Native_sharedMemoryProtect },
     { "megler/Vibration", "nativeVibrate", "(II)I", Vibration_nativeVibrate },
     { "megler/Vibration", "nativeStrengths", "()Z", Vibration_nativeStrengths },
     { "megler/ViewRoot", "nativePointer", "(I)V", ViewRoot_nativePointer },
     { "megler/Native", "openUrl", NULL, Native_openUrl },
+    { "megler/Native", "openFile", NULL, Native_openFile },
+    { "megler/Native", "wallpaper", NULL, Native_wallpaper },
     { "megler/Native", "webTabs", NULL, Native_webTabs },
     { "megler/Native", "exit", NULL, Native_exit },
     { "megler/Native", "backDone", NULL, Native_backDone },
@@ -3302,6 +3380,12 @@ void mg_java_get_stats(mg_java_stats *out)
     const i32 since = g_main_idle_since;
     *out = J.stats;
     out->idle_ms = g_main_idle_ms + (since ? (i32)(u32)(mg_time_monotonic_ns() / 1000000u) - since : 0);
+}
+
+const char *mg_java_apk_path(int number, bool *own)
+{
+    *own = number >= 0 && number < FIRST_LIBRARY_APK;
+    return mg_java_apk(number) ? J.apk_path[number] : NULL;
 }
 
 const struct mg_zip *mg_java_apk(int number)
@@ -4094,8 +4178,10 @@ static void hot_say(u32 samples, u32 outside, u32 collecting)
  * Whether the main thread is in a wait: Object.wait (a lock's, a latch's, Thread.join's, LockSupport's here), or waiting to
  * enter a monitor. One it stands in for STUCK_AFTER_NS on one object, with no more than 250 ms out of it at a time (a wait in a
  * loop of short ones), is said with the stacks once each time (mg_dvm_stuck_say), three times a run at most: an app whose
- * screen stays black or frozen with its main thread waiting says on what. Its looper's wait for the next message is not one:
- * the first that stands so long is found to be the looper's (its queue is then known, `idle_on`, and its waits are passed by).
+ * screen stays black or frozen with its main thread waiting says on what. Its looper's wait for the next message is not one: the
+ * object of the first such is its queue (`idle_on`), whose waits are passed by. (That was found out only when a wait had stood so
+ * long, by its stack: and where the thread had left it for a frame by the time it was stopped, a main thread that drew all the
+ * while was said to stand, twice a run at times, and the one that stood for good later was not said any more.)
  */
 #define STUCK_AFTER_NS 5000000000ull
 static bool main_waits(const mg_dvm_thread *t, const mg_dvm_method *m)
@@ -4103,6 +4189,20 @@ static bool main_waits(const mg_dvm_thread *t, const mg_dvm_method *m)
     if (t->waiting_monitor) return true;
     return m && (m->flags & DVM_ACC_NATIVE) && ((!strcmp(m->name, "wait") && !strcmp(m->cls->name, "java/lang/Object")) ||
                                                 (!strcmp(m->name, "nativePollOnce") && !strcmp(m->cls->name, "android/os/MessageQueue")));
+}
+
+/*
+ * Under ART, whose threads write none of that: the main thread's state as ART has it (mg_artvm_thread_state), which is a native method's while its looper waits for a
+ * message. Looked at ten times a second while it is in a wait; one it is in every time for STUCK_AFTER_NS is said with where every other thread is (megler.Stuck),
+ * three times a run at most.
+ */
+static const mg_gthread *volatile g_art_main;
+/* The wait it is in: 0 for none, else which kind, so that a monitor waited for straight after an Object.wait is another wait. */
+static int art_main_waits(void)
+{
+    const mg_gthread *t = g_art_main;
+    const int state = t ? mg_artvm_thread_state(t) : 0;
+    return state == MG_ART_WAITING || state == MG_ART_TIMED_WAITING ? 1 : state == MG_ART_SLEEPING ? 2 : state == MG_ART_BLOCKED ? 3 : 0;
 }
 
 /* Whether the main thread, in a wait(), waits from MessageQueue.next: its looper's, for the next message. The method found once is kept. */
@@ -4684,11 +4784,12 @@ static MG_HOSTCB void hot_main(void *arg)
     i32 idle_ms = 0;
     const void *wait_on = NULL, *idle_on = NULL, *slot_on = NULL;
     bool wait_said = false, idle_before = false;
+    int art_wait = 0;                  /* under ART: the kind of wait the main thread was in when last looked at (art_main_waits) */
     int slot = -1;                     /* the wait() the last sample found the main thread in (g_waits), -1 none */
     /*
      * Under ART the main thread is sampled by ART's sampler (artvm/mg_artvm.c, mg_artvm_hot_start): the method this one
      * reads is the one Megler's own interpreter writes, which ART never does ("outside Java 100%"). This thread then wakes
-     * every 500 ms (100 before the app's first frame) for the memory's look and says ART's sampler's lines every 10 s in place
+     * every 500 ms (100 before the app's first frame, and while the main thread stands in a wait) for the memory's look and says ART's sampler's lines every 10 s in place
      * of its own -- and once at the first frame, what they hold of its start: it was lost among the waits that come after it.
      */
     const bool art = mg_artvm_routed();
@@ -4715,10 +4816,23 @@ static MG_HOSTCB void hot_main(void *arg)
          * memory's look and the ten seconds' lines alone.
          */
         const u32 weight = art ? 100 : idle_before ? 4 : 1;
-        mg_sleep_ns(art ? started ? 500000000ull : 100000000ull : idle_before ? 20000000ull : 5000000ull);
+        mg_sleep_ns(art ? started && !wait_since ? 500000000ull : 100000000ull : idle_before ? 20000000ull : 5000000ull);
         idle_before = false;
         /* An app that has ended has no main thread to sample: the sampler ends with it, and wakes an ended app's process no more. */
         if (mg_run_over()) return;
+        if (art) {
+            const u64 at = mg_time_monotonic_ns();
+            const int kind = art_main_waits();
+            if (kind != art_wait) {
+                art_wait = kind;
+                wait_since = kind ? at : 0;
+                wait_said = false;
+            } else if (kind && !wait_said && stuck_said < 6 && at - wait_since >= STUCK_AFTER_NS) {      /* (Six times a run: the wait an app never leaves may come after some that it did.) */
+                wait_said = true;
+                stuck_said++;
+                mg_artvm_stuck_say((int)((at - wait_since) / 1000000000ull));
+            }
+        }
         t = art ? NULL : g_hot_main;
         m = t ? t->running : NULL;
         if (m && (m->flags & DVM_ACC_NATIVE)) from = t->running_from;
@@ -4740,7 +4854,10 @@ static MG_HOSTCB void hot_main(void *arg)
                 slot = -1;
             }
             /* Idle: in wait() from MessageQueue.next, its looper's wait for the next message (main_idle). */
-            if (waits && now_on && !t->waiting_monitor && main_idle(t)) idle_before = true;
+            if (waits && now_on && !t->waiting_monitor && main_idle(t)) {
+                idle_before = true;
+                idle_on = now_on;
+            }
             if (waits && now_on) {
                 const bool enter = t->waiting_monitor != NULL;
                 const int i = wait_slot(t->waiting_cls, t->waiting_caller, enter);
@@ -4773,6 +4890,7 @@ static MG_HOSTCB void hot_main(void *arg)
                         stuck_said_at = at;
                         if (mg_dvm_stuck_say((mg_dvm_thread *)t, (double)(at - wait_since) / 1e9, &idle)) stuck_said++;
                         else if (idle) idle_on = idle;
+                        else wait_since = 0;                 /* out of it by the time it was stopped */
                     }
                 }
             } else if (wait_since && at - wait_last > 250000000ull) {
@@ -4907,7 +5025,10 @@ N(Native_mainStarted)
 {
     mg_cpu_mark(MG_CPU_MAIN);
     /* Under ART its Java frames are ART's to read: ART's sampler of this thread (artvm/mg_artvm.c), whose lines hot_main says. */
-    if (mg_artvm_routed()) mg_artvm_hot_start();
+    if (mg_artvm_routed()) {
+        g_art_main = mg_gthread_self();
+        mg_artvm_hot_start();
+    }
     hot_watch(mg_dvm_self());
 }
 
@@ -6203,8 +6324,8 @@ void mg_java_picked(unsigned id, int status, int count, const char *const *names
     mg_lock_release(&J.lock);
     item = mg_sprintf("%u\n%d\n", id, status);
     exts = mg_strdup("");
-    if (folder && count > 0) {
-        /* A folder's path under /sdcard (MEGLER_PICK_FOLDER): one, relative, with no part that leaves the storage; said as "a folder". */
+    if (folder && count == 1) {
+        /* A path under /sdcard (MEGLER_PICK_FOLDER's, MEGLER_PICK_SAVE's in a link): one, relative, with no part that leaves the storage; said as "a place". */
         const char *path = names[0];
         bool fine = path && path[0] && path[0] != '/' && !strchr(path, '\\') && !strchr(path, '\n') && !strstr(path, "..");
         if (fine) {
@@ -6234,7 +6355,7 @@ void mg_java_picked(unsigned id, int status, int count, const char *const *names
         item = mg_sprintf("%u\n%d\n", id, MEGLER_PICK_FAILED);
         status = MEGLER_PICK_FAILED;
     }
-    if (status == MEGLER_PICK_OK) snprintf(files, sizeof(files), folder ? "a folder" : "%d file%s: ", kept, kept == 1 ? "" : "s");
+    if (status == MEGLER_PICK_OK) snprintf(files, sizeof(files), folder ? "a place" : "%d file%s: ", kept, kept == 1 ? "" : "s");
     if (!java_runs()) {
         mg_info("java: the phone's answer to request %u came while no Java app runs: dropped", id);
         free(item);

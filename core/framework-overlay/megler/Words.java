@@ -394,6 +394,14 @@ public final class Words {
           "Os arquivos enviados a este dispositivo por Bluetooth são recebidos pelo Windows, não pelo Megler: procure-os no Explorador de Arquivos.",
           "Các tệp gửi đến thiết bị này qua Bluetooth do Windows nhận, không phải Megler: hãy tìm chúng trong File Explorer.",
           "通过蓝牙发送到此设备的文件由 Windows 接收，而不是 Megler：请在文件资源管理器中查找。" },
+        { "Files sent to this device over Bluetooth are received by the phone itself, not by Megler: look for them in its own file manager.",
+          "Файлы, отправленные на это устройство по Bluetooth, принимает сам телефон, а не Megler: ищите их в его диспетчере файлов.",
+          "Dateien, die per Bluetooth an dieses Gerät gesendet werden, empfängt das Telefon selbst, nicht Megler: Du findest sie in seinem Dateimanager.",
+          "Los archivos enviados a este dispositivo por Bluetooth los recibe el propio teléfono, no Megler: búscalos en su gestor de archivos.",
+          "Les fichiers envoyés à cet appareil par Bluetooth sont reçus par le téléphone lui-même, pas par Megler : cherchez-les dans son gestionnaire de fichiers.",
+          "Os arquivos enviados a este dispositivo por Bluetooth são recebidos pelo próprio telefone, não pelo Megler: procure-os no gerenciador de arquivos dele.",
+          "Các tệp gửi đến thiết bị này qua Bluetooth do chính điện thoại nhận, không phải Megler: hãy tìm chúng trong trình quản lý tệp của điện thoại.",
+          "通过蓝牙发送到此设备的文件由手机自身接收，而不是 Megler：请在手机自带的文件管理器中查找。" },
         { "Open with", "Открыть с помощью", "Öffnen mit", "Abrir con", "Ouvrir avec", "Abrir com", "Mở bằng", "打开方式" },
         { "Just once", "Только сейчас", "Nur diesmal", "Solo una vez", "Une seule fois", "Só uma vez", "Chỉ một lần", "仅此一次" },
         { "Always", "Всегда", "Immer", "Siempre", "Toujours", "Sempre", "Luôn luôn", "始终" },
@@ -401,6 +409,15 @@ public final class Words {
         { "Open files", "Открыть файлы", "Dateien öffnen", "Abrir archivos", "Ouvrir des fichiers", "Abrir arquivos", "Mở tệp", "打开文件" },
         { "Browse with Windows", "Обзор средствами Windows", "Mit Windows suchen", "Examinar con Windows", "Parcourir avec Windows", "Procurar com o Windows", "Duyệt bằng Windows", "使用 Windows 浏览" },
         { "Up", "Вверх", "Nach oben", "Subir", "Remonter", "Subir", "Lên trên", "上一级" },
+        { "Untitled", "Без названия", "Unbenannt", "Sin título", "Sans titre", "Sem título", "Không tên", "未命名" },
+        { "Share with", "Поделиться", "Teilen mit", "Compartir con", "Partager avec", "Compartilhar com", "Chia sẻ với", "分享到" },
+        { "Windows apps", "Приложения Windows", "Windows-Apps", "Aplicaciones de Windows", "Applications Windows", "Apps do Windows", "Ứng dụng Windows", "Windows 应用" },
+        { "Mail, messages and others", "Почта, сообщения и другие", "E-Mail, Nachrichten und andere", "Correo, mensajes y otras", "Courrier, messages et autres",
+          "E-mail, mensagens e outros", "Thư, tin nhắn và ứng dụng khác", "邮件、消息和其他应用" },
+        { "Nothing here takes what the app shares", "Поделиться этим здесь не с чем", "Hier gibt es keine App, die das annimmt", "Aquí no hay ninguna aplicación que lo acepte",
+          "Aucune application ici ne l'accepte", "Nenhum app aqui aceita isso", "Không có ứng dụng nào ở đây nhận nội dung này", "这里没有可以接收此内容的应用" },
+        { "The app's file could not be read", "Не удалось прочитать файл приложения", "Die Datei der App konnte nicht gelesen werden", "No se ha podido leer el archivo de la aplicación",
+          "Impossible de lire le fichier de l'application", "Não foi possível ler o arquivo do app", "Không đọc được tệp của ứng dụng", "无法读取应用的文件" },
         { "New folder", "Новая папка", "Neuer Ordner", "Nueva carpeta", "Nouveau dossier", "Nova pasta", "Thư mục mới", "新建文件夹" },
         { "Use this folder", "Использовать эту папку", "Diesen Ordner verwenden", "Usar esta carpeta", "Utiliser ce dossier", "Usar esta pasta", "Dùng thư mục này", "使用此文件夹" },
         { "Shared storage", "Общее хранилище", "Gemeinsamer Speicher", "Almacenamiento compartido", "Stockage partagé", "Armazenamento compartilhado", "Bộ nhớ dùng chung", "共享存储" },
@@ -451,7 +468,40 @@ public final class Words {
           "Dùng khóa truy cập trên thiết bị khác",
           "使用其他设备上的通行密钥" },
         { "Close", "Закрыть", "Schließen", "Cerrar", "Fermer", "Fechar", "Đóng", "关闭" },
+        { "Save", "Сохранить", "Speichern", "Guardar", "Enregistrer", "Salvar", "Lưu", "保存" },
+        { "Nothing here opens this file", "Открыть этот файл здесь нечем", "Hier gibt es keine App, die diese Datei öffnet", "Aquí no hay ninguna aplicación que abra este archivo",
+          "Aucune application ici n'ouvre ce fichier", "Nenhum app aqui abre este arquivo", "Không có ứng dụng nào ở đây mở được tệp này", "这里没有可以打开此文件的应用" },
+        { "Photos, documents and others", "Фотографии, документы и другие", "Fotos, Dokumente und andere", "Fotos, documentos y otros", "Photos, documents et autres", "Fotos, documentos e outros",
+          "Ảnh, tài liệu và các ứng dụng khác", "照片、文档等" },
+        { "Wallpaper", "Обои", "Hintergrundbild", "Fondo de pantalla", "Fond d'écran", "Papel de parede", "Hình nền", "壁纸" },
+        { "Set wallpaper", "Установить как обои", "Als Hintergrund festlegen", "Establecer fondo de pantalla", "Définir le fond d'écran", "Definir papel de parede", "Đặt hình nền", "设置壁纸" },
+        { "Home screen", "Главный экран", "Startbildschirm", "Pantalla de inicio", "Écran d'accueil", "Tela inicial", "Màn hình chính", "主屏幕" },
+        { "Lock screen", "Экран блокировки", "Sperrbildschirm", "Pantalla de bloqueo", "Écran de verrouillage", "Tela de bloqueio", "Màn hình khóa", "锁定屏幕" },
+        { "Home and lock screens", "Главный экран и экран блокировки", "Start- und Sperrbildschirm", "Pantallas de inicio y de bloqueo", "Écrans d'accueil et de verrouillage", "Telas inicial e de bloqueio",
+          "Màn hình chính và màn hình khóa", "主屏幕和锁定屏幕" },
+        { "Wallpaper set", "Обои установлены", "Hintergrundbild festgelegt", "Fondo de pantalla establecido", "Fond d'écran défini", "Papel de parede definido", "Đã đặt hình nền", "壁纸已设置" },
+        { "Couldn't set the wallpaper", "Не удалось установить обои", "Hintergrundbild konnte nicht festgelegt werden", "No se ha podido establecer el fondo de pantalla", "Impossible de définir le fond d'écran",
+          "Não foi possível definir o papel de parede", "Không đặt được hình nền", "无法设置壁纸" },
+        { "Print to PDF", "Печать в PDF", "Als PDF drucken", "Imprimir en PDF", "Imprimer en PDF", "Imprimir em PDF", "In ra PDF", "打印为 PDF" },
+        { "Pages: %d", "Страниц: %d", "Seiten: %d", "Páginas: %d", "Pages : %d", "Páginas: %d", "Số trang: %d", "页数：%d" },
+        { "Saved.", "Сохранено.", "Gespeichert.", "Guardado.", "Enregistré.", "Salvo.", "Đã lưu.", "已保存。" },
+        { "Couldn't print.", "Не удалось напечатать.", "Drucken nicht möglich.", "No se ha podido imprimir.", "Impossible d'imprimer.", "Não foi possível imprimir.", "Không in được.", "无法打印。" },
+        { "Equalizer", "Эквалайзер", "Equalizer", "Ecualizador", "Égaliseur", "Equalizador", "Bộ chỉnh âm", "均衡器" },
+        { "Bass", "Басы", "Bass", "Graves", "Basses", "Graves", "Âm trầm", "低音" },
+        { "Width", "Объём", "Breite", "Amplitud", "Largeur", "Amplitude", "Độ rộng", "环绕" },
+        { "Custom", "Свои настройки", "Eigene", "Personalizado", "Personnalisé", "Personalizado", "Tùy chỉnh", "自定义" },
+        { "Normal", "Обычный", "Normal", "Normal", "Normal", "Normal", "Bình thường", "普通" },
+        { "Classical", "Классика", "Klassik", "Clásica", "Classique", "Clássica", "Cổ điển", "古典" },
+        { "Dance", "Танцевальная", "Dance", "Dance", "Dance", "Dance", "Nhạc nhảy", "舞曲" },
+        { "Flat", "Без изменений", "Linear", "Plano", "Plat", "Plano", "Phẳng", "平直" },
+        { "Folk", "Фолк", "Folk", "Folk", "Folk", "Folk", "Dân gian", "民谣" },
+        { "Heavy metal", "Хеви-метал", "Heavy Metal", "Heavy metal", "Heavy metal", "Heavy metal", "Heavy metal", "重金属" },
+        { "Hip-hop", "Хип-хоп", "Hip-Hop", "Hip-hop", "Hip-hop", "Hip-hop", "Hip-hop", "嘻哈" },
+        { "Jazz", "Джаз", "Jazz", "Jazz", "Jazz", "Jazz", "Jazz", "爵士" },
+        { "Pop", "Поп", "Pop", "Pop", "Pop", "Pop", "Pop", "流行" },
+        { "Rock", "Рок", "Rock", "Rock", "Rock", "Rock", "Rock", "摇滚" },
         { "Reload", "Обновить", "Neu laden", "Volver a cargar", "Actualiser", "Atualizar", "Tải lại", "重新加载" },
+        { "Allow all the time", "Разрешить в любом режиме", "Immer zulassen", "Permitir siempre", "Toujours autoriser", "Permitir o tempo todo", "Luôn cho phép", "始终允许" },
         { "Copy link", "Копировать ссылку", "Link kopieren", "Copiar enlace", "Copier le lien", "Copiar link", "Sao chép liên kết", "复制链接" },
         { "Link copied", "Ссылка скопирована", "Link kopiert", "Enlace copiado", "Lien copié", "Link copiado", "Đã sao chép liên kết", "链接已复制" },
         { "Open in the phone's browser", "Открыть в браузере телефона", "Im Browser des Telefons öffnen", "Abrir en el navegador del teléfono", "Ouvrir dans le navigateur du téléphone",
@@ -521,11 +571,18 @@ public final class Words {
         String language = Locale.getDefault().getLanguage();
         for (int l = 0; l < LANGUAGES.length; l++) {
             if (!LANGUAGES[l].equals(language)) continue;
-            for (String[] w : ALL) if (w[0].equals(english)) return w[l + 1];
+            for (String[] w : ALL) if (w[0].equals(english)) return here(w[l + 1]);
             android.util.Log.w("Megler", "words: no \"" + english + "\" in the table");
             break;
         }
-        return english;
+        return here(english);
+    }
+
+    /** What the phone's own system is called. The words are written of Windows, and on another system say that one's name in its place ("Windows apps", "BlackBerry apps"). */
+    private static final String SYSTEM = Native.systemName();
+    public static boolean onWindows() { return "Windows".equals(SYSTEM); }
+    public static String here(String text) {
+        return onWindows() || !text.contains("Windows") ? text : text.replace("Windows'", SYSTEM + "'s").replace("Windows", SYSTEM);
     }
 
     /** The same with values put in, numbers as the language writes them. */

@@ -18,7 +18,11 @@
   <asset path="assets">assets</asset>
   <asset path="android-root.tar">android-root.tar</asset>
   <asset path="android-root.stamp">android-root.stamp</asset>
+  <asset path="android-large">android-large</asset>
+  <asset path="android-large.txt">android-large.txt</asset>
   <asset path="version.txt">version.txt</asset>
+  <asset path="library.form">library.form</asset>
+  <asset path="blocks.map">blocks.map</asset>
   <asset path="platform-apps">platform-apps</asset>
   <asset path="google">google</asset>
   <asset path="icon.png">icon.png</asset>
