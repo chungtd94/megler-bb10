@@ -90,6 +90,7 @@ Page {
                     var p = appSettingsDef.createObject();
                     p.pkg = pkg;
                     p.appLabel = a.label;
+                    p.ready = true;
                     nav.push(p);
                 }
             }

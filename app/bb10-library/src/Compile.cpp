@@ -7,8 +7,8 @@
  * On BlackBerry 10 an app's own process cannot be had for that: a card of its BAR lives as long as who asked, and its data is its
  * sandbox's alone. So this app runs the player's --compile itself (player.c), below everything else, and the code is kept in Megler's
  * shared folder, aot/<package>, where the app's process takes it from. Those of the home screen that have none for this Megler and this APK, the ones used last first: when the
- * library has nothing else to do, and with it in the background too. An app can be opened meanwhile: it runs without, and is compiled later; and while one is in front of its
- * user, nothing is compiled (inFront below).
+ * library has nothing else to do, and with it in the background too. An app that is open is compiled too, and has its new code from its next start on (app/bb10/aot.c); while one is in front of
+ * its user no compile begins (inFront below), and one that has begun stands still, or ends where the phone has not the memory for both, to be gone on with after it.
  *
  * Two at a time, where the phone has the memory: one thread does much of what a compile is once it takes the code of the last one (docs/ART-PLAN.md), and waits for the flash.
  */
@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static QString sharedPath(const QString &rel) { return QString("/accounts/1000/shared/misc/megler/") + rel; }
@@ -74,7 +75,7 @@ static bool wanted(const QString &package) { return QFile::exists(sharedPath("ao
 
 /*
  * The app in front of its user, as the players say it (app/bb10/player.c, in_front: it holds a lock on this file, which has its name); empty where there is none.
- * A compile beside it would have the flash and the memory it needs: it waits, and one under way ends of it by itself (exit 6), to be gone on with after the app.
+ * A compile beside it would have the flash and the memory it needs: it waits, and one under way sees to that itself (player_compile_rests; exit 6: it ended of it).
  */
 static QString inFront()
 {
@@ -179,6 +180,52 @@ void Library::compileMissing()
     compileNext();
 }
 
+static qint64 freeSpace()
+{
+    struct statvfs v;
+    return statvfs(sharedPath("aot").toUtf8().constData(), &v) == 0 ? qint64(v.f_bavail) * v.f_frsize : 0;
+}
+
+/*
+ * How often the compile of this very code has failed. It was asked for once: Play Store's failed on a Passport whose user was just making room, and it had no code from then on (2026-12-28). The
+ * flash may have been full, or what the app noted of itself broken, which the core drops as a compile by it fails; so it is tried three times.
+ */
+enum { FAILS_MOST = 3 };
+static QString failsFile(const QString &package) { return sharedPath("aot/" + package + ".failed"); }
+int Library::failed(const QString &package, bool once) const
+{
+    const QString was = text(failsFile(package)), code = codeOf(package);
+    int n = was.section('|', 0, 0) == code ? was.section('|', 1, 1).toInt() : 0;
+    if (once) textTo(failsFile(package), code + "|" + QString::number(++n));
+    return n;
+}
+
+/*
+ * Whether an app is to be compiled in the folder its code is in: where it has code that stays, and is looked through for this Megler's records alone; and where the flash has no room for the code
+ * there is and as much again beside it.
+ */
+bool Library::inPlace(const QString &package) const
+{
+    if (made(package) == codeOf(package) && !wanted(package)) return true;
+    qint64 code = 0;
+    foreach (const QFileInfo &f, QDir(sharedPath("aot/" + package + "/dalvik-cache/arm")).entryInfoList(QDir::Files)) code += f.size();
+    return code > 0 && freeSpace() < code + (qint64(350) << 20);
+}
+
+/* What was compiled for apps that Megler has no more goes, and what a Megler that was closed in the middle left. */
+void Library::clearCompiled() const
+{
+    foreach (const QString &name, QDir(sharedPath("aot")).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString pkg = name.endsWith(".next") ? name.left(name.length() - 5) : name;
+        const bool code = QFile::exists(sharedPath("aot/" + name + "/lock")) && pkg.contains('.');
+        if (name.startsWith("work")) takeAway(sharedPath("aot/" + name));
+        else if (code && !QFile::exists(sharedPath("apks/" + pkg + ".apk"))) {
+            log("library: compile: " + pkg + " is not in Megler any more: its code goes");
+            takeAway(sharedPath("aot/" + name));
+        }
+    }
+}
+
 void Library::compileNext()
 {
     const int now = compilesNow();
@@ -202,6 +249,12 @@ void Library::compileNext()
         return;
     }
     m_compileRests = false;
+    /* (The code of a large app is 50 to 150 MB, and BlackBerry 10 itself wants some room.) */
+    if (freeSpace() < (qint64(250) << 20)) {
+        log(QString("library: compile: %1 MB are free on the flash, too few: later").arg(freeSpace() >> 20));
+        m_compileWait->start(600000);
+        return;
+    }
     const QString front = inFront();
     if (!front.isEmpty() && !m_front && m_askedBy.value(m_toCompile.first()) != front) {
         if (m_compileWaitsFor != front) log(QString("library: compile: %1 is in front: %2 to be compiled after it").arg(front).arg(m_toCompile.size()));
@@ -225,9 +278,8 @@ void Library::compileNext()
     }
     const int which = m_compiles[0].process ? 1 : 0;
     Compile &c = m_compiles[which];
-    /* (Those of a Megler that was closed in the middle.) */
     static bool looked = false;
-    if (!looked) foreach (const QString &left, QDir(sharedPath("aot")).entryList(QStringList() << "work*", QDir::Dirs)) takeAway(sharedPath("aot/" + left));
+    if (!looked) clearCompiled();
     looked = true;
     c.folder = compileFolder(which);
     const QString apk = sharedPath("apks/" + pkg + ".apk");
@@ -237,6 +289,8 @@ void Library::compileNext()
     args << "--data" << c.folder << "--root" << sharedPath("android") << "--compile";
     if (!front.isEmpty()) args << "--beside" << front;
     if (!m_toCompile.isEmpty() || now) args << "--more";
+    if (now) args << "--second";
+    if (inPlace(pkg)) args << "--in-place";
     c.package = pkg;
     c.percent = -1;
     c.needs = compileNeeds(pkg);
@@ -275,11 +329,15 @@ void Library::onCompiled(int code, QProcess::ExitStatus status)
     const QString pkg = m_compiles[which].package;
     m_compiles[which].process->deleteLater();
     m_compiles[which].process = 0;
-    log(QString("library: compile %1: %2").arg(pkg, status != QProcess::NormalExit ? QString("its process ended") : code == 0 ? QString("done") : code == 3 ? QString("the app runs: later") : code == 6 ? QString("an app is in front: after it")
+    log(QString("library: compile %1: %2").arg(pkg, status != QProcess::NormalExit ? QString("its process ended") : code == 0 ? QString("done") : code == 3 ? QString("later") : code == 6 ? QString("an app is in front: after it")
                                                                                                                                   : QString("ended with %1").arg(code)));
     takeAway(m_compiles[which].folder);
-    if (status == QProcess::NormalExit && (code == 0 || code == 1 || code == 4)) {
+    /* (The code an app had until now: aot.c's player_code_put.) */
+    foreach (const QString &old, QDir(sharedPath("aot")).entryList(QStringList() << "work-*", QDir::Dirs)) takeAway(sharedPath("aot/" + old));
+    if (status == QProcess::NormalExit && code == 1) log(QString("library: compile %1: failed, %2 MB free on the flash").arg(pkg).arg(freeSpace() >> 20));
+    if (status == QProcess::NormalExit && (code == 0 || code == 4 || (code == 1 && failed(pkg, true) >= FAILS_MOST))) {
         /* (Compiled; or it cannot be: not tried again until the app or Megler is another.) */
+        if (code != 1) QFile::remove(failsFile(pkg));
         /* (An app without code of its own has no such folder, and was asked for at every look.) */
         QDir().mkpath(sharedPath("aot/" + pkg));
         textTo(sharedPath("aot/" + pkg + "/made"), codeOf(pkg));
@@ -289,9 +347,9 @@ void Library::onCompiled(int code, QProcess::ExitStatus status)
     } else if (status == QProcess::NormalExit && code == 6) {
         if (!m_toCompile.contains(pkg)) m_toCompile.prepend(pkg);
     } else {
-        /* (The app runs, or the process was ended: once more in a while.) */
+        /* (It is being compiled already, or runs, or the process was ended, or the compile failed: once more in a while.) */
         if (!m_notCompiled.contains(pkg)) m_notCompiled << pkg;
-        QTimer::singleShot(120000, this, SLOT(compileAgain()));
+        QTimer::singleShot(code == 1 ? 600000 : 120000, this, SLOT(compileAgain()));
     }
     emit statusChanged();
     emit appsChanged();
@@ -309,6 +367,7 @@ void Library::onFront()
 {
     m_front = true;
     m_frontFor.start();
+    handedOver();
     if (m_compileWait->isActive()) {
         m_compileWait->stop();
         compileNext();

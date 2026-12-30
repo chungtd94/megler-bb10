@@ -17,6 +17,8 @@
  *     the end of the buffer (1413248 bytes for 1280x736: one and a half of it, and 128): Spotify ended at its first video.
  *   Any other: FFmpeg decodes.
  *
+ * One that fails, or takes nothing more, is given up (player_omx_abandon), and codec.c has FFmpeg go on where it stopped.
+ *
  * A thread of the decoder's own takes each filled output buffer, makes it a plain NV12 picture of the shell's memory and gives the buffer back at once, so the app never
  * holds the decoder's memory; it also answers the component's events (a new picture size: the output port disabled, its
  * buffers freed, enabled with new ones), which must not be acted on inside the component's own callbacks.
@@ -33,6 +35,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #if defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -280,7 +283,7 @@ typedef struct omx_decoder {
     bool tiles;                                /* its pictures are in tiles, not in plain rows */
     unsigned out_size;
     omx_picture *head, *tail;
-    int npictures, fed;
+    int npictures, fed, gave;                  /* pictures waiting; access units taken; pictures made of them */
     int matrix;                                /* its colours', as its stream says (sps_read); 0 not said yet */
     unsigned shown_w, shown_h;                 /* its pictures', as the stream says; 0 not said yet */
     player_vpool *pool;                        /* video.c's, of its pictures */
@@ -290,7 +293,22 @@ typedef struct omx_decoder {
 
 static pthread_mutex_t g_all_lock = PTHREAD_MUTEX_INITIALIZER;
 static omx_decoder *g_all;
+/*
+ * How the phone's decoder does. One that fails before it has made ten pictures is, on a Passport, followed by others that do (hardware error 80001009, half of them within a tenth of a second): none is
+ * opened for a while then, each time for longer, and FFmpeg decodes, which that phone does with ease. One that fails in the middle of a video had, as a rule, only that video to blame: another may be had
+ * at once, and this video has it back at a key frame some seconds later.
+ */
+static volatile int g_bad;                     /* such failures in a row */
+static volatile long g_bad_until, g_refused_until;     /* now_s: not opened before; not asked for again at a key frame before */
+static int g_leaving;                          /* let go of by player_omx_abandon, and not closed yet. Under g_all_lock */
 static volatile bool g_ending;                 /* the process ends: what is open is given back (player_omx_end) */
+
+static long now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec + 1;
+}
 
 static OMX_ERRORTYPE on_event(OMX_HANDLETYPE c, OMX_PTR app, OMX_EVENTTYPE e, OMX_U32 d1, OMX_U32 d2, OMX_PTR data)
 {
@@ -499,6 +517,7 @@ static void picture_of(omx_decoder *d, OMX_BUFFERHEADERTYPE *b)
     d->tail = p;
     d->npictures++;
     pthread_mutex_unlock(&d->lock);
+    if (++d->gave == 30) g_bad = 0;
 }
 
 /* The output port made anew for a new picture size: disabled, its buffers freed, enabled with buffers of the new size. */
@@ -589,6 +608,10 @@ void *player_omx_open(const megler_codec_format *fmt)
     omx_decoder *d;
     int i;
     if (!player_omx_available() || g_ending || g_unread) return NULL;
+    if (now_s() < g_bad_until) {
+        player_log("omx: the phone's H.264 decoder failed %d times in a row, and is not asked for %ld s: FFmpeg decodes", g_bad ? g_bad : 1, g_bad_until - now_s());
+        return NULL;
+    }
     d = (omx_decoder *)calloc(1, sizeof(*d));
     if (!d) return NULL;
     pthread_mutex_init(&d->lock, NULL);
@@ -597,6 +620,7 @@ void *player_omx_open(const megler_codec_format *fmt)
     d->port_cmd = -1;
     if (p_get(&d->h, (OMX_STRING) "OMX.qcom.video.decoder.avc", d, &cb) != OMX_ErrorNone || !d->h) {
         player_log("omx: the phone's H.264 decoder not had (another app or player may hold it): FFmpeg decodes");
+        g_refused_until = now_s() + 10;
         free(d);
         return NULL;
     }
@@ -658,7 +682,7 @@ void *player_omx_open(const megler_codec_format *fmt)
     return d;
 }
 
-static bool own_flag(const char *name)
+bool player_own_flag(const char *name)
 {
     char path[1100];
     struct stat st;
@@ -674,7 +698,7 @@ static void dump(omx_decoder *d, const uint8_t *data, size_t size)
 {
     static int on = -1, fails, decoders;
     char path[1100];
-    if (on < 0) on = own_flag("omx-dump"), fails = own_flag("omx-fail");
+    if (on < 0) on = player_own_flag("omx-dump"), fails = player_own_flag("omx-fail");
     if (fails && d->fed == 100) d->failed = true;
     if (!on) return;
     if (!d->dumped) {
@@ -694,7 +718,7 @@ bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_u
     size_t at = 0;
     unsigned shown_w = 0, shown_h = 0;
     int matrix;
-    if (g_ending) return false;
+    if (g_ending) return true;                 /* (and shows nothing) */
     dump(d, data, size);
     if ((matrix = sps_read(data, size, &shown_w, &shown_h)) >= 0 && (matrix != d->matrix || shown_w != d->shown_w || shown_h != d->shown_h)) {
         pthread_mutex_lock(&d->lock);
@@ -708,10 +732,14 @@ bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_u
         OMX_BUFFERHEADERTYPE *b;
         size_t n;
         pthread_mutex_lock(&d->lock);
-        if (!WAIT_FOR(d, d->nin_free > 0 || d->failed, 2000) || d->failed) {
+        if (!WAIT_FOR(d, d->nin_free > 0 || d->failed || g_ending, 1000) || d->failed) {
             pthread_mutex_unlock(&d->lock);
-            player_log("omx: no input buffer came back in 2 s%s: a sample dropped", d->failed ? " (the decoder failed)" : "");
-            return false;
+            if (!d->failed) player_log("omx: the decoder has taken nothing for a second, %d access units and %d pictures after its beginning", d->fed, d->gave);
+            return g_ending;
+        }
+        if (g_ending) {
+            pthread_mutex_unlock(&d->lock);
+            return true;
         }
         b = d->in[d->in_free[--d->nin_free]];
         pthread_mutex_unlock(&d->lock);
@@ -728,15 +756,16 @@ bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_u
     return true;
 }
 
-void player_omx_drain(void *dec)
+bool player_omx_drain(void *dec)
 {
     omx_decoder *d = (omx_decoder *)dec;
     OMX_BUFFERHEADERTYPE *b;
-    if (d->failed) return;
+    bool out;
+    if (g_ending) return true;
     pthread_mutex_lock(&d->lock);
-    if (!WAIT_FOR(d, d->nin_free > 0, 2000)) {
+    if (!WAIT_FOR(d, d->nin_free > 0 || d->failed, 1000) || d->failed) {
         pthread_mutex_unlock(&d->lock);
-        return;
+        return false;
     }
     b = d->in[d->in_free[--d->nin_free]];
     d->eos = d->eos_out = false;
@@ -749,8 +778,11 @@ void player_omx_drain(void *dec)
        every picture before it queued, as FFmpeg's drain gives everything at once -- the component's own EOS event came before
        the last pictures were, and the stream's last three were lost) */
     pthread_mutex_lock(&d->lock);
-    WAIT_FOR(d, d->eos_out, 2000);
+    WAIT_FOR(d, d->eos_out || d->failed || g_ending, 2000);
+    out = d->eos_out;
     pthread_mutex_unlock(&d->lock);
+    if (!out && !d->failed && !g_ending) player_log("omx: the stream's end did not come out in 2 s, %d access units and %d pictures after its beginning", d->fed, d->gave);
+    return out || g_ending;
 }
 
 void *player_omx_pull(void *dec, megler_codec_picture *out)
@@ -807,13 +839,22 @@ void player_omx_flush(void *dec)
     pthread_mutex_unlock(&d->lock);
     OMX_SendCommand(d->h, OMX_CommandFlush, OMX_ALL, NULL);
     pthread_mutex_lock(&d->lock);
-    WAIT_FOR(d, d->flushed >= 2, 2000);
+    if (!WAIT_FOR(d, d->flushed >= 2 || d->failed || g_ending, 1000)) {
+        player_log("omx: the decoder has not let go of what it had in a second, asked to");
+        d->failed = true;
+    }
     d->eos = d->eos_out = false;
     pthread_mutex_unlock(&d->lock);
     drop_pictures(d);
 }
 
 bool player_omx_failed(void *dec) { return ((omx_decoder *)dec)->failed; }
+
+bool player_omx_well(void)
+{
+    const long now = now_s();
+    return now >= g_bad_until && now >= g_refused_until && !g_ending && !g_unread && player_omx_available();
+}
 
 /*
  * The decoders still open given back to the phone as the process ends. The phone's video service (videoCore) does not hear of a process' end: what it had stays taken,
@@ -855,6 +896,9 @@ void player_omx_end(void)
     static sem_t over;
     struct timespec t;
     pthread_t thread;
+    int i;
+    /* (One that is being closed after it had failed is no more among them, and is the phone's to have back too.) */
+    for (i = 0; i < 20 && g_leaving > 0; i++) usleep(50000);
     if ((!g_all && !player_omxenc_any()) || __sync_lock_test_and_set(&g_ending, true)) return;
     sem_init(&over, 0, 0);
     if (pthread_create(&thread, NULL, end_main, &over) != 0) return;
@@ -890,6 +934,7 @@ static void close_decoder(omx_decoder *d)
     WAIT_FOR(d, d->state == OMX_StateLoaded, 2000);
     pthread_mutex_unlock(&d->lock);
     p_free(d->h);
+    if (!d->failed) g_refused_until = 0;       /* (another may be had now) */
     drop_pictures(d);
     player_video_pool_done(&d->pool);
     if (d->dumped) fclose(d->dumped);
@@ -901,6 +946,42 @@ static void close_decoder(omx_decoder *d)
 void player_omx_close(void *dec)
 {
     omx_decoder *d = (omx_decoder *)dec;
-    player_log("omx: the decoder closed after %d access units", d->fed);
+    player_log("omx: the decoder closed after %d access units, %d pictures", d->fed, d->gave);
     close_decoder(d);
+}
+
+static void *leave_main(void *arg)
+{
+    const long from = now_s();
+    close_decoder((omx_decoder *)arg);
+    pthread_mutex_lock(&g_all_lock);
+    g_leaving--;
+    pthread_mutex_unlock(&g_all_lock);
+    if (now_s() - from > 1) player_log("omx: the decoder that failed took %ld s to be closed", now_s() - from);
+    return NULL;
+}
+
+/* It has failed, or takes nothing more. (Its pictures were taken out before. One that answers no more is waited for by its closing, three times for seconds.) */
+void player_omx_abandon(void *dec)
+{
+    omx_decoder *d = (omx_decoder *)dec;
+    pthread_t t;
+    int wait = 0;
+    pthread_mutex_lock(&d->lock);
+    d->failed = true;
+    pthread_cond_broadcast(&d->cond);
+    pthread_mutex_unlock(&d->lock);
+    if (d->gave < 10) {
+        g_bad++;
+        wait = g_bad == 1 ? 3 : g_bad == 2 ? 30 : g_bad == 3 ? 120 : 600;
+        g_bad_until = now_s() + wait;
+    }
+    g_refused_until = now_s() + 5;
+    player_log("omx: the decoder given up after %d access units, %d pictures; another in %d s at the soonest", d->fed, d->gave, wait);
+    player_video_pool_done(&d->pool);
+    pthread_mutex_lock(&g_all_lock);
+    g_leaving++;
+    pthread_mutex_unlock(&g_all_lock);
+    if (pthread_create(&t, NULL, leave_main, d) == 0) pthread_detach(t);
+    else leave_main(d);
 }

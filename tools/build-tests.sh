@@ -599,6 +599,12 @@ if [ "$MODE" = arm ]; then
           note "the Java test app phoenix (build/guest/java/phoenix.apk), through megler_run: run $run, the app restarting its process as ProcessPhoenix does"
           java_run phoenix phoenix - 0 480x800@160 "$run"
         done
+        # (And as ProcessPhoenix 3 does, whose activity ends the main process itself: on a folder of their own.)
+        step "rm -rf $WB/java-data-phoenix"
+        for run in kills killed; do
+          note "the Java test app phoenix (build/guest/java/phoenix.apk), through megler_run: run $run, the app's main process ended by its activity of :phoenix"
+          java_run phoenix phoenix - 0 480x800@160 "$run"
+        done
       fi
       # Isolated processes (`isoproc`), as Chrome's renderers: an isolated service bound as two instances, each a process with
       # its own copy of the app's native library (mg_java_tests.c: run_isoproc).
@@ -643,6 +649,12 @@ if [ "$MODE" = arm ]; then
           fi
           step "rm -rf $WB/java-data-gms-host && ${stands}MG_JAVA_GMS_APK=$WB/gms-own.apks $Q --java gms-host $WB/gms-host.apk $WB/java-data-gms-host $WB/android-root - 0 480x800@160 $answer"
         done
+      fi
+      # Google's settings as an app reads them, beside a stand-in for Google Services Framework (mg_java_tests.c, run_gsettings).
+      if [ -f "$ROOT/build/guest/java/gsettings.apk" ] && [ -f "$ROOT/build/guest/java/gsfstand.apk" ]; then
+        job gsettings "gsfstand java" "Google's settings"
+        note "the Java test app gsettings (build/guest/java/gsettings.apk), beside the stand-in for Google Services Framework (gsfstand.apk)"
+        step "rm -rf $WB/java-data-gsettings && MG_JAVA_GSF_APK=$WB/gsfstand.apk $Q --java gsettings $WB/gsettings.apk $WB/java-data-gsettings $WB/android-root - 0 480x800@160"
       fi
       # The app in several APKs, from each of its bundles: unpacked as the shell unpacks one, for a screen of 320 dpi, and run.
       if [ -f "$ROOT/build/guest/java/splits.apks" ] || [ -f "$ROOT/build/guest/java/splits.xapk" ]; then

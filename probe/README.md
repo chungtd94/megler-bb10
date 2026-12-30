@@ -132,9 +132,9 @@ mapping counts for; `discard`, `madvcost` memory given back with its addresses k
 `physleft`, `physcount` memory in one piece (above).
 
 **Files.** `filecost`, `opcpu`, `statcost`, `statbench`, `userstat`, `statgrain` names, times and what an app's user pays more than root;
-`dircost`, `dirextra` listings; `depthcost` what each folder of a path adds; `smallwrites` a small file written over and over; `readbench`, `readfresh`, `coldfile`, `viewbench`,
+`dircost`, `dirextra` listings; `depthcost` what each folder of a path adds; `smallwrites` a small file written over and over; `readbench`, `readfresh`, `coldfile`, `coldways`, `aheadbench`, `viewbench`,
 `mapbench`, `viewwrite`, `textbusy`, `resident` reading, mapping, and what one sees of the other; `faultlock` who waits while a page
-comes in; `renamedir` whether a renamed folder is found by its old name; `shmcow`, `shmperm` shared memory mapped for one process,
+comes in; `makecold` puts files out of memory, for a start as after other apps; `renamedir` whether a renamed folder is found by its old name; `shmcow`, `shmperm` shared memory mapped for one process,
 and who may open whose.
 
 **Code and libraries.** `shmexec`, `secprobe`, `secprobe2`, `privprobe` executable views and how a library's text is filled;
@@ -143,6 +143,8 @@ as its file has it, and Linux's system calls in it.
 
 **Threads.** `sporadic`, `turns` who runs beside threads that compute; `spinhog` what threads that never pause leave of the processors for the phone itself; `futexbench` the stand-in for Linux' futex; `clockprobe`,
 `tlsprobe`, `stackprobe`, `threadmost`, `termwho` clocks, thread locals, stacks, how many, who gets a signal.
+
+**Fingers.** `keysession` whether an app gets the session by which a Passport's keys tell of the fingers on them, and the phone's input devices by their numbers.
 
 **Picture, video, text.** `gpubench`, `blendprobe`, `nv12image` the Adreno 225 and the processor at the same work; `omxprobe`,
 `omxdec` the phone's H.264 decoder; `videounder`, `turnprobe` windows under windows, and turned ones; `shape` what its fonts can do.

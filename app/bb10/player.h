@@ -4,6 +4,7 @@
 
 #include <pthread.h>
 #include <screen/screen.h>
+#include <signal.h>
 #include <stdbool.h>
 
 #include "megler.h"
@@ -52,6 +53,8 @@ void *mg_java_webview_context(void);
 void *mg_java_webview_fence(int id);
 /* The window's buffers for OpenGL ES, made once (egl.c, from acquire_target). */
 bool player_window_gl(int width, int height);
+/* The GPU's window covers the app's own from its first frame on: what the player keeps for that one goes (window.c). */
+void player_window_covered(void);
 /* A window's buffers of `size`, shown over all of it, and its own size as the app is held (window.c). */
 bool player_window_shape(screen_window_t win, const int size[2]);
 
@@ -78,6 +81,7 @@ void player_shot_pixels(const void *pixels, int width, int height, int stride, b
 
 /* audio.c: the sound, and the phone's volume as Android's media volume (the volume's part on the main loop). */
 megler_audio_host player_audio_host(void);
+void player_audio_path(const char *path);                                   /* the device the phone's sound goes to, by its path (devices.c) */
 void player_volume_apply(void);
 
 /* devices.c: sensors, location and microphone; the main loop applies what is wanted and hands over the events. */
@@ -113,19 +117,23 @@ typedef struct player_bitmap_shader {
     int w, h, tile;
 } player_bitmap_shader;
 bool player_shader_bitmap(const void *shader, player_bitmap_shader *out);
+bool player_shader_image(const void *shader, megler_gfx_image *out);
 /* drawbench.c: --tool drawbench, the stand-in's costliest calls in TikTok's feed timed. */
 int player_drawbench(void);
 /* omx.c: H.264 by the phone's own decoder (BB10's OpenMAX IL), codec.c's before FFmpeg; NULL from open where not had. */
 bool player_omx_available(void);
 void *player_omx_open(const megler_codec_format *fmt);
 bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_us, bool config);
-void player_omx_drain(void *dec);
+bool player_omx_drain(void *dec);        /* the end of the stream: every picture is there. False: they did not come */
 void *player_omx_pull(void *dec, megler_codec_picture *out);
 void player_omx_release(void *pic);
 void player_omx_flush(void *dec);
 bool player_omx_failed(void *dec);       /* it takes nothing more: another is to be made */
+void player_omx_abandon(void *dec);      /* and that one is let go of, by a thread of its own: it may take seconds */
+bool player_omx_well(void);              /* the phone's decoder is worth another try: it has not failed just now */
 void player_omx_end(void);               /* the process ends: the decoders still open are the phone's again */
 void player_omx_close(void *dec);
+bool player_own_flag(const char *name);  /* a flag in the app's own folder: <data>/flags/<name> */
 /* omxenc.c: the phone's own H.264 encoder, as megler_codec_host has an encoder. */
 bool player_omxenc_limits(megler_codec_limits *l);
 void *player_omxenc_open(const megler_codec_want *want);
@@ -183,6 +191,7 @@ unsigned char *player_frame_mem(size_t n);
 void player_frame_free(unsigned char *p);
 /* codec.c: MediaCodec and MediaPlayer by FFmpeg (all zero where the player is built without it). */
 megler_codec_host player_codec_host(void);
+int player_codec_try(const char *path);   /* --tool decode */
 megler_media_host player_media_host(void);
 /* folders.c: the phone's shared folders (Download, Pictures, ...) in the app's /sdcard, as Megler's settings say. */
 megler_storage_host player_storage_host(const char *package);
@@ -195,22 +204,38 @@ void player_services(const char *package, const char **gms, const char **gms_spl
 megler_keyboard_host player_keyboard_host(void);
 megler_system_host player_system_host(void);
 void player_keyboard_apply(void);
+/* installs.c: APKs that the app hands over to be installed, until Megler's library has them. */
+void player_installs_host(megler_system_host *h);
+void player_installs_apply(void);
+bool player_installs_event(bps_event_t *ev);
+void player_installs_leave(void);
 /* The app ends: an APK that it handed over last is waited for until Megler's library is asked to install it. Not for the main loop's thread. */
 void player_installs_settle(void);
 /* The app of this name, which is ending, is to be opened again: Megler's library is asked to, by the main loop, and this returns once it was (keyboard.c). */
 void player_start_again(const char *package);
 /* A string of Megler's by its key, in its language (permissions.c). */
 void player_text(const char *key, const char *fallback, char *out, size_t cap);
+/* `word` of it, "{app}" say, by what it stands for. */
+void player_replace(char *s, size_t cap, const char *word, const char *value);
 pthread_t player_main_loop(void);
 bool player_keyboard_event(bps_event_t *ev);
 bool player_keyboard_back(void);
 void player_keyboard_screen(screen_event_t sev);
 bool player_keyboard_arrow(int key);
+bool player_keyboard_typing(void);           /* a text field has the focus: keys are text */
+/* keys.c: fingers on a Passport's keys, which its keyboard feels: the app scrolls by them. `phase` is megler_touch's. */
+void player_keys_begin(void);
+bool player_keys_touch(screen_event_t ev, int type);
+void player_keys_pressed(void);
+void player_keys_gone(void);
+void player_keys_screen(int phase, int id);
+void player_keys_try(float x1, float y1, float x2, float y2, int ms);
 /* input.c: a mouse, a game controller, a keyboard of keys. */
 void player_input_begin(void);
 bool player_input_screen(screen_event_t sev, int type);
 bool player_input_key(screen_event_t sev);
 int player_key_norm(int sym, int cap);
+bool player_has_keys(void);                 /* the phone has keys of its own */
 /* keyboard.c: the screen kept on while the app asks (megler_display_host), or under the flag keep-awake. */
 megler_display_host player_display_host(void);
 void player_awake_apply(void);
@@ -220,6 +245,9 @@ megler_notification_host player_notices_host(const char *package);
 void player_notices_apply(void);
 bool player_notices_event(bps_event_t *ev);
 bool player_notices_invoked(bps_event_t *ev);
+/* One of Megler's own: an APK that waits to be installed (installs.c), by a key of its own; and taken away. From any thread. */
+void player_notice_install(const char *key, const char *title, const char *text, const char *apk);
+void player_notice_gone(const char *key);
 
 /* tool.c: `megler-player --tool ...`, what the library app and the test kit ask (tool.c says what each does). */
 int player_tool(int argc, char **argv);
@@ -248,5 +276,25 @@ bool player_gpu_shows(void);
 void player_gpu_ahead(int width, int height);
 /* The phone is short of memory: the pictures kept in the GPU's memory and not drawn lately go, at the next frame. Any thread. */
 void player_gpu_trim(void);
+/* The apps' code compiled ahead of time (aot.c). */
+#ifndef AOT_FOLDER
+#define AOT_FOLDER "/accounts/1000/shared/misc/megler/aot"
+#endif
+void player_in_front(const char *package, bool now);
+bool player_other_in_front(const char *beside, char *name, size_t cap);
+bool player_code_put(const char *package);
+bool player_code_folder(const char *package, bool background, char *out, size_t cap);
+bool player_code_next(const char *package, bool in_place, char *out, size_t cap);
+bool player_code_made(const char *package);
+bool player_compile_rests(const char *package, const char *beside, bool in_place, unsigned least_mb, volatile sig_atomic_t *left);
+int player_compile_rested(int *seconds);
+void player_compile_suspended(const char *package, bool is);
+
+/* An app out of sight gives its pictures back (hidden.c): soon, by the thread that draws, unless it is seen again before. False: that thread cannot be asked just now. */
+bool player_gpu_give(void);
+/* The app is out of sight now, or seen; whether it is; and the phone's memory runs short meanwhile (hidden.c). */
+void player_hidden(bool hidden);
+bool player_is_hidden(void);
+void player_hidden_short(void);
 
 #endif

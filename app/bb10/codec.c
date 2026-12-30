@@ -7,19 +7,32 @@
  *   MediaCodec   H.264 and H.265 access units in, pictures out as NV12 (FFmpeg's YUV 4:2:0 interleaved; 10-bit H.265 cut
  *                to 8), in display order (FFmpeg reorders: `reorder` 0); AAC and MP3 in, 16-bit sound out, two channels at
  *                most. Two threads a decoder. Said to the app: pictures up to 1280 x 720 at 30 a second, which the Leap's
- *                two cores decode -- ExoPlayer then picks 720p where a stream has more.
+ *                two cores decode -- ExoPlayer then picks 720p where a stream has more. H.264 is the phone's own decoder's
+ *                (omx.c) where it can be had, FFmpeg's from the last key frame on where that one fails.
+ *                VP9 and VP8 are FFmpeg's too, in as many threads as the phone has processors, though the core has libvpx
+ *                for them: a picture of this file's goes to the display as it is (video.c), one of the core's through a
+ *                bitmap and the app's surface, with a new frame of the views for each -- five a second of 720x1280 on a
+ *                Passport, all of them decoded in time. (And FFmpeg's NEON code for them is assembly, libvpx's here is C.)
  *   MediaPlayer  a file the app plays (MP4, Matroska/WebM, Ogg, MP3, AAC, WAV, FLAC): its first video and audio streams,
  *                pictures as RGBA, sound as the file's own 16-bit.
  */
 #include "player.h"
 #include "video.h"
+#include "../../core/src/vpx/mg_vpx.h"
 #if defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef __QNXNTO__
+#include <sys/syspage.h>
+#else
+#include <unistd.h>
+#endif
 
 /* The memory of decoded pictures (player.h), a header of 64 bytes before each with its size; none is kept once no decoder is open. */
 #define SPARE_FRAMES 5
@@ -216,10 +229,46 @@ typedef struct decoder {
     int64_t pending_time;
     bool drained;
     player_vpool *pool;                /* video.c's, of its pictures */
-    int width, height;                 /* what omx was opened with, and the stream's parameter sets as they last came: another of it is made of these */
+    /* H.264, which the phone's own decoder does where it can. What it was opened with, and the stream's parameter sets as they last came: another is made of these. */
+    bool phone;
+    int width, height;
     uint8_t *sets;
     size_t sets_size;
+    /* What came since the last key frame of which the app has had a picture, that one first: another decoder goes on from there (take_over). */
+    struct unit { uint8_t *data; size_t size; int64_t time_us; bool key; } *kept;
+    int nkept, kept_cap, keys;
+    size_t kept_bytes;
+    bool waits;                        /* none could be opened: what comes before the next key frame shows nothing */
+    int64_t seen;                      /* the time of the last picture the app has had, NEVER where none */
 } decoder;
+
+static bool is_vpx(int kind) { return kind == MEGLER_CODEC_VP9 || kind == MEGLER_CODEC_VP8; }
+static bool has_pictures(int kind) { return kind == MEGLER_CODEC_H264 || kind == MEGLER_CODEC_H265 || is_vpx(kind); }
+
+static int g_threads;                  /* --tool decode's, where it asks for so many */
+
+static int processors(void)
+{
+#ifdef __QNXNTO__
+    const int n = _syspage_ptr->num_cpu;
+#else
+    const int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    return g_threads ? g_threads : n < 2 ? 2 : n > 4 ? 4 : n;
+}
+
+/* The flag codec-libvpx in the app's own folder: VP9 and VP8 are the core's libvpx's, as before 0.1.0.82. */
+static bool vpx_here(enum AVCodecID id)
+{
+    static int libvpx = -1;
+    if (libvpx < 0) libvpx = player_own_flag("codec-libvpx");
+    return !libvpx && avcodec_find_decoder(id) != NULL;
+}
+
+#define NEVER INT64_MIN
+#define SEEN 1                         /* a packet's place in its file, which FFmpeg hands on to the picture made of it: one that the app has had already */
+#define KEPT_UNITS 1200
+#define KEPT_BYTES (16u << 20)
 
 static bool MEGLER_CB c_supports(void *user, int kind)
 {
@@ -227,6 +276,8 @@ static bool MEGLER_CB c_supports(void *user, int kind)
     switch (kind) {
     case MEGLER_CODEC_H264: return avcodec_find_decoder(AV_CODEC_ID_H264) != NULL;
     case MEGLER_CODEC_H265: return avcodec_find_decoder(AV_CODEC_ID_HEVC) != NULL;
+    case MEGLER_CODEC_VP9: return vpx_here(AV_CODEC_ID_VP9);
+    case MEGLER_CODEC_VP8: return vpx_here(AV_CODEC_ID_VP8);
     case MEGLER_CODEC_AAC: return avcodec_find_decoder(AV_CODEC_ID_AAC) != NULL;
     case MEGLER_CODEC_MP3: return avcodec_find_decoder(AV_CODEC_ID_MP3) != NULL;
     }
@@ -261,6 +312,68 @@ static int unit_begins(decoder *d, const uint8_t *data, size_t size)
     return slice;
 }
 
+/* None is kept: a key frame comes, or the app goes elsewhere in its stream. */
+static void forget_units(decoder *d)
+{
+    while (d->nkept) free(d->kept[--d->nkept].data);
+    d->kept_bytes = 0;
+    d->keys = 0;
+}
+
+/* The unit whose picture the app had last (-1: none that is kept), and the key frames around it: the one it is made from, and the next. Pictures of what stands before a key frame are all shown before its. */
+static int last_seen(const decoder *d, int *from, int *to)
+{
+    int i, k;
+    for (i = d->nkept - 1; i >= 0 && d->kept[i].time_us != d->seen; i--) {}
+    if (i < 0) return -1;
+    for (k = i; k > 0 && !d->kept[k].key; k--) {}
+    *from = k;
+    for (k = i + 1; k < d->nkept && !d->kept[k].key; k++) {}
+    *to = k;
+    return i;
+}
+
+/* `slice` is what unit_begins said of it. (More than fits, with no key frame for so long: nothing, and the next one is waited for.) */
+static void keep_unit(decoder *d, const uint8_t *data, size_t size, int64_t time_us, int slice)
+{
+    uint8_t *copy;
+    int from, to, i;
+    if (!d->nkept && slice != 5) return;
+    /* (A key frame's picture was shown: what was before that key frame is nobody's any more.) */
+    if (d->keys > 1 && last_seen(d, &from, &to) >= 0 && from > 0) {
+        for (i = 0; i < from; i++) {
+            d->keys -= d->kept[i].key;
+            d->kept_bytes -= d->kept[i].size;
+            free(d->kept[i].data);
+        }
+        memmove(d->kept, d->kept + from, sizeof(*d->kept) * (size_t)(d->nkept -= from));
+    }
+    if (d->nkept == KEPT_UNITS || d->kept_bytes + size > KEPT_BYTES) {
+        forget_units(d);
+        if (slice != 5) return;
+    }
+    if (d->nkept == d->kept_cap) {
+        const int cap = d->kept_cap ? d->kept_cap * 2 : 64;
+        struct unit *more = (struct unit *)realloc(d->kept, sizeof(*more) * (size_t)cap);
+        if (more) {
+            d->kept = more;
+            d->kept_cap = cap;
+        }
+    }
+    copy = d->nkept < d->kept_cap ? (uint8_t *)malloc(size + !size) : NULL;
+    if (!copy) {
+        forget_units(d);
+        return;
+    }
+    memcpy(copy, data, size);
+    d->kept[d->nkept].data = copy;
+    d->kept[d->nkept].size = size;
+    d->kept[d->nkept].key = slice == 5;
+    d->keys += slice == 5;
+    d->kept[d->nkept++].time_us = time_us;
+    d->kept_bytes += size;
+}
+
 static bool ffmpeg_open(decoder *d, const megler_codec_format *fmt);
 
 static void *codec_open(void *user, int kind, const megler_codec_format *fmt)
@@ -271,8 +384,10 @@ static void *codec_open(void *user, int kind, const megler_codec_format *fmt)
     d->kind = kind;
     d->width = fmt->width;
     d->height = fmt->height;
+    d->seen = NEVER;
     /* (H.264 by the phone's own decoder where it is had: omx.c; FFmpeg where not) */
-    if (kind == MEGLER_CODEC_H264) {
+    if (kind == MEGLER_CODEC_H264 && player_omx_available()) {
+        d->phone = true;
         if (fmt->config && fmt->config_size) unit_begins(d, fmt->config, fmt->config_size);
         d->omx = player_omx_open(fmt);
     }
@@ -284,41 +399,100 @@ static void *codec_open(void *user, int kind, const megler_codec_format *fmt)
     return d;
 }
 
+static void format_of(const decoder *d, megler_codec_format *fmt)
+{
+    memset(fmt, 0, sizeof(*fmt));
+    fmt->width = d->width;
+    fmt->height = d->height;
+    fmt->config = d->sets;
+    fmt->config_size = d->sets_size;
+}
+
+static void queue_picture(decoder *d, picture *p)
+{
+    p->next = NULL;
+    if (d->tail) d->tail->next = p;
+    else d->head = p;
+    d->tail = p;
+}
+
+static bool ffmpeg_push(decoder *d, const uint8_t *data, size_t size, int64_t time_us, bool seen);
+static void take_out(decoder *d);
+
 /*
- * The phone's decoder has failed (a broken stream can make it: omx.c said how) and takes nothing more. Another in its place at the next key frame, given the stream's
- * parameter sets first, or FFmpeg's where there is none to be had; until then what comes is taken and shows nothing. An app goes on feeding the one it has -- TikTok
- * Lite all its videos --, and it stayed failed.
+ * The phone's decoder has failed, or takes nothing more (omx.c said how): on a Passport of 2026-12-28 at one video in three, as it began or in the middle. FFmpeg goes on in its place at once, given all
+ * that came since the last key frame, of which it shows what the app has not had: before, nothing was shown until the next key frame, which in TikTok's and YouTube's videos is seconds away, and a decoder
+ * that had only stopped taking anything stood for as long as the app went on asking it. At a later key frame the phone's own is tried again (phone_again).
  */
-static bool omx_again(decoder *d, int slice)
+static bool take_over(decoder *d)
 {
     megler_codec_format fmt;
-    if (slice != 5) return false;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.width = d->width;
-    fmt.height = d->height;
-    fmt.config = d->sets;
-    fmt.config_size = d->sets_size;
-    player_log("codec: the phone's decoder is made anew, at a key frame");
-    player_omx_close(d->omx);
+    megler_codec_picture pic;
+    picture *p;
+    const int n = d->nkept;
+    int i, from_key = 0, to_key = 0, last;
+    const int64_t had = d->seen;
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    /* (What the failed one had ready is good. An omx.c picture is laid out as a picture.) */
+    while ((p = (picture *)player_omx_pull(d->omx, &pic)) != NULL) queue_picture(d, p);
+    if (d->tail) d->seen = d->tail->pic.time_us;
+    last = last_seen(d, &from_key, &to_key);
+    player_omx_abandon(d->omx);
+    d->omx = NULL;
+    d->drained = false;
+    format_of(d, &fmt);
+    if ((d->waits = !ffmpeg_open(d, &fmt))) {
+        d->seen = had;
+        return false;
+    }
+    for (i = 0; i < n; i++) {
+        const bool seen = last >= 0 && (i < from_key || (i < to_key && d->kept[i].time_us <= d->seen));
+        /* (What was shown, and nothing else is made of, need not be decoded.) */
+        d->ctx->skip_frame = seen ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+        ffmpeg_push(d, d->kept[i].data, d->kept[i].size, d->kept[i].time_us, seen);
+    }
+    d->seen = had;
+    d->ctx->skip_frame = AVDISCARD_DEFAULT;
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    player_log("codec: FFmpeg goes on where the phone's decoder stopped: %d access units since the last key frame, in %d ms", n,
+               (int)((to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000));
+    return true;
+}
+
+/* A key frame comes, and the phone's decoder is not being used, though it could: opened again, once what FFmpeg has is out. Where it is not had, FFmpeg's. */
+static void phone_again(decoder *d)
+{
+    megler_codec_format fmt;
+    if (d->ctx) {
+        avcodec_send_packet(d->ctx, NULL);
+        take_out(d);
+        avcodec_free_context(&d->ctx);
+        av_frame_free(&d->frame);
+        player_video_pool_done(&d->pool);          /* (the next one's pictures are of the same size: it takes these) */
+    }
+    d->drained = false;
+    format_of(d, &fmt);
     d->omx = player_omx_open(&fmt);
-    return d->omx || ffmpeg_open(d, &fmt);
+    if (d->omx) player_log("codec: the phone's decoder again, from a key frame on");
+    d->waits = !d->omx && !ffmpeg_open(d, &fmt);
 }
 
 static bool ffmpeg_open(decoder *d, const megler_codec_format *fmt)
 {
     const int kind = d->kind;
     enum AVCodecID id = kind == MEGLER_CODEC_H264 ? AV_CODEC_ID_H264 : kind == MEGLER_CODEC_H265 ? AV_CODEC_ID_HEVC
+                        : kind == MEGLER_CODEC_VP9 ? AV_CODEC_ID_VP9 : kind == MEGLER_CODEC_VP8 ? AV_CODEC_ID_VP8
                         : kind == MEGLER_CODEC_AAC ? AV_CODEC_ID_AAC : kind == MEGLER_CODEC_MP3 ? AV_CODEC_ID_MP3 : AV_CODEC_ID_NONE;
-    /* (VP9 and VP8 are the core's own, libvpx: c_supports says none of them here.) */
     const AVCodec *codec = id == AV_CODEC_ID_NONE ? NULL : avcodec_find_decoder(id);
     if (!codec) return false;
     d->ctx = avcodec_alloc_context3(codec);
     d->frame = av_frame_alloc();
     d->ctx->pkt_timebase = (AVRational){ 1, 1000000 };
-    if (kind == MEGLER_CODEC_H264 || kind == MEGLER_CODEC_H265) {
+    if (has_pictures(kind)) {
         d->ctx->width = fmt->width;
         d->ctx->height = fmt->height;
-        d->ctx->thread_count = 2;
+        d->ctx->thread_count = is_vpx(kind) ? processors() : 2;
         d->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     } else {
         d->ctx->sample_rate = fmt->sample_rate;
@@ -345,13 +519,9 @@ static bool ffmpeg_open(decoder *d, const megler_codec_format *fmt)
 static void take_out(decoder *d)
 {
     while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
-        if (d->kind == MEGLER_CODEC_H264 || d->kind == MEGLER_CODEC_H265) {
-            picture *p = nv12_of(d->frame, &d->pool);
-            if (p) {
-                if (d->tail) d->tail->next = p;
-                else d->head = p;
-                d->tail = p;
-            }
+        if (has_pictures(d->kind)) {
+            picture *p = d->frame->pkt_pos == SEEN ? NULL : nv12_of(d->frame, &d->pool);
+            if (p) queue_picture(d, p);
         } else {
             int16_t *tmp = NULL;
             int cap = 0, n = s16_of(d->frame, &tmp, &cap, 2), ch = d->frame->channels < 2 ? d->frame->channels : 2;
@@ -377,24 +547,27 @@ static void take_out(decoder *d)
 static bool MEGLER_CB c_push(void *user, void *dec, const uint8_t *data, size_t size, int64_t time_us)
 {
     decoder *d = (decoder *)dec;
-    AVPacket *pkt;
-    int r;
     (void)user;
-    if (d->omx) {
+    if (d->phone) {
         const int slice = unit_begins(d, data, size);
-        if (player_omx_failed(d->omx)) {
-            if (!omx_again(d, slice)) return d->omx != NULL;
-            d->drained = false;
-        }
+        if (slice == 5 && !d->omx && (d->waits || player_omx_well())) phone_again(d);
+        keep_unit(d, data, size, time_us, slice);
+        if (d->waits) return true;
     }
     if (d->omx) {
         if (d->drained) {
             player_omx_flush(d->omx);
             d->drained = false;
         }
-        return player_omx_push(d->omx, data, size, time_us, false);
+        return (!player_omx_failed(d->omx) && player_omx_push(d->omx, data, size, time_us, false)) || take_over(d);
     }
-    pkt = av_packet_alloc();
+    return ffmpeg_push(d, data, size, time_us, false);
+}
+
+static bool ffmpeg_push(decoder *d, const uint8_t *data, size_t size, int64_t time_us, bool seen)
+{
+    AVPacket *pkt = av_packet_alloc();
+    int r;
     if (d->drained) {
         avcodec_flush_buffers(d->ctx);
         d->drained = false;
@@ -402,6 +575,7 @@ static bool MEGLER_CB c_push(void *user, void *dec, const uint8_t *data, size_t 
     if (av_new_packet(pkt, (int)size) < 0) { av_packet_free(&pkt); return false; }
     memcpy(pkt->data, data, size);
     pkt->pts = pkt->dts = time_us;
+    pkt->pos = seen ? SEEN : -1;
     for (;;) {
         r = avcodec_send_packet(d->ctx, pkt);
         if (r != AVERROR(EAGAIN)) break;
@@ -422,8 +596,8 @@ static void MEGLER_CB c_drain(void *user, void *dec)
 {
     decoder *d = (decoder *)dec;
     (void)user;
-    if (d->omx) {
-        player_omx_drain(d->omx);
+    if (d->omx && (player_omx_failed(d->omx) || !player_omx_drain(d->omx))) take_over(d);
+    if (d->omx || d->waits) {
         d->drained = true;
         return;
     }
@@ -437,12 +611,15 @@ static void *MEGLER_CB c_pull_picture(void *user, void *dec, megler_codec_pictur
     decoder *d = (decoder *)dec;
     picture *p = d->head;
     (void)user;
-    /* (an omx.c picture is laid out as a picture: c_release_picture frees either) */
-    if (d->omx) return player_omx_pull(d->omx, out);
-    if (!p) return NULL;
-    d->head = p->next;
-    if (!d->head) d->tail = NULL;
-    *out = p->pic;
+    if (p) {
+        d->head = p->next;
+        if (!d->head) d->tail = NULL;
+        *out = p->pic;
+    } else if (d->omx) {
+        /* (an omx.c picture is laid out as a picture: c_release_picture frees either) */
+        p = (picture *)player_omx_pull(d->omx, out);
+    }
+    if (p) d->seen = out->time_us;
     return p;
 }
 
@@ -529,12 +706,10 @@ static void MEGLER_CB c_flush(void *user, void *dec)
 {
     decoder *d = (decoder *)dec;
     (void)user;
-    if (d->omx) {
-        player_omx_flush(d->omx);
-        d->drained = false;
-        return;
-    }
-    avcodec_flush_buffers(d->ctx);
+    forget_units(d);
+    d->seen = NEVER;
+    if (d->omx) player_omx_flush(d->omx);
+    else if (d->ctx) avcodec_flush_buffers(d->ctx);
     d->drained = false;
     while (d->head) {
         picture *p = d->head;
@@ -562,13 +737,11 @@ static void MEGLER_CB c_close(void *user, void *dec)
 static void codec_close(void *user, void *dec)
 {
     decoder *d = (decoder *)dec;
-    free(d->sets);
-    if (d->omx) {
-        player_omx_close(d->omx);
-        free(d);
-        return;
-    }
+    if (d->omx) player_omx_close(d->omx);
+    d->omx = NULL;
     c_flush(user, dec);
+    free(d->sets);
+    free(d->kept);
     player_video_pool_done(&d->pool);
     avcodec_free_context(&d->ctx);
     av_frame_free(&d->frame);
@@ -580,13 +753,13 @@ static void codec_close(void *user, void *dec)
 static bool MEGLER_CB c_limits(void *user, int kind, megler_codec_limits *l)
 {
     (void)user;
-    if (kind != MEGLER_CODEC_H264 && kind != MEGLER_CODEC_H265) return false;
-    /* (H.264 by the phone's own decoder: 1080p at 30, MSM8960's; omx.c) */
-    if (kind == MEGLER_CODEC_H264 && player_omx_available()) {
+    if (!has_pictures(kind)) return false;
+    /* (H.264 by the phone's own decoder: 1080p at 30, MSM8960's; omx.c. VP9 and VP8 in 1080p too where there are four processors, a Passport's.) */
+    if ((kind == MEGLER_CODEC_H264 && player_omx_available()) || (is_vpx(kind) && processors() >= 4)) {
         l->max_width = 1920;
         l->max_height = 1088;
         l->max_rate = 30;
-        l->hardware = true;
+        l->hardware = kind == MEGLER_CODEC_H264;
         return true;
     }
     l->max_width = 1280;
@@ -631,6 +804,99 @@ megler_codec_host player_codec_host(void)
     h.encode_bits = c_encode_bits;
     h.reorder = 0;
     return h;
+}
+
+/* ----------------------------------------------------------------------------------------------------- --tool decode */
+
+static double seconds(clockid_t clock)
+{
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/*
+ * megler-player --tool decode <film.ivf>: how long this phone takes for a film of VP9 or VP8 (ffmpeg -c:v libvpx-vp9 ... film.ivf), as fast as it goes: through the core's libvpx, then through FFmpeg in one
+ * thread, two, and as many as there are processors; each picture turned into NV12 in plain memory, as an app's waits to be shown.
+ */
+int player_codec_try(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t head[32], *data = NULL;
+    long size = 0;
+    int way, kind, all;
+    if (!f || fread(head, 1, 32, f) != 32 || memcmp(head, "DKIF", 4) || fseek(f, 0, SEEK_END) || (size = ftell(f)) <= 44 || !(data = (uint8_t *)malloc((size_t)size)) || fseek(f, 0, SEEK_SET) ||
+        fread(data, 1, (size_t)size, f) != (size_t)size) {
+        printf("decode: %s is no .ivf film\n", path);
+        if (f) fclose(f);
+        free(data);
+        return 1;
+    }
+    fclose(f);
+    kind = !memcmp(data + 8, "VP80", 4) ? MEGLER_CODEC_VP8 : MEGLER_CODEC_VP9;
+    all = processors();
+    printf("decode: %s, %.4s, %dx%d; %d threads at the most\n", path, (const char *)data + 8, data[12] | data[13] << 8, data[14] | data[15] << 8, all);
+    for (way = 0; way < 4; way++) {
+        mg_vpx *v = NULL;
+        void *d = NULL;
+        megler_codec_format fmt;
+        uint8_t *nv12 = NULL;
+        size_t room = 0;
+        double wall, cpu, longest = 0;
+        long at = 32;
+        int n = 0, bad = 0, end;
+        g_threads = way == 0 || way == 3 ? all : way;
+        if (way == 3 && all <= 2) break;
+        memset(&fmt, 0, sizeof(fmt));
+        if (way == 0) v = mg_vpx_open(kind == MEGLER_CODEC_VP9, all);
+        else d = c_open(NULL, kind, &fmt);
+        if (!v && !d) { printf("decode: no decoder\n"); break; }
+        wall = seconds(CLOCK_MONOTONIC);
+        cpu = seconds(CLOCK_PROCESS_CPUTIME_ID);
+        for (end = 0; !end;) {
+            const long bytes = at + 12 <= size ? (long)(data[at] | data[at + 1] << 8 | data[at + 2] << 16 | (uint32_t)data[at + 3] << 24) : 0;
+            const double from = seconds(CLOCK_MONOTONIC);
+            double took;
+            end = bytes <= 0 || at + 12 + bytes > size;
+            if (v) {
+                mg_vpx_picture p;
+                bool shown = false;
+                if (!end && !mg_vpx_decode(v, data + at + 12, (size_t)bytes, &p, &shown)) bad++;
+                if (shown) {
+                    const int w = (p.width + 1) & ~1;
+                    const size_t need = (size_t)w * (size_t)(p.height + 1) * 3 / 2;
+                    if (need > room) {
+                        free(nv12);
+                        nv12 = (uint8_t *)malloc(room = need);
+                    }
+                    if (nv12) mg_vpx_nv12(&p, nv12, w, nv12 + (size_t)w * (size_t)p.height, w);
+                    n++;
+                }
+            } else {
+                megler_codec_picture pic;
+                void *p;
+                if (end) c_drain(NULL, d);
+                else if (!c_push(NULL, d, data + at + 12, (size_t)bytes, n)) bad++;
+                while ((p = c_pull_picture(NULL, d, &pic)) != NULL) {
+                    c_release_picture(NULL, p);
+                    n++;
+                }
+            }
+            at += 12 + bytes;
+            took = seconds(CLOCK_MONOTONIC) - from;
+            if (took > longest) longest = took;
+        }
+        wall = seconds(CLOCK_MONOTONIC) - wall;
+        cpu = seconds(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+        printf("decode: %s, %d thread%s: %d pictures (%d samples refused), %.2f ms each, %.1f a second; %.2f ms of the processors' time each; the longest %.1f ms\n", v ? "libvpx" : "FFmpeg", g_threads,
+               g_threads > 1 ? "s" : "", n, bad, n ? wall * 1000 / n : 0, wall > 0 ? n / wall : 0, n ? cpu * 1000 / n : 0, longest * 1000);
+        mg_vpx_close(v);
+        if (d) c_close(NULL, d);
+        free(nv12);
+    }
+    g_threads = 0;
+    free(data);
+    return 0;
 }
 
 /* ------------------------------------------------------------------------------------------------------- MediaPlayer */
@@ -874,5 +1140,6 @@ megler_media_host player_media_host(void)
 #else
 #include <string.h>
 megler_codec_host player_codec_host(void) { megler_codec_host h; memset(&h, 0, sizeof(h)); return h; }
+int player_codec_try(const char *path) { printf("decode: %s: built without FFmpeg\n", path); return 1; }
 megler_media_host player_media_host(void) { megler_media_host h; memset(&h, 0, sizeof(h)); return h; }
 #endif

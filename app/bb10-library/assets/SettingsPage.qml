@@ -6,6 +6,9 @@ import bb.system 1.2
 Page {
     id: page
     property variant nav
+    // Whether the page is made. A list chooses its first option before it knows the setting, and says so: this page wrote every setting's default as it was opened, and what the user had
+    // chosen was gone (two Passports' logs, 2026-12-28). So nothing is written until then, here and in what is made later (tools/test-library-pages.py).
+    property bool ready: false
 
     titleBar: TitleBar {
         title: megler.t("bb10.settings")
@@ -42,7 +45,7 @@ Page {
                     Option { text: "Tiếng Việt"; value: "vi-VN"; selected: locale.cur == value },
                     Option { text: "中文 (简体)"; value: "zh-CN"; selected: locale.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("megler.locale", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("megler.locale", selectedValue)
             }
             Label { text: megler.t("settings.locale.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -55,7 +58,7 @@ Page {
                     Option { text: megler.t("settings.theme.light"); description: megler.t("settings.theme.light.detail"); value: "0"; selected: theme.cur != "1" },
                     Option { text: megler.t("settings.theme.dark"); description: megler.t("settings.theme.dark.detail"); value: "1"; selected: theme.cur == "1" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.night", selectedValue == "1" ? "1" : "")
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.night", selectedValue == "1" ? "1" : "")
             }
             Label { text: megler.t("bb10.theme.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -68,7 +71,7 @@ Page {
                     Option { text: megler.t("settings.location.phone"); description: megler.t("settings.location.phone.detail"); value: "phone"; selected: location.cur != "place" },
                     Option { text: megler.t("settings.location.set"); value: "place"; selected: location.cur == "place" }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("megler.location", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("megler.location", selectedValue)
             }
             TextField {
                 visible: location.selectedValue == "place"
@@ -77,7 +80,7 @@ Page {
                 inputMode: TextFieldInputMode.NumbersAndPunctuation
                 onTextChanged: {
                     var m = text.replace(/\s/g, "").match(/^(-?\d+(\.\d+)?),(-?\d+(\.\d+)?)$/);
-                    if (m && Math.abs(m[1]) <= 90 && Math.abs(m[3]) <= 180) megler.setSetting("megler.location.place", m[1] + "," + m[3]);
+                    if (page.ready && m && Math.abs(m[1]) <= 90 && Math.abs(m[3]) <= 180) megler.setSetting("megler.location.place", m[1] + "," + m[3]);
                 }
             }
             Label { text: megler.t("settings.location.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
@@ -86,7 +89,7 @@ Page {
             TextField {
                 hintText: megler.t("bb10.timezone.auto")
                 text: megler.setting("megler.timezone")
-                onTextChanged: megler.setSetting("megler.timezone", text.trim())
+                onTextChanged: if (page.ready) megler.setSetting("megler.timezone", text.trim())
             }
             Label { text: megler.t("bb10.timezone.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -104,7 +107,7 @@ Page {
                     Option { text: "400 dpi"; value: "400"; selected: density.cur == value },
                     Option { text: "480 dpi"; value: "480"; selected: density.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.density", selectedValue == "screen" ? "" : selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.density", selectedValue == "screen" ? "" : selectedValue)
             }
             Label { text: megler.t("bb10.density.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -117,7 +120,7 @@ Page {
                     Option { text: megler.t("settings.services.google"); description: megler.googleServicesInstalled() ? megler.t("settings.services.google.detail") : megler.googlePlayBundled() ? megler.t("googlePlay.install") : megler.t("settings.services.google.missing"); value: "google"; selected: services.cur != "microg" },
                     Option { text: "microG"; description: megler.t("settings.services.microg.detail"); value: "microg"; selected: services.cur == "microg" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.chooseGoogleServices(selectedValue, services.cur)
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.chooseGoogleServices(selectedValue, services.cur)
             }
             Label { text: megler.t("settings.services.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
             DropDown {
@@ -128,7 +131,7 @@ Page {
                     Option { text: megler.t("settings.gmsLocation.allow"); description: megler.t("settings.gmsLocation.allow.detail"); value: "allow"; selected: gmsLocation.cur != "deny" },
                     Option { text: megler.t("settings.gmsLocation.deny"); description: megler.t("settings.gmsLocation.deny.detail"); value: "deny"; selected: gmsLocation.cur == "deny" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.gmsLocation", selectedValue == "deny" ? "deny" : "")
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.gmsLocation", selectedValue == "deny" ? "deny" : "")
             }
 
             Header { title: megler.t("settings.folders") }
@@ -143,6 +146,7 @@ Page {
                         c.name = list[i].name;
                         c.text = list[i].name + "  (" + list[i].path.replace("/accounts/1000/shared/", "") + ")";
                         c.checked = list[i].on;
+                        c.ready = true;
                         add(c);
                     }
                 }
@@ -162,7 +166,7 @@ Page {
                     Option { text: "1600"; description: megler.t("settings.render.1600"); value: "1600"; selected: render.cur == "1600" },
                     Option { text: megler.t("settings.render.native"); description: megler.t("settings.render.native.detail"); value: "0"; selected: render.cur == "0" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.renderCap", selectedValue == "1280" ? "" : selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.renderCap", selectedValue == "1280" ? "" : selectedValue)
             }
             Label { text: megler.t("settings.render.footer") + " " + megler.t("settings.applies.megler"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -176,7 +180,7 @@ Page {
                     Option { text: megler.t("settings.background.runs"); description: megler.t("bb10.background.runs.detail"); value: "run"; selected: background.cur != "rest" },
                     Option { text: megler.t("settings.background.rests"); description: megler.t("bb10.background.rests.detail"); value: "rest"; selected: background.cur == "rest" }
                 ]
-                onSelectedValueChanged: if (selectedValue && selectedValue != (background.cur == "rest" ? "rest" : "run")) {
+                onSelectedValueChanged: if (page.ready && selectedValue && selectedValue != (background.cur == "rest" ? "rest" : "run")) {
                     background.cur = selectedValue == "rest" ? "rest" : "";
                     megler.setBackground("", background.cur);
                 }
@@ -208,7 +212,7 @@ Page {
                     }
                 }
                 onCreationCompleted: fill()
-                onSelectedValueChanged: if (selectedValue) megler.setDefault("browser", selectedValue == "own" ? "" : selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setDefault("browser", selectedValue == "own" ? "" : selectedValue)
             }
             Label { text: megler.t("bb10.browser.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -250,7 +254,7 @@ Page {
                     Option { text: megler.t("settings.updates.atStart"); description: megler.t("settings.updates.atStart.detail").replace("GitHub", "GitHub"); value: "start"; selected: ota.cur != "asked" },
                     Option { text: megler.t("settings.updates.whenAsked"); description: megler.t("settings.updates.whenAsked.detail"); value: "asked"; selected: ota.cur == "asked" }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.ota", selectedValue == "asked" ? "asked" : "")
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.ota", selectedValue == "asked" ? "asked" : "")
             }
             Label { text: megler.t("bb10.updates.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -265,7 +269,7 @@ Page {
                     Option { text: megler.t("settings.afterUpdate.all"); description: megler.t("settings.afterUpdate.all.detail"); value: "all"; selected: afterUpdate.cur == "all" || (afterUpdate.cur == "" && megler.afterUpdateListState() == "none") },
                     Option { text: megler.t("settings.afterUpdate.listed"); description: megler.tf("settings.afterUpdate.listed.detail", { "file": afterUpdate.list }); value: "listed"; selected: afterUpdate.cur == "listed" || (afterUpdate.cur == "" && megler.afterUpdateListState() != "none") }
                 ]
-                onSelectedValueChanged: if (selectedValue) megler.setSetting("megler.afterUpdate", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.afterUpdate", selectedValue)
             }
             Label {
                 text: megler.t("settings.afterUpdate.footer") +
@@ -314,7 +318,7 @@ Page {
                     Option { text: "Tiếng Việt"; value: "vi"; selected: language.cur == value },
                     Option { text: "中文 (简体)"; value: "zh-CN"; selected: language.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("megler.language", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("megler.language", selectedValue)
             }
             Label { text: megler.t("settings.language.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
@@ -416,7 +420,8 @@ Page {
             CheckBox {
                 property string name
                 property string pkg
-                onCheckedChanged: megler.setFolder(pkg, name, checked)
+                property bool ready: false
+                onCheckedChanged: if (ready) megler.setFolder(pkg, name, checked)
             }
         }
     ]
@@ -429,6 +434,7 @@ Page {
     }
 
     onCreationCompleted: {
+        ready = true;
         megler.rootChecked.connect(function (ok, text) { rootResult.text = (ok ? megler.t("bb10.root.yes") : megler.t("bb10.root.no")) + "\n\n" + text; });
         megler.finished.connect(probeDone);
     }

@@ -15,7 +15,7 @@ os.makedirs(WORK, exist_ok=True)
 so = os.path.join(WORK, 'gpu.so')
 libdir = subprocess.run(['sh', '-c', 'ldconfig -p | grep "%s " | head -1 | sed "s/.*=> //"' % C.util.find_library('freetype')], stdout=subprocess.PIPE).stdout.decode().strip()
 z = [os.path.join(ROOT, 'core/third_party/zlib', f) for f in ('adler32.c', 'crc32.c', 'deflate.c', 'inflate.c', 'inffast.c', 'inftrees.c', 'trees.c', 'zutil.c', 'compress.c', 'uncompr.c')]
-r = subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-fPIC', '-shared', '-w', '-I' + FT] + ['-I' + os.path.join(ROOT, d) for d in ('tools/pc', 'app/bb10', 'core/include', 'core/src', 'core/third_party/zlib')] + ['-o', so] +
+r = subprocess.run(['gcc', '-std=gnu11', '-O1', '-g', '-fPIC', '-shared', '-w', '-DPOSIX_MADV_DISCARD_NP=4', '-Dposix_madvise=t_discard', '-include', 'stddef.h', '-I' + FT] + ['-I' + os.path.join(ROOT, d) for d in ('tools/pc', 'app/bb10', 'core/include', 'core/src', 'core/third_party/zlib')] + ['-o', so] +
                    [os.path.join(ROOT, f) for f in ('tools/test-gpu.c', 'app/bb10/gpu.c', 'app/bb10/shaders.c', 'app/bb10/smooth.c', 'app/bb10/raster.c', 'core/tests/mg_gfx_standin.c')] + z +
                    [libdir, '-lEGL', '-lGLESv2', '-ldl', '-lm', '-lpthread'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 if r.returncode: sys.exit(r.stdout.decode()[-3500:])
@@ -52,6 +52,9 @@ class Canvas:
     def color(self, color): T.t_color(self.g, self.c, U(color), 3)
     def path(self, path, fill, color, style, width, cap, join): T.t_path(self.g, self.c, floats(path), len(path), fill, U(color), style, F(width), cap, join)
     def round(self, l, t, r, b, q, color, style, width, gradient): T.t_round(self.g, self.c, F(l), F(t), F(r), F(b), F(q), U(color), style, F(width), 3, gradient)
+    def pattern(self, l, t, r, b, q, path, i, tile, m, color, filt):
+        im = PICTURES[i]
+        T.t_pattern(self.g, self.c, F(l), F(t), F(r), F(b), F(q), path, im.ctypes.data_as(ctypes.c_void_p), im.shape[1], im.shape[0], i + 1, tile, (F * 6)(*m) if m else None, U(color), int(filt))
     def rect(self, l, t, r, b, color, blend, gradient): T.t_round(self.g, self.c, F(l), F(t), F(r), F(b), F(0), U(color), 0, F(0), blend, gradient)
     def bitmap(self, im, id, src, dst, color, filt): T.t_bitmap(self.g, self.c, im.ctypes.data_as(P), im.shape[1], im.shape[0], id, floats(src), floats(dst), U(color), filt)
     def end(self): T.t_end(self.g, self.c); return self.px
@@ -154,6 +157,45 @@ for kind, name, count, most, mean in ((0, 'shapes, outlines and pictures', 160, 
     bad += wrong
 
 
+# Shapes filled with a picture: the whole canvas in a small one repeated, faces made round, by each tile, under matrices of the picture's and of the canvas's, through clips, in layers, tinted.
+worst = []
+for n in range(int(os.environ.get('PATTERNS', '260'))):
+    ops = [o for o in scene(0) if o[0] != 'm'][:3]
+    if n % 6 == 1: ops.append(('clip', rounded(20, 20, 180, 160, 30)))
+    if n % 6 == 2: ops.append(('clip', figure()))
+    if n % 6 == 3: ops.append(('m', [1.25, 0, 3, 0, 1.25, 5]))
+    if n % 6 == 4: ops.append(('m', matrix(True)))
+    if n % 6 == 5: ops.append(('layer', R.choice((255, 160))))
+    for _ in range(3):
+        i, tile, s = R.randrange(3), R.randrange(3), R.choice((1, 1, R.uniform(.5, 3)))
+        l, t, r, b = box()
+        q = R.choice((0, 0, 9, 20, -1, -1))
+        if q < 0: r = l + (b - t)
+        whole = R.random() < .3
+        m = R.choice((None, [s, 0, l, 0, s, t], [s, 0, R.uniform(-90, 90), 0, s, R.uniform(-90, 90)], [s * .8, -s * .6, l, s * .6, s * .8, t]))
+        ops.append(('pattern', *((-1e6, -1e6, 1e6, 1e6, 0, 0) if whole and n % 6 != 4 else (0, 0, W, H, 0, 0) if whole else (l, t, r, b, q, q != 0 and R.random() < .4)), i, tile, m,
+                    R.choice((255, 255, 120)) << 24, R.random() < .2))
+    if n % 6 == 5: ops.append(('restore',))
+    if n % 4 == 1:
+        # (A picture with its shadow, again and again, moved by whole pixels, as a list's icons are.)
+        i = R.randrange(3)
+        im, at = PICTURES[i], [R.uniform(5, 40), R.uniform(5, 40)]
+        for k in range(5): ops += [('m', [1, 0, k * 23, 0, 1, k * 11]), ('bitmap', im, i + 1, [0, 0, im.shape[1], im.shape[0]], [at[0], at[1], at[0] + im.shape[1], at[1] + im.shape[0]], 255 << 24, 2)]
+    out = []
+    for gpu in (0, 1):
+        c = Canvas(gpu)
+        for op in ops: getattr(c, op[0])(*op[1:])
+        out.append(c.end())
+    d = np.abs(out[0].astype(int) - out[1].astype(int)).max(axis=2)
+    worst.append((int((d > 60).sum()), round(float(d.mean()), 2), n % 6, n))
+    if os.environ.get('PATTERN_SHOW') and str(n) in os.environ['PATTERN_SHOW'].split(','):
+        from PIL import Image
+        Image.fromarray(np.concatenate([out[0][..., [2, 1, 0]], out[1][..., [2, 1, 0]], np.repeat(np.minimum(d * 2, 255)[..., None], 3, 2).astype(np.uint8)], axis=1)).resize((W * 6, H * 2), 0).save(os.path.join(WORK, 'pattern-%d.png' % n))
+worst.sort(reverse=True)
+wrong = sum(w[0] > 500 or w[1] > 2.2 for w in worst)
+bad += wrong
+print('shapes filled with a picture: %d scenes, %d differ; the worst (pixels far off, the average, through what, which): %s; the average of all %.2f of 255' % (len(worst), wrong, worst[:8], sum(w[1] for w in worst) / len(worst)))
+
 # Rectangles by each blend mode, of a colour and of a gradient, on the picture and in a layer, through clips: a list's edge that fades is one (a gradient by DST_OUT).
 worst = []
 for n in range(int(os.environ.get('BLENDS', '228'))):
@@ -239,6 +281,23 @@ worst.sort(reverse=True)
 wrong = sum(w[0] > 4 for w in worst)
 bad += wrong
 print('parts of blurred layers: %d, %d differ from the whole; the worst (the furthest, the average, where, radius, clamped, which): %s' % (len(worst), wrong, worst[:6]))
+
+# An app out of sight gives its pictures back (gpu.c, hidden_give): what is drawn in the window afterwards, all of it, is what it would have been.
+wrong = 0
+for n in range(int(os.environ.get('GIVEN', '60'))):
+    before, after = [scene(R.choice((0, 1, 2))) for _ in range(2)]
+    whole = [('m', [1, 0, 0, 0, 1, 0]), ('color', 0xFF406080), ('save',)] + after + [('restore',)] * (1 + sum(o[0] in ('save', 'layer', 'blur') for o in after) - sum(o[0] == 'restore' for o in after))
+    first = [('save',)] + before + [('restore',)] * (1 + sum(o[0] in ('save', 'layer', 'blur') for o in before) - sum(o[0] == 'restore' for o in before))
+    got = []
+    for given in (0, 1, 2):
+        c = Canvas(1)
+        for op in (first if given else []): getattr(c, op[0])(*op[1:])
+        for _ in range(given): T.t_give()
+        for op in whole: getattr(c, op[0])(*op[1:])
+        got.append(c.end().copy())
+    if not np.array_equal(got[0], got[1]) or not np.array_equal(got[0], got[2]): wrong += 1
+bad += wrong
+print('windows drawn again after their pictures were given back: %d, %d differ' % (n + 1, wrong))
 
 
 def drawn(*ops):

@@ -171,6 +171,25 @@ NavigationPane {
         nav.push(p);
     }
 
+    // Android's Settings, "App permissions": an app's settings, which have them, or the apps to choose one of.
+    function permissions(pkg) {
+        while (nav.count() > 1) {
+            var last = nav.at(nav.count() - 1);
+            nav.remove(last);
+            last.destroy();
+        }
+        if (!pkg) {
+            toast.body = megler.t("bb10.permissions.choose");
+            toast.show();
+            return;
+        }
+        var p = appSettingsPageDef.createObject();
+        p.pkg = pkg;
+        p.appLabel = megler.app(pkg).label;
+        p.ready = true;
+        nav.push(p);
+    }
+
     function findDownloads() {
         var files = megler.downloads();
         found.clearList();
@@ -192,6 +211,10 @@ NavigationPane {
         ComponentDefinition {
             id: settingsPageDef
             source: "SettingsPage.qml"
+        },
+        ComponentDefinition {
+            id: appSettingsPageDef
+            source: "AppSettingsPage.qml"
         },
         ComponentDefinition {
             id: logPageDef
@@ -255,6 +278,7 @@ NavigationPane {
         showApps();
         megler.askGooglePlay.connect(function () { googlePlay.show(); });
         megler.askFreeSpace.connect(function () { nav.freeSpace(); });
+        megler.askPermissions.connect(function (pkg) { nav.permissions(pkg); });
         megler.cacheCleared.connect(function (pkg, done) {
             toast.body = megler.tf(done ? "app.clearCache.done" : "app.clearCache.asked", { "app": megler.app(pkg).label || pkg });
             toast.show();

@@ -197,6 +197,7 @@ static void route_told(audiodevice_device_t d, const char *path)
     }
     if (type != said) player_log("audio: the phone's sound goes to device %d (%s): Android's output type %d", (int)d, path ? path : "?", type);
     said = type;
+    player_audio_path(path);
     megler_set_audio_output(type, name);
 }
 

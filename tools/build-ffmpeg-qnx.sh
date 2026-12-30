@@ -6,8 +6,8 @@
 #   tools/build-ffmpeg-qnx.sh [FFMPEG_SOURCE]     -> build/ffmpeg-qnx/libffmpeg.a and its headers
 #
 # FFMPEG_SOURCE is FFmpeg 4.3.1's source (build/ffmpeg-src unless given; any 4.x should do). LGPL 2.1 or later, built
-# without --enable-gpl. Only what the shell asks for: H.264, H.265, AAC, MP3/MP2, Vorbis, FLAC and PCM decoders, the
-# MP4/MOV, Matroska/WebM, Ogg, MP3, AAC, WAV and FLAC demuxers, the file protocol.
+# without --enable-gpl. Only what the shell asks for: H.264, H.265, VP9, VP8, AAC, MP3/MP2, Vorbis, FLAC and PCM decoders,
+# the MP4/MOV, Matroska/WebM, Ogg, MP3, AAC, WAV and FLAC demuxers, the file protocol.
 #
 # configure runs in WSL with Ubuntu's arm-linux-gnueabi-gcc (soft-float ABI, as BB10's: HAVE_VFP_ARGS 0), which only
 # makes config.h and the lists; every object is then compiled by the BB10 NDK's qcc, four at once, its config.h made
@@ -35,7 +35,7 @@ cd "\$(dirname "\$0")"
   --cross-prefix=arm-linux-gnueabi- --extra-cflags="-mfloat-abi=softfp -mfpu=neon -mthumb" \\
   --enable-neon --enable-pic --disable-programs --disable-doc --disable-everything --disable-network --disable-autodetect \\
   --disable-avdevice --disable-swscale --disable-swresample --disable-postproc --disable-avfilter --enable-pthreads \\
-  --enable-decoder=h264,hevc,mp3float,mp3,mp2float,aac,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_f32le \\
+  --enable-decoder=h264,hevc,vp9,vp8,mp3float,mp3,mp2float,aac,vorbis,flac,pcm_s16le,pcm_s16be,pcm_u8,pcm_f32le \\
   --enable-parser=h264,hevc,aac,mpegaudio,vorbis,flac \\
   --enable-demuxer=mov,mp3,aac,ogg,matroska,wav,flac \\
   --enable-protocol=file --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb > configure.out 2>&1 || { tail configure.out; exit 1; }

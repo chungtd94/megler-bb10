@@ -32,6 +32,9 @@ void player_log(const char *fmt, ...)
 }
 const char *t_said(void) { return g_said; }
 void player_turn_shown(void) { }
+void player_window_covered(void) { }
+void *mg_java_webview_context(void) { return NULL; }
+void *mg_java_webview_fence(int id) { (void)id; return NULL; }
 bool player_shot_wanted(void) { return false; }
 void player_shot_pixels(const void *p, int w, int h, int s, bool b, bool r) { (void)p; (void)w; (void)h; (void)s; (void)b; (void)r; }
 player_vframe *player_video_newest(int texture_id) { (void)texture_id; return NULL; }
@@ -105,7 +108,7 @@ static void paint_of(megler_gfx_paint *p, uint32_t color, int style, float width
     p->join = join;
     p->miter_limit = 4;
     p->blend = blend;
-    p->filter_mode = filter ? MEGLER_GFX_BLEND_SRC_IN : -1;
+    p->filter_mode = filter & 1 ? MEGLER_GFX_BLEND_SRC_IN : -1;
     p->filter_color = 0xFF2080C0u;
     p->flags = MEGLER_GFX_ANTI_ALIAS | MEGLER_GFX_FILTER_BITMAP;
 }
@@ -116,6 +119,18 @@ void *t_canvas(int gpu, void *px, int w, int h)
     if (gpu && !H[1].present(NULL, c, 0, 0, 0, 0)) return NULL;
     return c;
 }
+/* As an app out of sight gives its pictures back (hidden.c), the canvas the window's: the thread that draws is this one. */
+static bool g_out_of_sight;
+bool player_is_hidden(void) { return g_out_of_sight; }
+bool megler_between_frames(void (MEGLER_CB *fn)(void *user), void *user) { fn(user); return true; }
+bool player_gpu_give(void);
+void t_give(void)
+{
+    g_out_of_sight = true;
+    player_gpu_give();
+    g_out_of_sight = false;
+}
+int t_discard(void *p, size_t n, int how) { (void)how; memset(p, 0, n); return 0; }
 void t_end(int gpu, void *c) { H[gpu].flush(NULL, c); H[gpu].canvas_free(NULL, c); }
 void t_save(int g, void *c) { H[g].save(NULL, c); }
 void t_layer(int g, void *c, int alpha, int blend) { H[g].save_layer(NULL, c, NULL, alpha, blend); }
@@ -141,6 +156,34 @@ void t_round(int g, void *c, float l, float t, float r, float b, float q, uint32
     else H[g].draw_round_rect(NULL, c, l, t, r, b, q, q, &p, sh);
     if (sh) H[g].shader_free(NULL, sh);
 }
+/* A shape filled with a picture (Android's BitmapShader), by its tile and its matrix: a rectangle (q 0), a round one, an oval (q < 0); or, `path`, the round one as a path. */
+void t_pattern(int g, void *c, float l, float t, float r, float b, float q, int path, const void *px, int w, int h, unsigned id, int tile, const float *m, uint32_t color, int filter)
+{
+    megler_gfx_image im;
+    megler_gfx_paint p;
+    void *sh;
+    memset(&im, 0, sizeof(im));
+    im.pixels = px;
+    im.width = w;
+    im.height = h;
+    im.stride = w * 4;
+    im.id = id;
+    im.version = 1;
+    sh = H[g].shader_bitmap(NULL, &im, tile);
+    if (m) H[g].shader_matrix(NULL, sh, m);
+    paint_of(&p, color, 0, 0, 0, 0, 3, filter);
+    if (path) {
+        float o[PLAYER_ROUND_FLOATS];
+        H[g].draw_path(NULL, c, o, player_smooth_round(o, l, t, r, b, q < 0 ? (r - l) / 2 : q, q < 0 ? (b - t) / 2 : q), MEGLER_GFX_WINDING, &p, sh);
+    } else if (q < 0) {
+        H[g].draw_oval(NULL, c, l, t, r, b, &p, sh);
+    } else if (q == 0) {
+        H[g].draw_rect(NULL, c, l, t, r, b, &p, sh);
+    } else {
+        H[g].draw_round_rect(NULL, c, l, t, r, b, q, q, &p, sh);
+    }
+    H[g].shader_free(NULL, sh);
+}
 void t_bitmap(int g, void *c, const void *px, int w, int h, unsigned id, const float *src, const float *dst, uint32_t color, int filter)
 {
     megler_gfx_image im;
@@ -153,6 +196,13 @@ void t_bitmap(int g, void *c, const void *px, int w, int h, unsigned id, const f
     im.id = id;
     im.version = 1;
     paint_of(&p, color, 0, 0, 0, 0, 3, filter);
+    /* (2: with a shadow.) */
+    if (filter & 2) {
+        p.shadow_radius = 3;
+        p.shadow_dx = 1;
+        p.shadow_dy = 2;
+        p.shadow_color = 0xC0000000u;
+    }
     H[g].draw_bitmap(NULL, c, &im, src, dst, &p);
 }
 int t_round_path(float *o, float l, float t, float r, float b, float q) { return player_smooth_round(o, l, t, r, b, q, q); }

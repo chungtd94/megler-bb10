@@ -209,9 +209,20 @@ public final class Processes {
      * Why. Fennec (Firefox's Gecko) runs its GPU and content processes as services in processes of their own
      * (GeckoServiceChildProcess), and such a service calls System.exit(0) in its onDestroy, on the main thread: the whole
      * app ended with it as its first screen was left (issue #32).
+     *
+     * And called by Google Play services' own code, hosted here, it ends nothing either, as Process.killProcess does not: they
+     * end their process now and then to have it started again with new settings (their PhenotypeProcessReaper: "Killing process
+     * to refresh experiment configuration"), by killProcess and then exit, and that process is the app's, which closed with no
+     * word of why.
      */
     static void exiting(int status) {
         Scope s = scopeOf(dalvik.system.VMStack.getClosestUserClassLoader());
+        if (s == null && (MicroG.calledByHosted() || MicroG.calledByModule())) {
+            android.util.Log.w("Megler", "System.exit(" + status + "): Google Play services' own code ends their process to start them again; "
+                + "here that process is the app's, which goes on", new Throwable("asked here"));
+            runtimeGoesOn();
+            throw new Exited(GooglePackages.GMS, status);
+        }
         if (s == null) {
             try { Restarts.atExit(status); }
             catch (Throwable t) { android.util.Log.w("Megler", "the app ends; whether it is to be started again could not be told: " + t); }
@@ -219,7 +230,37 @@ public final class Processes {
         }
         end(s, "its code called exit(" + status + ")");
         runtimeGoesOn();
+        // (The main process has ended before it: nothing of the app is left. Ahead of what is posted, the activities it started among it.)
+        if (sMainEndedBy != null) new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(Processes::leave);
         throw new Exited(s.name, status);
+    }
+
+    /* The other process of the app's that ended the main one (mainKilled); and how long it goes on at most, one that does not end itself. */
+    private static volatile String sMainEndedBy;
+    private static final long GOES_ON_MS = 3000;
+
+    /**
+     * android.os.Process.killProcess of the app's main process: whether another of the app's processes asks, by the pid the main one gave it. That process goes on, as on Android, and what it starts
+     * makes a new main process. The two are one native process here, which ends as the other does, or a moment later, and is started again for the activities still to come (megler.Restarts).
+     *
+     * ProcessPhoenix 3 restarts an app so: its activity, of ":phoenix", ends the main process -- which only started it, and no longer exits itself as with ProcessPhoenix 1 and 2 --, starts the
+     * intents it was given and exits. The call ended ":phoenix" instead, before the intents, and the app stayed as it was: "Finish" on Aurora Store's first pages did nothing.
+     */
+    public static boolean mainKilled() {
+        Scope s = scopeOf(dalvik.system.VMStack.getClosestUserClassLoader());
+        if (s == null || s.pid == 0) return false;
+        if (sMainEndedBy != null) return true;
+        sMainEndedBy = s.name;
+        android.util.Log.i("Megler", "Process.killProcess: the process " + s.name + " ends the app's main process and goes on: what it starts, the app is started again for");
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(Processes::leave, GOES_ON_MS);
+        return true;
+    }
+    static String mainEndedBy() { return sMainEndedBy; }
+    /* (On the main thread, from no code of the app's: the end is the app's own process's, Restarts.atExit.) */
+    private static void leave() {
+        Installs.settle();
+        Native.killing();
+        Runtime.getRuntime().halt(0);
     }
 
     /**
@@ -324,6 +365,31 @@ public final class Processes {
             if (s.name.equals(Manifest.processOf(a))) return false;
         android.util.Log.e("Megler", threadsOf(scope) + " code on the main thread ended with an uncaught exception; its process ends with it, as on Android, and the app goes on", t);
         return endForUncaught(scope, "main");
+    }
+
+    /**
+     * An exception nothing caught on the main thread out of a message that is a hosted package's own (Google Play services':
+     * ServiceClassLoader): its Runnable, or its Handler where it has none (`of`), is of their code, and the outermost code of the
+     * throw is (Native.thrownInService). On Android such a message runs on the main thread of their process, which ends of it and
+     * is started again when it is next asked for, and the app that uses them goes on: so does it here, the main thread with the
+     * next message. What an app's or the framework's own message ran of theirs is not one: an activity of theirs being
+     * started, say (megler.AppRunner).
+     *
+     * GmsCore makes such exceptions on purpose: an Error in a task of its background threads is posted to its main thread to be
+     * thrown there ("rethrowing error from lowpool[12]"). One such Error, a method of Android's that was not here, ended every
+     * app of a phone signed in to Google, again and again (android.security.keystore.recovery.RecoveryController).
+     */
+    public static boolean serviceThrew(Throwable t, Object of) {
+        int scope = 0;
+        try {
+            for (ClassLoader l = of == null ? null : of.getClass().getClassLoader(); l != null && scope == 0; l = l.getParent())
+                if (l instanceof ServiceClassLoader) scope = Native.thrownInService(t);
+        } catch (Throwable e) {
+            return false;
+        }
+        if (scope == 0 || ownPid(scope)) return false;
+        android.util.Log.e("Megler", threadsOf(scope) + " code on the main thread ended with an uncaught exception; on Android its process would, and the app goes on", t);
+        return true;
     }
 
     /**
@@ -842,6 +908,28 @@ public final class Processes {
     }
 
     /**
+     * And what call() is given, for the provider's code: the same the other way, in a bundle of its own where it holds something of the caller's scope. UC Browser's main process hands its ":resident"
+     * one its records so, some forty as it starts, and each ended in a ClassCastException, "id0.h cannot be cast to id0.h" (a BlackBerry with a screen of 720 x 720, 2026-12-28).
+     */
+    public static android.os.Bundle argumentsFor(android.os.Bundle extras, android.content.ContentProvider p) {
+        if (extras == null || p == null || sNamed.length == 0) return extras;
+        final ClassLoader theirs = p.getClass().getClassLoader();
+        return theirs == null || scopeOf(dalvik.system.VMStack.getClosestUserClassLoader()) == scopeOf(theirs) ? extras : adapt(extras, theirs);
+    }
+
+    /** A message sent through a Messenger to a Handler of another of the app's processes: what its bundle and its obj hold made again by that one's classes, as through a Parcel. */
+    public static void messageFor(android.os.Message m, android.os.Handler target, android.os.Handler.Callback callback) {
+        if (m == null || sNamed.length == 0) return;
+        final ClassLoader platform = android.app.Activity.class.getClassLoader();
+        ClassLoader theirs = target.getClass().getClassLoader();
+        if ((theirs == null || theirs == platform) && callback != null) theirs = callback.getClass().getClassLoader();
+        if (theirs == null || theirs == platform || scopeOf(dalvik.system.VMStack.getClosestUserClassLoader()) == scopeOf(theirs)) return;
+        final android.os.Bundle data = m.peekData();
+        if (data != null) m.setData(adapt(data, theirs));
+        m.obj = adaptValue(m.obj, theirs);
+    }
+
+    /**
      * The intent for code of class loader `l`: itself when its extras hold nothing of another class scope's, else a copy whose
      * extras' objects of other scopes -- Parcelables, in arrays, lists and bundles too -- are made again by `l`'s classes of
      * their names, through a Parcel (android.os.Parcel.readParcelable adapts an object to a loader), as a Parcel between two
@@ -906,7 +994,36 @@ public final class Processes {
             }
             return c != null ? c : v;
         }
-        return v;
+        return v instanceof java.io.Serializable && holdsForeign(v, l) ? adaptSerializable(v, l) : v;
+    }
+
+    /* An object of another scope's class, or one of the platform's that has some: a map's keys and values, a collection's, an array's. */
+    private static boolean holdsForeign(Object v, ClassLoader l) {
+        if (v == null) return false;
+        if (foreign(v, l)) return true;
+        if (v instanceof java.util.Map) {
+            for (java.util.Map.Entry<?, ?> e : ((java.util.Map<?, ?>) v).entrySet()) if (holdsForeign(e.getKey(), l) || holdsForeign(e.getValue(), l)) return true;
+        } else if (v instanceof java.util.Collection) {
+            for (Object o : (java.util.Collection<?>) v) if (holdsForeign(o, l)) return true;
+        } else if (v instanceof Object[]) {
+            for (Object o : (Object[]) v) if (holdsForeign(o, l)) return true;
+        }
+        return false;
+    }
+
+    /* A Serializable by its own form, read with `l`'s classes, as Parcel.readSerializable reads one that came from another process. */
+    private static Object adaptSerializable(Object v, ClassLoader l) {
+        try {
+            final java.io.ByteArrayOutputStream form = new java.io.ByteArrayOutputStream();
+            try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(form)) { out.writeObject(v); }
+            try (java.io.ObjectInputStream in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(form.toByteArray())) {
+                @Override protected Class<?> resolveClass(java.io.ObjectStreamClass of) throws java.io.IOException, ClassNotFoundException {
+                    try { return Class.forName(of.getName(), false, l); } catch (ClassNotFoundException e) { return super.resolveClass(of); }
+                }
+            }) { return in.readObject(); }
+        } catch (Throwable t) {
+            return v;
+        }
     }
 
     /* Whether an object's class is of another app scope than `l`'s (the platform's classes are every scope's, and what a loader

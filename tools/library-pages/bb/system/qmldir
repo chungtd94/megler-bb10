@@ -1,0 +1,7 @@
+module bb.system
+SystemButton 1.2 SystemButton.qml
+SystemField 1.2 SystemField.qml
+SystemToast 1.2 SystemToast.qml
+SystemDialog 1.2 SystemDialog.qml
+SystemPrompt 1.2 SystemPrompt.qml
+SystemListDialog 1.2 SystemListDialog.qml

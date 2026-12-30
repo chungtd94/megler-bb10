@@ -158,6 +158,12 @@ MEGLER_API void megler_free(void *p);
 MEGLER_API char *megler_apk_report(const char *apk_path);
 
 /*
+ * The app's name alone, as its APK has it: the manifest and the resources are read, and neither code nor libraries, which
+ * the report of an app of 180 MB takes seconds over. False, with "" in `out`, where the file is no APK or an app's split.
+ */
+MEGLER_API bool megler_apk_label(const char *apk_path, char *out, size_t cap);
+
+/*
  * The APK's launcher icon as the bytes of its image file (free with megler_free),
  * or false when it has none this layer can find. A PNG when the APK has one in
  * any density; otherwise a WebP, which Windows 10 Mobile cannot decode.
@@ -3091,6 +3097,13 @@ MEGLER_API void megler_set_insets(int left, int top, int right, int bottom);
  * moves, and which so shows nothing new by itself (the shell's flag ui-frame). Nothing for any other app. Any thread.
  */
 MEGLER_API void megler_redraw(void);
+/*
+ * `fn` called once, soon, on the thread that draws a Java app's frames and shows them (the render thread), while it does
+ * neither: for what the shell keeps of its graphics system there, whose context is that thread's alone -- an app out of sight
+ * draws no frame that could be waited for. False, and `fn` is not called: no frame has been drawn yet, the frames are the main
+ * thread's (the flag no-render-thread), or a call asked for before has not been made yet. Any thread.
+ */
+MEGLER_API bool megler_between_frames(void (MEGLER_CB *fn)(void *user), void *user);
 /* The app's surface resized or turned, for any app: see megler_display_host. Any thread. */
 MEGLER_API void megler_set_surface(int width, int height, int density_dpi, int rotation);
 /* The app went to the background or came back; lost or gained input focus. */

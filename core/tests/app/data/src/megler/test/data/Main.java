@@ -1479,6 +1479,21 @@ public class Main extends Activity {
             detail = "cookie=" + cookie + " package=" + pkg;
             return cookie != 0 && getPackageName().equals(pkg);
         });
+        step("attribute-by-number", () -> (detail = Attributes.byNumber(this)).equals("7 8 5 true 00 0; true threw -1 threw 16842960; -1 true; at its end -1 3; broken 1: TextView -1 null"));
+        /*
+         * A resource table cut to the languages the phone has (Resources.tableOf: for a big one on BlackBerry 10 and iOS; for any under the flag cut-tables, which this is run with too), and an app that
+         * chooses a language of its own: a word there is in English, German and Russian, as the phone's language has it, then in German, then as before; and one that is English alone.
+         */
+        step("cut-table-language", () -> {
+            android.content.res.Resources own = getResources();
+            String before = own.getString(R.string.house), language = own.getConfiguration().locale.getLanguage();
+            android.content.res.Configuration c = new android.content.res.Configuration();
+            c.setLocale(java.util.Locale.GERMANY);
+            android.content.res.Resources german = createConfigurationContext(c).getResources();
+            detail = language + " " + before + ", " + german.getString(R.string.house) + " " + german.getString(R.string.app_name) + ", " + own.getString(R.string.house);
+            String its = "de".equals(language) ? "Haus" : "ru".equals(language) ? "\u0434\u043e\u043c" : "house";
+            return detail.equals(language + " " + its + ", Haus Megler Data, " + its);
+        });
         // The file a resource's value names, opened by the cookie the value says, as Bilibili's theme library reads a colour that is
         // a file (issue #164): the platform's text colour of a check box, a theme's attribute, and a colour of the app's own.
         step("value-cookies", () -> {
@@ -1717,15 +1732,18 @@ public class Main extends Activity {
         step("intent-categories", () -> {
             android.content.pm.PackageManager pm = getPackageManager();
             String own = getPackageName();
-            int homes = pm.queryIntentActivities(new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME), 0).size();
+            java.util.List<android.content.pm.ResolveInfo> homes = pm.queryIntentActivities(new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME), 0);
+            /* (An app reads whose it is without a check for none, as Zalo does for the count on its icon.) */
+            String home = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME), android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                    .activityInfo.packageName;
             android.content.pm.ResolveInfo launcher = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN)
                     .addCategory(android.content.Intent.CATEGORY_LAUNCHER).setPackage(own), 0);
             android.content.pm.ResolveInfo plain = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN).setPackage(own), 0);
             android.content.pm.ResolveInfo other = pm.resolveActivity(new android.content.Intent(android.content.Intent.ACTION_MAIN)
                     .addCategory("megler.test.NONE").setPackage(own), 0);
-            detail = "homes=" + homes + " launcher=" + (launcher == null ? null : launcher.activityInfo.name) + " plain=" + (plain == null ? null : plain.activityInfo.name)
+            detail = "homes=" + homes.size() + " home=" + home + " launcher=" + (launcher == null ? null : launcher.activityInfo.name) + " plain=" + (plain == null ? null : plain.activityInfo.name)
                     + " other=" + (other == null ? null : other.activityInfo.name);
-            return homes == 0 && launcher != null && Main.class.getName().equals(launcher.activityInfo.name) && plain != null && other == null;
+            return homes.size() == 1 && "android".equals(home) && launcher != null && Main.class.getName().equals(launcher.activityInfo.name) && plain != null && other == null;
         });
         // The filter that took an implicit intent, which Android's resolver gives with GET_RESOLVED_FILTER (and only then), and
         // none for an intent that names its component: the Google app's receivers check a broadcast against it, and ended the
@@ -4524,7 +4542,7 @@ public class Main extends Activity {
         am.registerAudioDeviceCallback(new android.media.AudioDeviceCallback() {
             @Override
             public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) {
-                Log.i("DataTest", "audio-added " + devices(added) + " wired=" + am.isWiredHeadsetOn() + " a2dp=" + am.isBluetoothA2dpOn() + " routed=" + routed(am));
+                Log.i("DataTest", "audio-added " + devices(added) + " wired=" + am.isWiredHeadsetOn() + " a2dp=" + am.isBluetoothA2dpOn() + " routed=" + routed(am) + " route=" + route(am));
             }
             @Override
             public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { Log.i("DataTest", "audio-removed " + devices(removed)); }
@@ -4540,6 +4558,21 @@ public class Main extends Activity {
             android.media.AudioAttributes media = new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).build();
             java.util.List<?> list = (java.util.List<?>) android.media.AudioManager.class.getMethod("getAudioDevicesForAttributes", android.media.AudioAttributes.class).invoke(am, media);
             return devices(list.toArray(new android.media.AudioDeviceInfo[0]));
+        } catch (Exception e) {
+            return String.valueOf(e);
+        }
+    }
+
+    /** The same as MediaRouter2's system controller has it (Android 11's, by reflection), as Poweramp asks it: the selected route's name and type, whether its volume is the media volume, and how many controllers there are. */
+    private String route(android.media.AudioManager am) {
+        try {
+            Class<?> c = Class.forName("android.media.MediaRouter2"), info = Class.forName("android.media.MediaRoute2Info");
+            Object router = c.getMethod("getInstance", Context.class).invoke(null, this), system = c.getMethod("getSystemController").invoke(router);
+            java.util.List<?> routes = (java.util.List<?>) system.getClass().getMethod("getSelectedRoutes").invoke(system);
+            Object r = routes.get(0);
+            return info.getMethod("getName").invoke(r) + "/" + info.getMethod("getType").invoke(r) + " " + routes.size()
+                + info.getMethod("getVolume").invoke(r).equals(am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC)) + system.getClass().getMethod("getVolumeMax").invoke(system)
+                + ((java.util.List<?>) c.getMethod("getControllers").invoke(router)).contains(system) + ((java.util.List<?>) c.getMethod("getRoutes").invoke(router)).size();
         } catch (Exception e) {
             return String.valueOf(e);
         }
@@ -9979,6 +10012,18 @@ public class Main extends Activity {
             detail = Databases.log(this);
             return ("true wal 1; meanwhile 1 true; after 2; file beside: true; closed: false; false false 2; twice 2 3 SQLiteReadOnlyDatabaseException").equals(detail);
         });
+        step("app-op-packages", () -> {
+            // Who asks for a permission of the special kind: never nobody, for Android's Settings counts on one (AppStateAppOpsBridge).
+            final Object pm = Class.forName("android.app.ActivityThread").getMethod("getPackageManager").invoke(null);
+            final java.lang.reflect.Method m = pm.getClass().getMethod("getAppOpPermissionPackages", String.class);
+            m.setAccessible(true);
+            detail = java.util.Arrays.toString((String[]) m.invoke(pm, "megler.test.permission.NOBODY_ASKS"));
+            return "[android]".equals(detail);
+        });
+        step("db-folder", () -> {
+            detail = Databases.folder(this);
+            return "true true one; false false SQLiteCantOpenDatabaseException".equals(detail);
+        });
         step("view-wishes", () -> {
             detail = Nested.wishes(this);
             return "true 50 false truetrue; truetruefalsetruefalse; 0.5 0.5 true truefalse; truefalse; 4 words true 7 1.5".equals(detail);
@@ -9986,7 +10031,7 @@ public class Main extends Activity {
         // How often a view is measured, and what asks for a layout (LaidOut.java).
         step("measured-once", () -> {
             detail = LaidOut.once(this);
-            return "truetruetrue; 50 1 1 30 2 50 2 3 4".equals(detail);
+            return "truetruetrue; 50 1 1 30 2 50 2 3 4; 40 1".equals(detail);
         });
         step("backgrounds-said", () -> {
             detail = LaidOut.backgrounds(this);
@@ -9995,6 +10040,27 @@ public class Main extends Activity {
         step("from-the-right", () -> {
             detail = LaidOut.right(this);
             return "100 160 120; 20,0,10,0 10 20; 10 11 4; 80 60; 0 10 45 0 20".equals(detail);
+        });
+        // A folder chosen by the user, named with a slash at its end by the app, as Poweramp does.
+        step("tree-slash", () -> {
+            final String authority = "com.android.externalstorage.documents";
+            final java.io.File folder = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "TreeSlash");
+            folder.mkdirs();
+            new java.io.FileOutputStream(new java.io.File(folder, "one.mp3")).close();
+            final android.net.Uri tree = android.provider.DocumentsContract.buildTreeDocumentUri(authority, "primary:TreeSlash");
+            final StringBuilder said = new StringBuilder();
+            for (String id : new String[] { "primary:TreeSlash/", "primary:TreeSlash", "primary:TreeSlashes/", "primary:" }) {
+                try (android.database.Cursor c = getContentResolver().query(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id), new String[] { "_display_name", "mime_type" }, null, null, null)) {
+                    said.append(c.moveToFirst() ? c.getString(0) + " " + c.getString(1).equals(android.provider.DocumentsContract.Document.MIME_TYPE_DIR) : "none").append("; ");
+                } catch (SecurityException e) {
+                    said.append("refused; ");
+                }
+            }
+            try (android.database.Cursor c = getContentResolver().query(android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, "primary:TreeSlash/"), new String[] { "document_id" }, null, null, null)) {
+                while (c.moveToNext()) said.append(c.getString(0));
+            }
+            detail = said.toString();
+            return "TreeSlash true; TreeSlash true; refused; refused; primary:TreeSlash/one.mp3".equals(detail);
         });
         step("platform-names", () -> {
             detail = LaidOut.names(this);
@@ -11160,16 +11226,16 @@ public class Main extends Activity {
                     && uid != android.os.Process.myUid() && "com.example.other".equals(pm.getNameForUid(uid));
         });
         apkSigners();
-        // Packages compared by their signers: those the phone has match (the app's own, the platform's, another app's); one it does
-        // not have is SIGNATURE_UNKNOWN_PACKAGE, as Android answers -- Google Play services took a match of a Pixel's system
-        // service with "android" for that service being there, and then did not find it.
+        // Packages compared by their signers: the app's own matches itself, by its name and by its uid; the platform's and another
+        // app's were signed by others; one the phone does not have is SIGNATURE_UNKNOWN_PACKAGE, as Android answers -- Google Play
+        // services took a match of a Pixel's system service with "android" for that service being there, and then did not find it.
         step("check-signatures", () -> {
             android.content.pm.PackageManager pm = getPackageManager();
-            int own = pm.checkSignatures(getPackageName(), "android"), other = pm.checkSignatures(getPackageName(), "com.example.other");
+            int own = pm.checkSignatures(getPackageName(), getPackageName()), system = pm.checkSignatures(getPackageName(), "android"), other = pm.checkSignatures("com.example.other", getPackageName());
             int pixel = pm.checkSignatures("com.google.android.pixelsystemservice", "android"), none = pm.checkSignatures(getPackageName(), "megler.test.none");
             int uids = pm.checkSignatures(android.os.Process.myUid(), android.os.Process.myUid());
-            detail = "own=" + own + " other=" + other + " pixel=" + pixel + " none=" + none + " uids=" + uids;
-            return own == android.content.pm.PackageManager.SIGNATURE_MATCH && other == android.content.pm.PackageManager.SIGNATURE_MATCH
+            detail = "own=" + own + " system=" + system + " other=" + other + " pixel=" + pixel + " none=" + none + " uids=" + uids;
+            return own == android.content.pm.PackageManager.SIGNATURE_MATCH && system == android.content.pm.PackageManager.SIGNATURE_NO_MATCH && other == android.content.pm.PackageManager.SIGNATURE_NO_MATCH
                     && pixel == android.content.pm.PackageManager.SIGNATURE_UNKNOWN_PACKAGE && none == android.content.pm.PackageManager.SIGNATURE_UNKNOWN_PACKAGE
                     && uids == android.content.pm.PackageManager.SIGNATURE_MATCH;
         });
@@ -16718,7 +16784,13 @@ public class Main extends Activity {
             try (java.io.FileOutputStream o = new java.io.FileOutputStream(apk)) { o.write(new byte[] { 'P', 'K', 3, 4 }); }
             startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW)
                     .setDataAndType(android.net.Uri.fromFile(apk), "application/vnd.android.package-archive"));
-            return getPackageManager().canRequestPackageInstalls();
+            /* And by its name alone, a bundle of APKs, as Telegram opens one it was sent: Android has no type for these. */
+            java.lang.reflect.Method takes = Class.forName("megler.Installs").getMethod("isInstall", android.content.Intent.class);
+            StringBuilder s = new StringBuilder();
+            for (String name : new String[] { "a.apk", "b.apks", "c.xapk", "D.APKM", "e.zip", "apkm" })
+                s.append(name).append(' ').append(takes.invoke(null, new android.content.Intent(android.content.Intent.ACTION_VIEW).setData(android.net.Uri.parse("content://org.example.provider/files/" + name)))).append(' ');
+            detail = s.toString();
+            return getPackageManager().canRequestPackageInstalls() && detail.equals("a.apk true b.apks true c.xapk true D.APKM true e.zip false apkm false ");
         });
         step("install-session", () -> {
             android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
@@ -19805,8 +19877,22 @@ public class Main extends Activity {
             set.invoke(null, "window_animation_scale", null);
             look.getMethod("animatorScaleNow").invoke(null);
             float after = (Float) durationScale.invoke(null);
-            detail = "before " + before + "/" + animatorBefore + " refused " + refused + ", set " + animator + "/" + global + " window " + window + ", after " + after;
-            return before == 1f && animatorBefore == 1f && refused && animator == 0.5f && global == 0.5f && window == 0f && after == 1f;
+            /* Set by another app, which writes the file of all apps' settings: met a moment late, and whoever asks does not wait for the file. */
+            Class<?> natives = Class.forName("megler.Native");
+            byte[] was = (byte[]) natives.getMethod("appsFile", String.class).invoke(null, "defaults.ini");
+            java.io.ByteArrayOutputStream file = new java.io.ByteArrayOutputStream();
+            if (was != null) file.write(was);
+            file.write("window_animation_scale=0.25\n".getBytes("UTF-8"));
+            natives.getMethod("writeAppsFile", String.class, byte[].class).invoke(null, "defaults.ini", file.toByteArray());
+            float others = 1f;
+            for (int i = 0; i < 100 && others != 0.25f; i++) {
+                Thread.sleep(50);
+                others = android.provider.Settings.Global.getFloat(cr, android.provider.Settings.Global.WINDOW_ANIMATION_SCALE, -1f);
+            }
+            set.invoke(null, "window_animation_scale", null);
+            float last = android.provider.Settings.Global.getFloat(cr, android.provider.Settings.Global.WINDOW_ANIMATION_SCALE, -1f);
+            detail = "before " + before + "/" + animatorBefore + " refused " + refused + ", set " + animator + "/" + global + " window " + window + ", after " + after + ", by another app " + others + ", taken back " + last;
+            return before == 1f && animatorBefore == 1f && refused && animator == 0.5f && global == 0.5f && window == 0f && after == 1f && others == 0.25f && last == 1f;
         });
     }
 

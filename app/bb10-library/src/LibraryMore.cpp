@@ -155,15 +155,23 @@ QVariantList Library::folders(const QString &package) const
     return out;
 }
 
+/*
+ * One of them given or taken. What the phone has not just now, an SD card, stays as it was; and with all of them given there is no list: one that names those of today
+ * would keep a card put in tomorrow from the apps. (An app's own list goes over Megler's, so it is written out where Megler's leaves some out.)
+ */
 void Library::setFolder(const QString &package, const QString &name, bool on)
 {
+    const QString key = package.isEmpty() ? "megler.folders" : "app." + package + ".folders", all = setting("megler.folders");
+    QString had = setting(key);
     QStringList list;
-    foreach (const QVariant &v, folders(package)) {
-        QVariantMap f = v.toMap();
-        bool want = f.value("name").toString() == name ? on : f.value("on").toBool();
-        if (want) list << f.value("name").toString();
+    bool every = true;
+    if (had.isEmpty() && !package.isEmpty()) had = all;
+    for (size_t i = 0; i < sizeof(k_folders) / sizeof(k_folders[0]); i++) {
+        const QString n = k_folders[i][0];
+        if (n == name ? on : had.isEmpty() || had.split(',').contains(n)) list << n;
+        else every = false;
     }
-    setSetting(package.isEmpty() ? "megler.folders" : "app." + package + ".folders", list.isEmpty() ? "none" : list.join(","));
+    setSetting(key, every && (package.isEmpty() || all.isEmpty()) ? QString() : list.isEmpty() ? QString("none") : list.join(","));
 }
 
 /* ------------------------------------------------------------------------------------------------- Megler's updates */

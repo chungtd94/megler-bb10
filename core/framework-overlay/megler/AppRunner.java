@@ -124,7 +124,8 @@ public final class AppRunner {
      * hold them, an app's permissions, those of an app that wants to review them. Android's own Settings (AOSP 9) opens
      * them from Apps & notifications' "App permissions", an app's App info and Location's "App-level permissions", and ended
      * on the ActivityNotFoundException: Megler has none of them (the app's permissions are the shell's, in its App
-     * Permissions), and they are the system's as the screens of android.settings.* are.
+     * Permissions), and they are the system's as the screens of android.settings.* are. Where the shell opens its own pages of
+     * them (Native.shellPage), the lists of permissions and of apps are those.
      */
     private static final java.util.Set<String> PERMISSION_SCREENS = new java.util.HashSet<>(java.util.Arrays.asList(
         "android.intent.action.MANAGE_PERMISSIONS", "android.intent.action.MANAGE_APP_PERMISSIONS", "android.intent.action.MANAGE_PERMISSION_APPS",
@@ -1262,6 +1263,17 @@ public final class AppRunner {
             sHandler.post(() -> Brightness.showDialog(over));
             return;
         }
+        // Which app may have what: the shell's pages, its list of the apps or one app's settings (megler:permissions, megler:permissions/<package>), where it opens such a page.
+        // Settings' "App permissions" was tapped seven times on a BlackBerry Passport, and said each time that it is not here.
+        if (action != null && action.startsWith("android.intent.action.MANAGE_") && PERMISSION_SCREENS.contains(action) && !Intent.ACTION_MANAGE_UNUSED_APPS.equals(action)
+                && Native.shellPage("permissions")) {
+            final String of = i.getStringExtra("android.intent.extra.PACKAGE_NAME");
+            final String page = "megler:permissions" + (of != null && of.matches("[A-Za-z0-9_.]+") ? "/" + of : "");
+            android.util.Log.d("Megler", "startActivity " + i + " -> Megler's page of what the apps may have (" + page + ")");
+            Native.openUrl(page);
+            awaitWindowsPage(from instanceof Activity ? (Activity) from : top(), request);
+            return;
+        }
         boolean system = "android".equals(pkg) || "com.android.settings".equals(pkg) || "com.android.permissioncontroller".equals(pkg)
             || "com.google.android.permissioncontroller".equals(pkg) || "com.android.certinstaller".equals(pkg)
             || (action != null && (action.startsWith("android.settings.") || action.startsWith("android.provider.Settings") || PERMISSION_SCREENS.contains(action)));
@@ -1884,6 +1896,18 @@ public final class AppRunner {
     static boolean isHome(Intent i) {
         return Intent.ACTION_MAIN.equals(i.getAction()) && i.hasCategory(Intent.CATEGORY_HOME);
     }
+    /**
+     * That home for the package manager's lists, null for another intent: every phone has one, and apps read the answer without a check. Zalo asks whose it is each time the count on its icon
+     * changes, and each time it was a NullPointerException, "read from field ResolveInfo.activityInfo" of none (a BlackBerry Passport's log, 2026-12-28). As Android answers where none of several is
+     * the user's choice yet: its own window that asks -- no launcher, so no count on an icon is tried.
+     */
+    public static android.content.pm.ResolveInfo homeResolveInfo(Intent i) {
+        final String of = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+        if (!isHome(i) || of != null && !"android".equals(of)) return null;
+        final android.content.pm.ResolveInfo r = OpenFile.resolveInfo();
+        r.nonLocalizedLabel = r.activityInfo.nonLocalizedLabel = r.activityInfo.applicationInfo.nonLocalizedLabel = "Android System";
+        return r;
+    }
     /** The activity that opened Windows' location settings for a result, and its request code (-1: none waits). */
     private static Activity sWindowsCaller;
     private static int sWindowsRequest = -1;
@@ -1946,7 +1970,9 @@ public final class AppRunner {
      * Memory running short, as the core measures it (drivers/mg_java.c, memory_look: the addresses free in a 32-bit process,
      * the use against the phone's limit for the app): told as Android's ActivityManager tells a process whose memory runs low
      * -- onTrimMemory(TRIM_MEMORY_RUNNING_MODERATE, _LOW, _CRITICAL) as the level rises (0: no new level) -- and, at the
-     * critical level, onLowMemory, after which ActivityThread (handleLowMemory) collects the heap. Chromium's WebView answers
+     * critical level, onLowMemory, after which ActivityThread (handleLowMemory) collects the heap. An app out of sight is told
+     * what Android tells such a one: TRIM_MEMORY_BACKGROUND, _MODERATE, _COMPLETE (40, 60, 80), at which image caches go whole
+     * that a RUNNING level only makes smaller (Glide's, Fresco's). Chromium's WebView answers
      * them with its memory pressure: V8 collects and gives its pages back, Blink's and Skia's caches go. An exception of an
      * app's there is logged, not the end of the app it would be on Android.
      */
@@ -1964,6 +1990,21 @@ public final class AppRunner {
         }
         Runtime.getRuntime().gc();
     }
+    /*
+     * The heap of an app nobody has seen for five seconds is collected, on the runtime's own thread for that, as Android's
+     * runtime does five seconds after ActivityManager says that a process is no longer perceived (VMRuntime.updateProcessState):
+     * what its UI had is garbage by then, and nothing an app does out of sight makes enough for a collection to come by itself.
+     * Facebook Lite kept 33 MB of it out of sight on a Passport, of 76, until the phone had none left (BlackBerry 10, 0.1.0.78).
+     */
+    private static final Runnable sCollectHidden = () -> {
+        if (!sPausedByHost) return;
+        try {
+            dalvik.system.VMRuntime.getRuntime().requestConcurrentGC();
+        } catch (Throwable e) {
+            // (A runtime without it, Megler's own: its collector has rules of its own.)
+            android.util.Log.i("Megler", "out of sight for five seconds: no collection asked for (" + e + ")");
+        }
+    };
     private static void hostPause(boolean pause) {
         if (pause == sPausedByHost) return;
         hostPaused(pause);
@@ -2010,8 +2051,11 @@ public final class AppRunner {
                 sStoppedByHost.add(0, s);
             }
             trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN, "the window is hidden");
+            sHandler.removeCallbacks(sCollectHidden);
+            sHandler.postDelayed(sCollectHidden, 5000);
             return;
         }
+        sHandler.removeCallbacks(sCollectHidden);
         // Those it stopped start again, the lowest first, unless they went meanwhile or another covered them (a stop of the
         // stack's own, which hides their windows); then the top one resumes.
         ArrayList<Activity> stopped = new ArrayList<>(sStoppedByHost);

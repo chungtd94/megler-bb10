@@ -938,6 +938,7 @@ static void share_to(const char *target, const sharing *s)
     if (ok) g_card = CARD_SHARE;
 }
 
+static char g_asked_kind[100];                    /* the type the phone's targets were asked for last */
 static void share_query(void)
 {
     navigator_invoke_query_t *q = NULL;
@@ -945,6 +946,7 @@ static void share_query(void)
     if (navigator_invoke_query_create(&q) != BPS_SUCCESS) return;
     share_form(g_sharing, kind, sizeof(kind), uri, sizeof(uri), &data);
     free(data);
+    snprintf(g_asked_kind, sizeof(g_asked_kind), "%s", kind);
     navigator_invoke_query_set_id(q, "megler.share");
     /* (To open a file: every action is asked for, as some of the phone's apps open and others show; share_targets takes those two.) */
     if (!g_sharing->open) navigator_invoke_query_set_action(q, "bb.action.SHARE");
@@ -998,7 +1000,7 @@ static void share_targets(bps_event_t *ev)
             if (i == g_targets) g_targets++;
         }
     }
-    player_log("%s: %d targets take it", open ? "open" : "share", g_targets);
+    player_log("%s: %d targets take it (%s)", open ? "open" : "share", g_targets, g_asked_kind);
     if (open) open_said(g_targets);
     if (!g_sharing) return;
     player_text(open ? "player.openWith" : "log.share", open ? "Open with" : "Share", title, sizeof(title));

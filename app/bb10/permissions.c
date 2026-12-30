@@ -103,17 +103,7 @@ void player_text(const char *key, const char *fallback, char *out, size_t cap)
     if (!text_in(own, key, out, cap) && !text_in(lang, key, out, cap)) snprintf(out, cap, "%s", fallback);
 }
 
-static void replace_app(char *s, size_t cap, const char *app)
-{
-    char tmp[1024];
-    char *at = strstr(s, "{app}");
-    if (!at) return;
-    *at = 0;
-    snprintf(tmp, sizeof(tmp), "%s%s%s", s, app, at + 5);
-    snprintf(s, cap, "%s", tmp);
-}
-
-static void replace_word(char *s, size_t cap, const char *word, const char *value)
+void player_replace(char *s, size_t cap, const char *word, const char *value)
 {
     char tmp[1024];
     char *at = strstr(s, word);
@@ -167,7 +157,7 @@ void player_permissions_apply(void)
     if (!group[0] || g_dialog) return;
     snprintf(key, sizeof(key), "permission.%s.question", group);
     player_text(key, "Allow {app} to have this?", question, sizeof(question));
-    replace_app(question, sizeof(question), g_label);
+    player_replace(question, sizeof(question), "{app}", g_label);
     player_text("permissions.allow", "Allow", allow, sizeof(allow));
     player_text("permissions.ask.deny", "Don't allow", deny, sizeof(deny));
     dialog_request_events(0);
@@ -319,10 +309,10 @@ static int MEGLER_CB s_adb_key(void *user, const char *fingerprint, const char *
     int answer;
     (void)user;
     player_text("adb.fingerprint", "The computer's RSA key fingerprint is:\n{fingerprint}", text, sizeof(text));
-    replace_word(text, sizeof(text), "{fingerprint}", fingerprint ? fingerprint : "?");
+    player_replace(text, sizeof(text), "{fingerprint}", fingerprint ? fingerprint : "?");
     if (comment && comment[0]) {
         player_text("adb.name", "It calls itself {name}.", line, sizeof(line));
-        replace_word(line, sizeof(line), "{name}", comment);
+        player_replace(line, sizeof(line), "{name}", comment);
         snprintf(text + strlen(text), sizeof(text) - strlen(text), "\n\n%s", line);
     }
     pthread_mutex_lock(&g_lock);

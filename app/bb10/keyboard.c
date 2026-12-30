@@ -9,7 +9,9 @@
  * they want is kept and done by the main loop (player_keyboard_apply), as devices.c does.
  */
 #include "player.h"
+#include "keytext.h"
 
+#include <bps/locale.h>
 #include <bps/navigator.h>
 #include <bps/navigator_invoke.h>
 #include <bps/vibration.h>
@@ -34,7 +36,9 @@ static virtualkeyboard_layout_t g_layout;
 static virtualkeyboard_enter_t g_enter;
 static bool g_up, g_we_hid;
 static volatile bool g_field;             /* a text field has the focus: keys are text */
-static char g_url[2048], g_launch[512], g_install[700];
+static int g_shown[3] = { -1, -1, -1 };   /* what k_show was last told of it */
+static bool g_new_field, g_new_text;      /* since the last key: it is another one; the app changed what is in it */
+static char g_url[2048], g_launch[512];
 
 static void MEGLER_CB k_show(void *user, int kind, int flags, int enter)
 {
@@ -61,6 +65,12 @@ static void MEGLER_CB k_show(void *user, int kind, int flags, int enter)
     g_layout = l;
     g_enter = e;
     g_want = 1;
+    if (!(flags & MEGLER_KEYBOARD_F_AGAIN)) g_new_text = true;
+    flags &= ~MEGLER_KEYBOARD_F_AGAIN;
+    if (!g_field || g_shown[0] != kind || g_shown[1] != flags || g_shown[2] != enter) g_new_field = true;
+    g_shown[0] = kind;
+    g_shown[1] = flags;
+    g_shown[2] = enter;
     g_field = true;
     pthread_mutex_unlock(&g_lock);
     player_wake();
@@ -72,6 +82,7 @@ static void MEGLER_CB k_hide(void *user)
     pthread_mutex_lock(&g_lock);
     g_want = 2;
     g_field = false;
+    g_new_field = true;
     pthread_mutex_unlock(&g_lock);
     player_wake();
 }
@@ -195,243 +206,6 @@ static bool MEGLER_CB s_launch(void *user, const char *package, const char *acti
 }
 
 /*
- * An app's install (an app store's, a browser's download, a file manager's APK): the app's own files are its sandbox's,
- * which the library cannot read, so they are brought into Megler's shared folder (from-apps/<name>.apk, a file or a folder
- * of one app's base and splits, and <name>.apk.name with the name the app gave it), and the library is opened on them (its
- * invoke target for APKs), which takes them in and puts the app on the home screen; the library writes apps/apps.txt, which
- * the app's installer session waits to have the app at the APK's version, or apps/installs/<name>.txt if it cannot
- * (megler_run_config.apps_dir).
- *
- *   install_apk     a file or a folder anywhere the app may read: copied, on a thread of its own.
- *   install_folder  what a PackageInstaller session wrote into the app's part of the shared storage: moved there, by its
- *                   name alone, before the call returns -- it is on the same volume, and an app of 100 MB was written once
- *                   more on the way (and once more by the library, which now takes from from-apps by moving too).
- */
-#ifndef SHARED_DIR
-#define SHARED_DIR "/accounts/1000/shared/misc/megler"
-#endif
-#define FROM_APPS SHARED_DIR "/from-apps"
-
-static int g_handing;                        /* installs on their way to the library: being copied, or the library being asked. Under g_lock */
-
-static void handing(int by)
-{
-    pthread_mutex_lock(&g_lock);
-    g_handing += by;
-    pthread_mutex_unlock(&g_lock);
-}
-
-typedef struct install_job {
-    char from[700], name[200], to[900];
-    bool moved;                              /* `to` is there already (install_folder) */
-} install_job;
-
-static bool copy_file(const char *from, const char *to)
-{
-    char buf[65536];
-    ssize_t n;
-    bool ok = true;
-    int in = open(from, O_RDONLY), out;
-    if (in < 0) return false;
-    out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0664);
-    if (out < 0) {
-        close(in);
-        return false;
-    }
-    while ((n = read(in, buf, sizeof(buf))) > 0)
-        if (write(out, buf, (size_t)n) != n) {
-            ok = false;
-            break;
-        }
-    if (n < 0) ok = false;
-    close(in);
-    if (close(out) != 0) ok = false;
-    return ok;
-}
-
-static void install_outcome(const char *name, const char *what, const char *why)
-{
-    char p[600];
-    FILE *f;
-    mkdir(SHARED_DIR "/apps", 0775);
-    mkdir(SHARED_DIR "/apps/installs", 0775);
-    snprintf(p, sizeof(p), SHARED_DIR "/apps/installs/%s.txt", name);
-    f = fopen(p, "w");
-    if (!f) return;
-    fprintf(f, "%ld\t%s\t%s\n", (long)time(NULL), what, why);
-    fclose(f);
-}
-
-static bool is_apk(const char *name)
-{
-    const size_t n = strlen(name);
-    return n > 4 && !strcasecmp(name + n - 4, ".apk");
-}
-
-/* What an earlier install left under the name: a file, or a folder of files. */
-static void drop(const char *path)
-{
-    char p[1300];
-    struct dirent *e;
-    DIR *d;
-    if (unlink(path) == 0 || !(d = opendir(path))) return;
-    while ((e = readdir(d)) != NULL) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
-        unlink(p);
-    }
-    closedir(d);
-    rmdir(path);
-}
-
-/* Where it goes: a name of its own in from-apps, the app's made safe for a file's, with .apk; nothing is there after. */
-static void install_place(install_job *j, bool is_dir)
-{
-    char *to = j->to;
-    int i;
-    mkdir(FROM_APPS, 0775);
-    chmod(FROM_APPS, 0775);
-    snprintf(j->to, sizeof(j->to), FROM_APPS "/%s", j->name);
-    for (i = (int)strlen(FROM_APPS) + 1; to[i]; i++)
-        if (to[i] == '/' || to[i] == ' ' || to[i] == '\'' || to[i] == '"') to[i] = '_';
-    /* (A file keeps a bundle's own ending -- the core hands a session over as <package>.apks, its base and splits; a folder
-       and anything else ends in .apk, which the library's import takes a folder of APKs as.) */
-    {
-        const char *dot = strrchr(to, '.');
-        bool bundle = !is_dir && dot && (!strcasecmp(dot, ".apk") || !strcasecmp(dot, ".apks") || !strcasecmp(dot, ".xapk") ||
-                                         !strcasecmp(dot, ".apkm") || !strcasecmp(dot, ".zip"));
-        if (!bundle && !is_apk(to)) strncat(to, ".apk", sizeof(j->to) - strlen(to) - 1);
-    }
-    drop(to);
-}
-
-static void *install_main(void *arg)
-{
-    install_job *j = (install_job *)arg;
-    char p[1300];
-    struct stat st;
-    bool ok = true, is_dir;
-    is_dir = stat(j->moved ? j->to : j->from, &st) == 0 && S_ISDIR(st.st_mode);
-    if (!j->moved) install_place(j, is_dir);
-    if (is_dir) {
-        DIR *d = opendir(j->moved ? j->to : j->from);
-        struct dirent *e;
-        int n = 0;
-        if (!j->moved) mkdir(j->to, 0775);
-        while (ok && d && (e = readdir(d)) != NULL) {
-            char a[1300];
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            snprintf(p, sizeof(p), "%s/%s", j->to, e->d_name);
-            /* (A session's .dm and the like are nothing to the library.) */
-            if (!is_apk(e->d_name)) {
-                if (j->moved) unlink(p);
-                continue;
-            }
-            if (!j->moved) {
-                snprintf(a, sizeof(a), "%s/%s", j->from, e->d_name);
-                ok = copy_file(a, p);
-            }
-            chmod(p, 0664);
-            n++;
-        }
-        if (d) closedir(d);
-        if (!n) ok = false;
-        chmod(j->to, 0775);
-    } else {
-        if (!j->moved) ok = copy_file(j->from, j->to);
-        chmod(j->to, 0664);
-    }
-    if (!ok) {
-        player_log("install: %s could not be handed to Megler (%s)", j->name, j->moved ? "no APK in it" : "the copy into the shared folder failed");
-        install_outcome(j->name, "failed", "The APK could not be handed to Megler: the copy into its shared folder failed.");
-    } else {
-        FILE *f;
-        snprintf(p, sizeof(p), "%s.name", j->to);
-        if ((f = fopen(p, "w")) != NULL) {
-            fputs(j->name, f);
-            fclose(f);
-            chmod(p, 0664);
-        }
-        player_log("install: %s handed to Megler as %s%s", j->name, j->to, j->moved ? " (moved)" : "");
-        pthread_mutex_lock(&g_lock);
-        if (!g_install[0]) g_handing++;      /* (until the library is asked: player_keyboard_apply) */
-        snprintf(g_install, sizeof(g_install), "%s", j->to);
-        pthread_mutex_unlock(&g_lock);
-        player_wake();
-    }
-    handing(-1);
-    free(j);
-    return NULL;
-}
-
-static install_job *install_new(const char *host_path, const char *name)
-{
-    install_job *j = host_path && host_path[0] ? (install_job *)calloc(1, sizeof(*j)) : NULL;
-    if (!j) return NULL;
-    snprintf(j->from, sizeof(j->from), "%s", host_path);
-    snprintf(j->name, sizeof(j->name), "%s", name && name[0] ? name : "app.apk");
-    return j;
-}
-
-static bool MEGLER_CB s_install_apk(void *user, const char *host_path, const char *name)
-{
-    install_job *j = install_new(host_path, name);
-    pthread_t t;
-    (void)user;
-    if (!j) return false;
-    handing(1);
-    if (pthread_create(&t, NULL, install_main, j) != 0) {
-        handing(-1);
-        free(j);
-        return false;
-    }
-    pthread_detach(t);
-    return true;
-}
-
-static bool MEGLER_CB s_install_folder(void *user, const char *host_path, const char *name)
-{
-    install_job *j = install_new(host_path, name);
-    struct stat st;
-    pthread_t t;
-    (void)user;
-    if (!j) return false;
-    if (stat(j->from, &st) != 0) {
-        free(j);
-        return false;
-    }
-    install_place(j, S_ISDIR(st.st_mode));
-    if (rename(j->from, j->to) != 0) {
-        player_log("install: %s could not be moved to Megler's folder (errno %d): it is copied", j->name, errno);
-        free(j);
-        return false;
-    }
-    j->moved = true;
-    handing(1);
-    if (pthread_create(&t, NULL, install_main, j) == 0) pthread_detach(t);
-    else install_main(j);
-    return true;
-}
-
-/*
- * The app ends: not before an APK that it handed over last is with the library, a minute at most. Bilibili's updater asks for its install and ends its process two milliseconds later
- * (megler-w10m issue #166); on Android the installer is another process, which reads the APK itself. The library is asked on the main loop, so this is not for the main loop's thread.
- */
-void player_installs_settle(void)
-{
-    int i, left = 0;
-    for (i = 0; i < 1200; i++) {
-        pthread_mutex_lock(&g_lock);
-        left = g_handing;
-        pthread_mutex_unlock(&g_lock);
-        if (left <= 0) break;
-        if (!i) player_log("install: the app ends, %d of its installs on their way to Megler: waited for", left);
-        usleep(50000);
-    }
-    if (left > 0) player_log("install: not handed over in a minute");
-}
-
-/*
  * android.os.Vibrator (megler_system_host.vibrate_at): the phone's motor, for up to five seconds at a time, which is all BB10 takes too; an app's
  * patterns are the core's (megler.Vibration). As strongly as the app asks, of BB10's hundred (Alex Nguyen's), and at its full strength, as Android's
  * is, where an app names none: a key's 20 ms are hardly felt with less. BPS is the main loop's, so it is asked there, a few milliseconds later.
@@ -485,30 +259,14 @@ megler_system_host player_system_host(void)
     h.to_back = s_to_back;
     h.web_tabs = true;                     /* (BlackBerry 10's browser is of 2015, and knows no scheme of an app's here) */
     h.launch_app = s_launch;
-    h.install_apk = s_install_apk;
-    h.install_folder = s_install_folder;
+    player_installs_host(&h);
     h.vibrate = s_vibrate;
     h.vibrate_at = s_vibrate_at;
     return h;
 }
 
-/* The library opened on an APK the app handed over (install_main): its invoke target for APKs, megler.library.apk. */
-static void invoke_library_install(const char *path)
-{
-    navigator_invoke_invocation_t *inv = NULL;
-    char uri[800];
-    snprintf(uri, sizeof(uri), "file://%s", path);
-    if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS) return;
-    navigator_invoke_invocation_set_target(inv, "megler.library.apk");
-    navigator_invoke_invocation_set_action(inv, "bb.action.OPEN");
-    navigator_invoke_invocation_set_type(inv, "application/vnd.android.package-archive");
-    navigator_invoke_invocation_set_uri(inv, uri);
-    player_log("install: Megler asked to install %s (%s)", path, navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "invoked" : "not invoked");
-    navigator_invoke_invocation_destroy(inv);
-}
-
 /* The library opened on its page Free Up Space, for Android's Settings' Storage ("Free up space"); or, by the same target, asked to open the app of `restart` once it has ended (Library::onInvokedWith). */
-static void invoke_library_storage(const char *restart)
+static void invoke_library_storage(const char *restart, const char *permissions)
 {
     navigator_invoke_invocation_t *inv = NULL;
     char data[300];
@@ -516,11 +274,11 @@ static void invoke_library_storage(const char *restart)
     navigator_invoke_invocation_set_target(inv, "megler.library.storage");
     navigator_invoke_invocation_set_action(inv, "bb.action.OPEN");
     navigator_invoke_invocation_set_type(inv, "application/x-megler-storage");
-    if (restart) {
-        snprintf(data, sizeof(data), "restart %s", restart);
+    if (restart || permissions) {
+        snprintf(data, sizeof(data), "%s %s", restart ? "restart" : "permissions", restart ? restart : permissions);
         navigator_invoke_invocation_set_data(inv, data, (int)strlen(data));
     }
-    player_log(restart ? "start again: Megler asked to open the app once it has ended (%s)" : "open: Megler's Free Up Space (%s)", navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "invoked" : "not invoked");
+    player_log(restart ? "start again: Megler asked to open the app once it has ended (%s)" : permissions ? "open: Megler's page of what an app may have (%s)" : "open: Megler's Free Up Space (%s)", navigator_invoke_invocation_send(inv) == BPS_SUCCESS ? "invoked" : "not invoked");
     navigator_invoke_invocation_destroy(inv);
 }
 
@@ -562,7 +320,7 @@ static void invoke_megler_app(const char *package)
 void player_keyboard_apply(void)
 {
     int want, vibrate, how;
-    char url[2048], launch[512], install[700], restart[256];
+    char url[2048], launch[512], restart[256];
     pthread_mutex_lock(&g_lock);
     want = g_want;
     g_want = 0;
@@ -573,8 +331,6 @@ void player_keyboard_apply(void)
     g_url[0] = 0;
     snprintf(launch, sizeof(launch), "%s", g_launch);
     g_launch[0] = 0;
-    snprintf(install, sizeof(install), "%s", g_install);
-    g_install[0] = 0;
     snprintf(restart, sizeof(restart), "%s", g_restart);
     g_restart[0] = 0;
     pthread_mutex_unlock(&g_lock);
@@ -586,7 +342,10 @@ void player_keyboard_apply(void)
         virtualkeyboard_hide();
     }
     if (!strcmp(url, "megler:storage")) {
-        invoke_library_storage(NULL);
+        invoke_library_storage(NULL, NULL);
+    } else if (!strncmp(url, "megler:permissions", 18) && (!url[18] || url[18] == '/')) {
+        /* (Android's Settings, "App permissions": the library's list, or the app's settings there.) */
+        invoke_library_storage(NULL, url[18] ? url + 19 : "");
     } else if (url[0]) {
         char *err = NULL;
         player_log("open: %s (%s)", url, navigator_invoke(url, &err) == BPS_SUCCESS ? "the phone opens it" : err ? err : "refused");
@@ -594,12 +353,8 @@ void player_keyboard_apply(void)
     }
     if (launch[0]) invoke_megler_app(launch);
     if (restart[0]) {
-        invoke_library_storage(restart);
+        invoke_library_storage(restart, NULL);
         g_restarted = 1;
-    }
-    if (install[0]) {
-        invoke_library_install(install);
-        handing(-1);
     }
     vibrate_apply(vibrate, how);
 }
@@ -653,6 +408,51 @@ static void commit_codepoint(unsigned c)
     megler_text_commit(s);
 }
 
+static long now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* What letters are typed as (keytext.h), brought up to the field that has the focus now. The main loop's alone. */
+static keytext *letters(long now)
+{
+    static keytext k;
+    static bool begun;
+    bool field, text;
+    if (!begun) {
+        char *language = NULL, *country = NULL;
+        begun = true;
+        k.keys = player_has_keys();
+        if (locale_get(&language, &country) == BPS_SUCCESS && language) k.dotted_i = !strcmp(language, "tr") || !strcmp(language, "az");
+        bps_free(language);
+        bps_free(country);
+    }
+    pthread_mutex_lock(&g_lock);
+    field = g_new_field;
+    text = g_new_text;
+    g_new_field = g_new_text = false;
+    pthread_mutex_unlock(&g_lock);
+    if (field) keytext_field(&k, now);
+    else if (text) k.last = 0;
+    return &k;
+}
+
+/* How this phone tells of Shift, each way of it once: nobody here has one with keys. By the numbers alone -- which letter it was is never in the log, for it may be of a password. */
+static void shift_said(const char *what, int flags, int mods)
+{
+    static struct { const char *what; int flags, mods; } had[16];
+    static int n;
+    int i;
+    for (i = 0; i < n; i++) if (had[i].what == what && had[i].flags == flags && had[i].mods == mods) return;
+    if (n == 16) return;
+    had[n].what = what;
+    had[n].flags = flags;
+    had[n++].mods = mods;
+    player_log("keys: %s (flags 0x%x, modifiers 0x%x)", what, (unsigned)flags, (unsigned)mods);
+}
+
 /* A key typed on the virtual keyboard (or a Bluetooth one, or the phone's own): Screen's keyboard event. */
 void player_keyboard_screen(screen_event_t sev)
 {
@@ -661,32 +461,66 @@ void player_keyboard_screen(screen_event_t sev)
         { KEYCODE_LEFT, MEGLER_TEXT_LEFT }, { KEYCODE_RIGHT, MEGLER_TEXT_RIGHT }, { KEYCODE_UP, MEGLER_TEXT_UP }, { KEYCODE_DOWN, MEGLER_TEXT_DOWN },
         { KEYCODE_HOME, MEGLER_TEXT_HOME }, { KEYCODE_END, MEGLER_TEXT_END },
     };
+    static bool with_shift;                   /* the last letter came with Shift, and Shift was not heard of since */
+    const long now = now_ms();
+    keytext *const k = letters(now);
     int flags = 0, sym = 0, cap = 0, mods = 0;
+    bool shift, caps, instead;
+    unsigned c;
     size_t i;
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_SYM, &sym);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_CAP, &cap);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_MODIFIERS, &mods);
+    if (flags & KEY_DOWN) player_keys_pressed();
     sym = player_key_norm(sym, cap);
+    shift = (mods & (KEYMOD_SHIFT | KEYMOD_SHIFT_LOCK)) != 0;
+    caps = (mods & KEYMOD_CAPS_LOCK) != 0;
+    if (sym == KEYCODE_LEFT_SHIFT || sym == KEYCODE_RIGHT_SHIFT) {
+        /* (A Passport has no such key, nor has what is on the screen the scan code that a key has.) */
+        const bool row = (g_player.screen_w >= 1440 && g_player.screen_h >= 1440) || !(flags & KEY_SCAN_VALID);
+        keytext_shift(k, (flags & KEY_DOWN) != 0, (flags & KEY_REPEAT) != 0, row, now);
+        with_shift = false;
+        if (k->keys) shift_said(!(flags & KEY_DOWN) ? "Shift is let go of" : flags & KEY_REPEAT ? "Shift is held" : "Shift is pressed", flags, mods);
+    }
     /* (With no field to type in, or as a shortcut, it is a key: input.c.) */
     if (((!g_field && !g_up) || (mods & KEYMOD_CTRL)) && player_input_key(sev)) return;
-    if (!(flags & KEY_SYM_VALID)) return;
+    if (!(flags & (KEY_SYM_VALID | KEY_SYM_VALID_EX)) || sym == -1) {
+        /* (A key that has no symbol with Shift is the letter on its cap.) */
+        if (!shift || (mods & (KEYMOD_CTRL | KEYMOD_ALT | KEYMOD_ALTGR)) || !(flags & KEY_CAP_VALID)) return;
+        sym = cap;
+    }
     for (i = 0; i < sizeof(edits) / sizeof(edits[0]); i++)
         if (edits[i].sym == sym) {
-            if (flags & KEY_DOWN) megler_text_key(edits[i].key);
+            if (flags & KEY_DOWN) keytext_other(k), megler_text_key(edits[i].key);
             return;
         }
     /*
      * A key that is no text -- a Classic's menu, Escape, Tab, the volume's -- is the app's with a field in focus too, as Android's fields have it, pressed and let go. Not Shift, Alt and
-     * Sym: the letter comes with them in it, and a field told of Shift alone would hold it for the arrow that comes next, and select.
+     * Sym: they are in the letter that is typed, and a field told of Shift alone would hold it for the arrow that comes next, and select.
      */
     if (sym >= 0xF000 && sym < 0xF900) {
+        if ((flags & KEY_DOWN) && sym != KEYCODE_LEFT_SHIFT && sym != KEYCODE_RIGHT_SHIFT) keytext_other(k);
         if (sym != 0xF0D3 && sym != KEYCODE_CAPS_LOCK && (sym < KEYCODE_LEFT_SHIFT || sym > KEYCODE_RIGHT_HYPER)) player_input_key(sev);
         return;
     }
     if (!(flags & KEY_DOWN)) return;
-    if (sym >= 0x20 && (sym < 0xD800 || (sym > 0xDFFF && sym < 0xF000) || (sym >= 0xF900 && sym < 0x110000))) commit_codepoint((unsigned)sym);
+    if (sym < 0x20 || (sym >= 0xD800 && sym <= 0xDFFF) || (sym >= 0xF000 && sym < 0xF900) || sym >= 0x110000) return;
+    c = keytext_typed(k, (unsigned)sym, shift, caps, (flags & KEY_REPEAT) != 0, now, &instead);
+    if (!(flags & KEY_REPEAT)) {
+        /* (Whether the row's Shift goes out by itself with the letter it was touched for.) */
+        if (shift && with_shift && !k->down) shift_said("one more letter came with Shift, which nobody touched since the last", flags, mods);
+        with_shift = shift;
+    }
+    if (instead) shift_said("a letter is held, and is its capital now", flags, mods);
+    else if (c && c != (unsigned)sym) shift_said(shift || caps ? "a small letter came with Shift, and is typed as its capital" : "a small letter came after Shift, and is typed as its capital", flags, mods);
+    else if (c && (shift || caps)) shift_said("a character came with Shift, and is typed as it came", flags, mods);
+    if (!c) return;
+    if (instead) megler_text_key(MEGLER_TEXT_BACKSPACE);
+    commit_codepoint(c);
 }
+
+bool player_keyboard_typing(void) { return g_field; }
 
 /* A trackpad's arrow (Android's KEYCODE_DPAD_*, input.c): in a text field its cursor's. False: there is none, and it is a key. */
 bool player_keyboard_arrow(int key)
@@ -699,23 +533,29 @@ bool player_keyboard_arrow(int key)
 /* -------------------------------------------------------------------------------------------- the screen kept on */
 
 /*
- * megler_display_host's keep_awake and window_awake: the screen stays on while the app asks (a video, a game, Android's
- * FLAG_KEEP_SCREEN_ON and wake locks), as Screen's idle mode of the window says it to BB10; and while the flag keep-awake
+ * megler_display_host's window_awake: the screen stays on while a window of the app's asks for it (a video, a game: Android's
+ * FLAG_KEEP_SCREEN_ON), as Screen's idle mode of the window says it to BB10; and while the flag keep-awake
  * is in Megler's shared folder (flags/), for an unattended run -- BB10 dims, locks and hides the app otherwise.
+ *
+ * Not its keep_awake, which counts the last touch as well, against Android's own time to sleep (half an hour, or what
+ * Android's Settings say): BB10 counts the touches itself, against the phone's time. And that one takes a shell for one that
+ * keeps the screen on until it is told otherwise, so a video begun within that time of a touch was not told of at all: the
+ * phone went dark a minute into YouTube's, on a Passport with 0.1.0.78.
  */
-static volatile int g_awake_app = -1, g_awake_have = -1;
+static volatile int g_awake_window, g_awake_have = -1;
 
-static void MEGLER_CB d_keep_awake(void *user, bool awake)
+static void MEGLER_CB d_window_awake(void *user, bool on)
 {
     (void)user;
-    g_awake_app = awake ? 1 : 0;
+    g_awake_window = on;
+    player_wake();
 }
 
 megler_display_host player_display_host(void)
 {
     megler_display_host h;
     memset(&h, 0, sizeof(h));
-    h.keep_awake = d_keep_awake;
+    h.window_awake = d_window_awake;
     player_turn_host(&h);
     return h;
 }
@@ -729,7 +569,7 @@ void player_awake_apply(void)
         flag = f ? 1 : 0;
         if (f) fclose(f);
     }
-    want = flag > 0 || g_awake_app > 0;
+    want = flag > 0 || g_awake_window;
     if (want == g_awake_have || !g_player.win) return;
     {
         int mode = want ? SCREEN_IDLE_MODE_KEEP_AWAKE : SCREEN_IDLE_MODE_NORMAL;

@@ -46,6 +46,7 @@
  "bb10.updates.footer": "Новые версии Megler берутся из его выпусков на GitHub (Computershik73/megler-bb10): этот Megler берёт BAR с именем Megler-BB10-<версия>.bar и сверяет его с SHA-256, который даёт GitHub.",
  "bb10.permission.default": "По умолчанию (спросит, когда понадобится)",
  "bb10.permission.everyTime": "Спрашивать каждый раз",
+ "bb10.permissions.choose": "Выберите приложение: его разрешения — в его «Настройках приложения», раздел «Разрешения».",
  "bb10.permission.none": "Приложение не просит разрешений Android, для которых нужно согласие пользователя.",
  "bb10.browser.own": "Браузер BlackBerry",
  "bb10.browser.own.detail": "Браузер, которым BlackBerry 10 открывает веб-страницы",
@@ -62,5 +63,7 @@
  "bb10.checks": "Проверки",
  "bb10.checks.about": "Проба: как на этом телефоне может работать код Android, с замерами; его строки показываются, когда он закончит (около минуты). Полная самопроверка ядра здесь -- отдельная программа (mg_tests, тестовый комплект).",
  "ota.summary.none": "На GitHub пока нет Megler для BlackBerry 10 (файла Megler-BB10-<версия>.bar в выпуске)",
- "bb10.free.packages.detail": "В папке «Загрузки»: {names}"
+ "bb10.free.packages.detail": "В папке «Загрузки»: {names}",
+ "bb10.install.waits.title": "{name}: скачано",
+ "bb10.install.waits": "Нажмите, и Megler установит"
 }

@@ -61,6 +61,7 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, int32_t width, 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,6 +94,7 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, int32_t width, 
     X(GLuint, glCreateProgram, (void))                                                                                 \
     X(GLuint, glCreateShader, (GLenum))                                                                                \
     X(void, glDeleteFramebuffers, (GLsizei, const GLuint *))                                                           \
+    X(void, glDeleteRenderbuffers, (GLsizei, const GLuint *))                                                          \
     X(void, glDeleteTextures, (GLsizei, const GLuint *))                                                               \
     X(void, glDisable, (GLenum))                                                                                       \
     X(void, glDisableVertexAttribArray, (GLuint))                                                                      \
@@ -114,6 +116,7 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, int32_t width, 
     X(void, glScissor, (GLint, GLint, GLsizei, GLsizei))                                                               \
     X(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))                                  \
     X(void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *))               \
+    X(const GLubyte *, glGetString, (GLenum))                                                                          \
     X(void, glTexParameteri, (GLenum, GLenum, GLint))                                                                  \
     X(void, glTexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *))            \
     X(void, glUniform1i, (GLint, GLint))                                                                               \
@@ -263,7 +266,7 @@ static gcan *g_window;                       /* the canvas on the GPU */
 static bool g_shared;                        /* the window's context shares with the WebView's render thread's (textures by name) */
 
 /* Programs: a colour; a bitmap (the paint's alpha); a tinted bitmap; a glyph; a round shape; the window's present. */
-static GLuint g_prog_color, g_prog_tex, g_prog_tex_bgra, g_prog_tint, g_prog_mask, g_prog_round, g_prog_ring, g_prog_present, g_prog_radial, g_prog_matrix, g_prog_filter;
+static GLuint g_prog_color, g_prog_tex, g_prog_tex_bgra, g_prog_pattern, g_prog_pattern_tint, g_prog_tint, g_prog_mask, g_prog_round, g_prog_ring, g_prog_present, g_prog_radial, g_prog_matrix, g_prog_filter;
 static GLuint g_prog_video, g_prog_present_holes;   /* 0: the driver has no such texture, and videos are bitmaps */
 #define PATCHES 16
 static GLuint g_patch[PATCHES];              /* what base drew, uploaded: a ring, each upload a new texture of its size */
@@ -539,6 +542,14 @@ static const char *k_fs_tint =
     "precision mediump float; varying vec2 v_uv; varying vec4 v_color; uniform sampler2D u_tex;\n"
     "void main() { gl_FragColor = v_color * texture2D(u_tex, v_uv).a; }\n";
 
+/* The two for a pattern, a bitmap repeated many times over: its uv goes past 1, and a pixel of it is a small part of that. */
+static const char *k_fs_pattern =
+    "precision mediump float; varying highp vec2 v_uv; varying vec4 v_color; uniform sampler2D u_tex;\n"
+    "void main() { gl_FragColor = texture2D(u_tex, v_uv) * v_color.a; }\n";
+static const char *k_fs_pattern_tint =
+    "precision mediump float; varying highp vec2 v_uv; varying vec4 v_color; uniform sampler2D u_tex;\n"
+    "void main() { gl_FragColor = v_color * texture2D(u_tex, v_uv).a; }\n";
+
 /* A glyph: the colour by its coverage in the atlas (u_atlas, texture unit 1). */
 static const char *k_fs_mask =
     "precision mediump float; varying vec2 v_uv; varying vec4 v_color; uniform sampler2D u_atlas;\n"
@@ -699,6 +710,8 @@ static bool programs_make(void)
     g_prog_tex = program(k_fs_tex, true);
     g_prog_tex_bgra = program(k_fs_tex_bgra, true);
     g_prog_tint = program(k_fs_tint, true);
+    g_prog_pattern = program(k_fs_pattern, true);
+    g_prog_pattern_tint = program(k_fs_pattern_tint, true);
     g_prog_mask = program(k_fs_mask, true);
     g_prog_round = program(k_fs_round, true);
     g_prog_ring = program(k_fs_ring, true);
@@ -708,7 +721,7 @@ static bool programs_make(void)
     g_prog_filter = program(k_fs_filter, true);
     p_glEGLImageTargetTexture2DOES = (void (*)(GLenum, GLeglImageOES))player_egl_resolve("glEGLImageTargetTexture2DOES");
     if (p_glEGLImageTargetTexture2DOES && (g_prog_present_holes = program(k_fs_present_holes, false))) g_prog_video = program(k_fs_video, true);
-    return g_prog_color && g_prog_tex && g_prog_tex_bgra && g_prog_tint && g_prog_mask && g_prog_round && g_prog_ring && g_prog_present && g_prog_radial && g_prog_matrix && g_prog_filter;
+    return g_prog_color && g_prog_tex && g_prog_tex_bgra && g_prog_pattern && g_prog_pattern_tint && g_prog_tint && g_prog_mask && g_prog_round && g_prog_ring && g_prog_present && g_prog_radial && g_prog_matrix && g_prog_filter;
 }
 
 /* ------------------------------------------------------------------------------------------------------- batches */
@@ -1324,7 +1337,7 @@ static uint64_t mix(uint64_t h, const void *data, size_t n)
     return h ^ h >> 32;
 }
 
-enum { KEPT_RECT = 1, KEPT_ROUND, KEPT_OVAL, KEPT_PATH, KEPT_TEXT };
+enum { KEPT_RECT = 1, KEPT_ROUND, KEPT_OVAL, KEPT_PATH, KEPT_TEXT, KEPT_BITMAP };
 /* A call's number; 0: it is not kept (it reads what is under it). */
 static uint64_t kept_key(gcan *c, int what, const megler_gfx_paint *paint, void *shader, void *typeface, const float *args, int nargs, const void *more, size_t more_n)
 {
@@ -1548,6 +1561,16 @@ static void said_maybe(void)
 }
 
 /* The canvas to the GPU: its picture a texture, what the memory holds to begin with. */
+/*
+ * The canvas's memory, once its picture is the GPU's: base draws a part into it now and then, for the GPU to take from there (patch_begin, which clears that part first or
+ * reads the GPU's back), so what it holds is nothing anybody needs, and its pages are the phone's again until then. How much: one of the screen's size.
+ */
+static size_t px_forget(gcan *c)
+{
+    uint8_t *const from = (uint8_t *)(((uintptr_t)c->px + 4095) & ~(uintptr_t)4095), *const to = (uint8_t *)(((uintptr_t)c->px + (size_t)c->stride * (size_t)c->h) & ~(uintptr_t)4095);
+    return to > from && posix_madvise(from, (size_t)(to - from), POSIX_MADV_DISCARD_NP) == 0 ? (size_t)(to - from) : 0;
+}
+
 static bool to_gpu(gcan *c)
 {
     gpu_canvas *g = (gpu_canvas *)calloc(1, sizeof(*g));
@@ -1563,6 +1586,7 @@ static bool to_gpu(gcan *c)
     g->st[0].clip[3] = c->h;
     g->st[0].layer = -1;
     upload(c, g->pic.tex, all, 0, 0);
+    px_forget(c);
     /* (Base follows the canvas's clips by their boxes: their shapes are the stencil's, base's own parts among what it cuts.) */
     mg_gfx_standin_box_clips(c->soft);
     g_tile_fbo = g->pic.fbo;
@@ -1588,10 +1612,30 @@ static void from_gpu(gcan *c)
     window_hide();
 }
 
+/* The window's own picture, given back while nobody saw it (hidden_give), made again: empty, and the core draws all of the window as it is seen again. */
+static bool picture_again(gcan *c)
+{
+    if (!g_stencil) {
+        surface_settle(g_cw, g_ch);
+        st_forget();
+    }
+    if (!target_make(&c->g->pic, c->w, c->h)) return false;
+    st_fbo(c->g->pic.fbo, c->w, c->h);
+    p_glDisable(GL_SCISSOR_TEST);
+    S.scissor = false;
+    p_glClearColor(0, 0, 0, 0);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+    g_tile_fbo = c->g->pic.fbo;
+    g_frame_new = true;
+    g_clips_made = -1;
+    st_forget();
+    return true;
+}
+
 static bool gpu_ready(gcan *c)
 {
     if (!c->g || c->g->lost) return false;
-    if (!current()) {
+    if (!current() || (!c->g->pic.fbo && !picture_again(c))) {
         player_log("gpu: the context could not be made current: the window drawn by base again");
         g_failed = true;
         from_gpu(c);
@@ -2062,6 +2106,8 @@ static bool plain_smooth(const megler_gfx_paint *p, void *shader)
     return !shader && (p->flags & MEGLER_GFX_ANTI_ALIAS) && p->blend == MEGLER_GFX_BLEND_SRC_OVER && p->filter_mode < 0 && !p->filter_matrix && p->shadow_radius <= 0;
 }
 static bool path_mask(gcan *c, const float *path, int count, int fill, const megler_gfx_paint *paint);
+static bool pattern_native(gcan *c, float l, float t, float r, float b, const float *rc, const megler_gfx_paint *p, void *shader);
+static bool round_shape(gcan *c, float l, float t, float r, float b, float rx, float ry, float *rc);
 
 /* Why a call is base's: the first reason that holds. */
 static const char *reason(gcan *c, const megler_gfx_paint *p, void *shader, const char *what, char *buf, size_t cap)
@@ -3024,6 +3070,7 @@ static void MEGLER_CB w_draw_rect(void *user, void *canvas, float l, float t, fl
         }
         if (native_ok(c) && grad_fill(paint, shader, &pg) && grad_native(c, l, t, r, b, paint, &pg)) return;
         if (native_ok(c) && rect_blended(c, l, t, r, b, paint, shader)) return;
+        if (native_ok(c) && shader && pattern_native(c, l, t, r, b, NULL, paint, shader)) return;
         key = kept_key(c, KEPT_RECT, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "rect", rb, sizeof(rb)));
@@ -3039,6 +3086,7 @@ static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float
     gcan *c = C;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         char rb[48];
+        float rc[8];
         uint64_t key;
         if (native_ok(c) && plain_fill(paint, shader) && r > l && b > t) {
             round_native(c, l, t, r, b, rx, ry, paint);
@@ -3049,6 +3097,7 @@ static void MEGLER_CB w_draw_round_rect(void *user, void *canvas, float l, float
             if (paint->style == MEGLER_GFX_STROKE && ring_native(c, l, t, r, b, rx, ry, paint)) return;
             if (path_mask(c, path, player_smooth_round(path, l, t, r, b, rx, ry), MEGLER_GFX_WINDING, paint)) return;
         }
+        if (native_ok(c) && shader && round_shape(c, l, t, r, b, rx, ry, rc) && pattern_native(c, l, t, r, b, rc, paint, shader)) return;
         key = kept_key(c, KEPT_ROUND, paint, shader, NULL, (const float[]){ l, t, r, b, rx, ry }, 6, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "round", rb, sizeof(rb)));
@@ -3063,6 +3112,7 @@ static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, fl
     gcan *c = C;
     if (c->g && !c->g->lost && gpu_ready(c)) {
         char rb[48];
+        float rc[8];
         uint64_t key;
         if (native_ok(c) && plain_fill(paint, shader) && r > l && b > t) {
             round_native(c, l, t, r, b, (r - l) / 2, (b - t) / 2, paint);
@@ -3073,6 +3123,7 @@ static void MEGLER_CB w_draw_oval(void *user, void *canvas, float l, float t, fl
             if (paint->style == MEGLER_GFX_STROKE && fabsf((r - l) - (b - t)) < 0.01f * (r - l) && ring_native(c, l, t, r, b, (r - l) / 2, (b - t) / 2, paint)) return;
             if (path_mask(c, path, player_smooth_round(path, l, t, r, b, (r - l) / 2, (b - t) / 2), MEGLER_GFX_WINDING, paint)) return;
         }
+        if (native_ok(c) && shader && round_shape(c, l, t, r, b, (r - l) / 2, (b - t) / 2, rc) && pattern_native(c, l, t, r, b, rc, paint, shader)) return;
         key = kept_key(c, KEPT_OVAL, paint, shader, NULL, (const float[]){ l, t, r, b }, 4, NULL, 0);
         if (kept_draw(c, key)) return;
         why(reason(c, paint, shader, "oval", rb, sizeof(rb)));
@@ -3086,11 +3137,12 @@ static void MEGLER_CB w_draw_path(void *user, void *canvas, const float *path, i
 {
     gcan *c = C;
     if (c->g && !c->g->lost && gpu_ready(c)) {
-        float pb[4];
+        float pb[4], rc[8];
         char rb[48];
         uint64_t key;
         if (native_ok(c) && plain_smooth(paint, shader) && path_mask(c, path, count, fill, paint)) return;
         if (native_ok(c) && plain_fill(paint, shader) && path_native(c, path, count, fill, paint)) return;
+        if (native_ok(c) && shader && round_of(path, count, top(c)->m, rc) && pattern_native(c, 0, 0, 1, 1, rc, paint, shader)) return;
         key = kept_key(c, KEPT_PATH, paint, shader, NULL, (const float[]){ (float)fill }, 1, path, (size_t)count * sizeof(float));
         if (kept_draw(c, key)) return;
         path_bounds(path, count, pb);
@@ -3106,7 +3158,7 @@ static void MEGLER_CB w_draw_path(void *user, void *canvas, const float *path, i
 typedef struct gbitmap {
     uint32_t id, version;
     GLuint tex;
-    int w, h, filter;
+    int w, h, filter, tile;                  /* (what is past its edges: MEGLER_GFX_TILE_*) */
     size_t bytes;
     long long used;
 } gbitmap;
@@ -3159,6 +3211,7 @@ static gbitmap *bitmap_of(const megler_gfx_image *im)
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         b->filter = GL_NEAREST;
+        b->tile = MEGLER_GFX_TILE_CLAMP;
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, im->width, im->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         b->w = im->width;
         b->h = im->height;
@@ -3210,9 +3263,14 @@ static void MEGLER_CB w_bitmap_gone(void *user, uint32_t id)
     if (B.bitmap_gone) B.bitmap_gone(user, id);
 }
 
-/* The phone is short of memory: what no frame of the last second drew goes, before the next one. */
+/* The phone is short of memory: what no frame of the last second drew goes, between two frames. */
 static volatile int g_trim;
-void player_gpu_trim(void) { g_trim = 1; }
+static void MEGLER_CB trim_now(void *user);
+void player_gpu_trim(void)
+{
+    g_trim = 1;
+    megler_between_frames(trim_now, NULL);
+}
 
 static void trim(void)
 {
@@ -3257,6 +3315,147 @@ static void gone_settle(void)
     st_forget();
 }
 
+/* (An app that draws nothing just now, one out of sight among them, has no frame for the trim to wait for.) */
+static void MEGLER_CB trim_now(void *user)
+{
+    (void)user;
+    pthread_mutex_lock(&g_lock);
+    if (g_ctx != EGL_NO_CONTEXT && current()) gone_settle();
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* A bitmap's texture read so from now on: between its pixels or not, and past its edges by the tile. */
+static void bitmap_read(gbitmap *b, int filter, int tile)
+{
+    if (b->filter == filter && b->tile == tile) return;
+    batch_flush();
+    st_tex(b->tex);
+    if (b->filter != filter) {
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        b->filter = filter;
+    }
+    if (b->tile != tile) {
+        const GLint past = tile == MEGLER_GFX_TILE_REPEAT ? GL_REPEAT : tile == MEGLER_GFX_TILE_MIRROR ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE;
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, past);
+        p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, past);
+        b->tile = tile;
+    }
+}
+
+/* Whether a texture of that size may be repeated: OpenGL ES 2.0 does it for powers of two, and for any with an extension. */
+static bool pattern_repeats(int w, int h)
+{
+    static int any = -1;
+    if (!(w & (w - 1)) && !(h & (h - 1))) return true;
+    if (any < 0) {
+        const char *has = (const char *)p_glGetString(GL_EXTENSIONS), *is = (const char *)p_glGetString(GL_VERSION);
+        any = (has && strstr(has, "GL_OES_texture_npot")) || (is && strstr(is, "OpenGL ES 3"));
+        if (!any) player_log("gpu: a picture is repeated only in powers of two here: patterns are drawn by the processor");
+    }
+    return any;
+}
+
+/*
+ * A shape filled with a picture (Android's BitmapShader, shaders.c's): a rectangle, or an upright one with round corners -- a circle is one -- given as `rc` (gstate.rc), its edge smoothed by the
+ * programs as a clip's is. The processor drew them: a face made round once and kept (kept_draw), but what is too large to keep at every frame anew. WhatsApp's chats have such a one behind them, the
+ * whole screen in a small picture repeated: 80 ms of each frame on a BlackBerry Passport. False: not such a one, the processor's.
+ */
+static bool pattern_native(gcan *c, float l, float t, float r, float b, const float *rc, const megler_gfx_paint *p, void *shader)
+{
+    gstate *s = top(c);
+    const float *m = s->m;
+    const bool tint = p->filter_mode == MEGLER_GFX_BLEND_SRC_IN && !p->filter_matrix, upright = m[1] == 0 && m[3] == 0;
+    const double det = (double)m[0] * m[4] - (double)m[1] * m[3];
+    const float alpha = (float)((p->color >> 24) & 255) / 255.0f;
+    gfilter through = { FILTER_NONE, { 0 } };
+    player_bitmap_shader is;
+    megler_gfx_image im;
+    gbitmap *of;
+    double u[4], v[4], lu = 1e30, lv = 1e30;
+    float pos[8], uv[8], col[4] = { 1, 1, 1, alpha }, *to;
+    bool cut = false;
+    int i;
+    if (p->style != MEGLER_GFX_FILL || p->blend != MEGLER_GFX_BLEND_SRC_OVER || p->shadow_radius > 0 || (rc && (!upright || !g_round_ok)) || !player_shader_bitmap(shader, &is) ||
+        !player_shader_image(shader, &im) || im.width > 4096 || im.height > 4096 || !(tint || filter_of(p, &through)) || (is.tile != MEGLER_GFX_TILE_CLAMP && !pattern_repeats(im.width, im.height)))
+        return false;
+    if (!(fabs(det) > 1e-30)) return true;
+    if (upright) {
+        /* (On the pixels it fills, or touches where its edge is smoothed; no more of them than the clip has: a pattern may be asked for without end.) */
+        float at[4];
+        int box[4];
+        rect_mapped(m, l, t, r, b, at);
+        for (i = 0; i < 4; i++) box[i] = (int)(rc ? (i < 2 ? floorf(rc[i] - rc[2 + i]) : ceilf(rc[i - 2] + rc[i])) : ceilf(at[i] - 0.5f));
+        box_and(box, s->clip);
+        if (box[2] <= box[0] || box[3] <= box[1]) return true;
+        for (i = 0; i < 4; i++) {
+            const float X = (float)box[i & 1 ? 2 : 0], Y = (float)box[i & 2 ? 3 : 1];
+            to_gl(c, X, Y, pos + 2 * i);
+            u[i] = (X - m[2]) / m[0], v[i] = (Y - m[5]) / m[4];
+        }
+    } else {
+        quad_mapped(c, m, l, t, r, b, pos);
+        for (i = 0; i < 4; i++) u[i] = i & 1 ? r : l, v[i] = i & 2 ? b : t;
+    }
+    for (i = 0; i < 4; i++) {
+        const double x = u[i], y = v[i];
+        u[i] = (is.inv[0] * x + is.inv[1] * y + is.inv[2]) / im.width;
+        v[i] = (is.inv[3] * x + is.inv[4] * y + is.inv[5]) / im.height;
+        lu = fmin(lu, u[i]), lv = fmin(lv, v[i]);
+    }
+    /* (From the first of the repeats it shows.) */
+    if (is.tile != MEGLER_GFX_TILE_CLAMP) {
+        lu = 2 * floor(lu / 2), lv = 2 * floor(lv / 2);
+        for (i = 0; i < 4; i++) u[i] -= lu, v[i] -= lv;
+    }
+    for (i = 0; i < 4; i++) {
+        if (!(fabs(u[i]) < 500 && fabs(v[i]) < 500)) return false;
+        uv[2 * i] = (float)u[i], uv[2 * i + 1] = (float)v[i];
+    }
+    if (!(of = bitmap_of(&im))) return false;
+    bitmap_read(of, GL_LINEAR, is.tile);
+    if (tint) {
+        premul(p->filter_color, col);
+        for (i = 0; i < 4; i++) col[i] *= alpha;
+    }
+    if (rc && !(s->rounded && !memcmp(s->rc, rc, sizeof(s->rc)))) {
+        /* (A clip with round corners of its own is the stencil's meanwhile, as where one is within another.) */
+        if (s->rounded) round_solid(c);
+        s->rounded = cut = true;
+        memcpy(s->rc, rc, sizeof(s->rc));
+    }
+    if (through.kind) {
+        if (s->complex) clip_make(c);
+        bind(c, s->clip);
+        if (s->complex) st_stencil(1);
+        if (s->rounded) st_round(s->rc);
+        st_blend(1);
+        draw_filtered(of->tex, pos, uv, alpha, &through);
+    } else {
+        g_kind = tint ? K_TINTED : K_BITMAP;
+        if ((to = room(c, tint ? g_prog_pattern_tint : g_prog_pattern, of->tex, 1, 6)) != NULL) quad_vtx(to, pos, uv, col, NULL, 1);
+    }
+    if (cut) s->rounded = false;
+    g_said.native++;
+    return true;
+}
+
+/* A round rectangle of the drawing's as the programs cut one (gstate.rc): upright, its corners quarters of circles in pixels. */
+static bool round_shape(gcan *c, float l, float t, float r, float b, float rx, float ry, float *rc)
+{
+    const float *m = top(c)->m;
+    float at[4], q;
+    int i;
+    if (m[1] != 0 || m[3] != 0 || !(r > l) || !(b > t)) return false;
+    rect_mapped(m, l, t, r, b, at);
+    rc[0] = (at[0] + at[2]) / 2, rc[1] = (at[1] + at[3]) / 2, rc[2] = (at[2] - at[0]) / 2, rc[3] = (at[3] - at[1]) / 2;
+    rx = fminf(fabsf(rx * m[0]), rc[2]), ry = fminf(fabsf(ry * m[4]), rc[3]);
+    if (fabsf(rx - ry) > 0.25f) return false;
+    q = fminf((rx + ry) / 2, fminf(rc[2], rc[3]));
+    for (i = 4; i < 8; i++) rc[i] = q;
+    return true;
+}
+
 static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_image *im, const float *src, const float *dst, const megler_gfx_paint *paint)
 {
     gcan *c = C;
@@ -3271,13 +3470,7 @@ static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_i
             if (b) {
                 float pos[8], uv[8], col[4], ex[4] = { tint ? 1.0f : 0.0f, 0, 0, 0 }, *v;
                 int filter = (paint->flags & MEGLER_GFX_FILTER_BITMAP) ? GL_LINEAR : GL_NEAREST;
-                if (b->filter != filter) {
-                    batch_flush();
-                    st_tex(b->tex);
-                    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-                    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-                    b->filter = filter;
-                }
+                bitmap_read(b, filter, MEGLER_GFX_TILE_CLAMP);
                 quad_mapped(c, s->m, dst[0], dst[1], dst[2], dst[3], pos);
                 uv[0] = src[0] / im->width, uv[1] = src[1] / im->height, uv[2] = src[2] / im->width, uv[3] = src[1] / im->height;
                 uv[4] = src[0] / im->width, uv[5] = src[3] / im->height, uv[6] = src[2] / im->width, uv[7] = src[3] / im->height;
@@ -3314,8 +3507,15 @@ static void MEGLER_CB w_draw_bitmap(void *user, void *canvas, const megler_gfx_i
                 return;
             }
         }
-        why(reason(c, paint, NULL, "bitmap", rb, sizeof(rb)));
-        BASE_DRAWS(dst[0], dst[1], dst[2], dst[3], stroke_pad(paint), paint->blend, 0, B.draw_bitmap(user, c->soft, im, src, dst, paint));
+        {
+            /* (Kept as the others are, by the picture's number and version: Facebook Lite's icons have a shadow each, some twenty-five of them a frame, and each was drawn and put into a texture every time.) */
+            const uint32_t which[2] = { im ? im->id : 0, im ? im->version : 0 };
+            const float at[8] = { src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3] };
+            const uint64_t key = which[0] ? kept_key(c, KEPT_BITMAP, paint, NULL, NULL, at, 8, which, sizeof(which)) : 0;
+            if (kept_draw(c, key)) return;
+            why(reason(c, paint, NULL, "bitmap", rb, sizeof(rb)));
+            BASE_DRAWS(dst[0], dst[1], dst[2], dst[3], stroke_pad(paint), paint->blend, key, B.draw_bitmap(user, c->soft, im, src, dst, paint));
+        }
         return;
     }
     B.draw_bitmap(user, c->soft, im, src, dst, paint);
@@ -3402,6 +3602,71 @@ static void atlas_ready(void)
         masks_empty();
     }
 }
+
+/*
+ * What an app nobody sees holds of the graphics processor's memory (hidden.c says when): the bitmaps' textures, base's drawings kept, the atlas, the layers' pictures -- one of the
+ * canvas's size for each layer within a layer there ever was --, the window's own picture and the stencil; and the canvas's memory, which base draws a part into only for the
+ * GPU to take it from there. All of it is made again by who next draws with it. What stays are the window's two buffers, the last picture shown in one of them: the home
+ * screen's card shows it, and the window until its first frame after.
+ */
+static void MEGLER_CB hidden_give(void *user)
+{
+    const long long t0 = now_us();
+    size_t pictures = 0, own = 0, screen;
+    gcan *c;
+    int i, layers = 0;
+    (void)user;
+    pthread_mutex_lock(&g_lock);
+    c = g_window;
+    if (!player_is_hidden() || g_ctx == EGL_NO_CONTEXT || !current()) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    batch_flush();
+    tiling_end();
+    __sync_lock_test_and_set(&g_trim, 0);
+    gone_settle();
+    pictures = g_bitmap_bytes + g_kept_bytes;
+    for (i = 0; i < BITMAPS; i++)
+        if (g_bitmaps[i].tex) p_glDeleteTextures(1, &g_bitmaps[i].tex);
+    memset(g_bitmaps, 0, sizeof(g_bitmaps));
+    g_bitmap_bytes = 0;
+    for (i = 0; i < KEPT; i++)
+        if (g_kept[i].key) kept_drop(&g_kept[i]);
+    for (i = 0; i < 2; i++) blur_forget(&g_blur[i]);
+    if (g_atlas) {
+        p_glDeleteTextures(1, &g_atlas);
+        g_atlas = 0;
+        atlas_empty();
+        masks_empty();
+        pictures += ATLAS * ATLAS_ROWS;
+    }
+    if (c && c->g && !c->g->depth && !c->g->lost && c->g->pic.fbo) {
+        screen = (size_t)c->w * (size_t)c->h * 4;
+        for (i = 0; i < MAX_LAYERS; i++) {
+            if (!c->g->layers[i].t.fbo) continue;
+            target_free(&c->g->layers[i].t);
+            layers++;
+        }
+        target_free(&c->g->pic);
+        g_tile_fbo = 0;
+        p_glDeleteRenderbuffers(1, &g_stencil);
+        g_stencil = 0;
+        own = screen * (size_t)(layers + 1) + screen / (g_stencil_packed ? 1 : 4) + px_forget(c);
+    }
+    free(g_rows);
+    g_rows = NULL;
+    g_rows_cap = 0;
+    st_forget();
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p_glFinish();
+    st_forget();
+    pthread_mutex_unlock(&g_lock);
+    player_log("gpu: out of sight: %.1f MB of pictures given back, and %.1f of the window's own and of %d layers', in %d ms", (double)pictures / 1048576, (double)own / 1048576, layers,
+               (int)((now_us() - t0) / 1000));
+}
+
+bool player_gpu_give(void) { return megler_between_frames(hidden_give, NULL); }
 
 #define MASK_SIDE 720
 #define MASK_AREA (192 * 1024)
@@ -3784,9 +4049,10 @@ static void webview_draw(gcan *c, const gwebview *wv, float l, float t, float r,
         void *fence = mg_java_webview_fence(wv->id);
         if (fence) {
             if (p_eglClientWaitSyncKHR) {
+                static unsigned late;
                 EGLint r = p_eglClientWaitSyncKHR(g_dpy, fence, 0, 100000000ull);
-                if (r != 0x30F6 /* EGL_CONDITION_SATISFIED_KHR */ && r != 0x30F5 /* EGL_ALREADY_SIGNALED_KHR */)
-                    player_log("gpu: the WebView's picture fence was not signaled in 100 ms (0x%x): drawn as it is", (unsigned)r);
+                if (r != 0x30F6 /* EGL_CONDITION_SATISFIED_KHR */ && (++late <= 3 || late % 100 == 0))
+                    player_log("gpu: the WebView's picture fence was not signaled in 100 ms (0x%x): drawn as it is, for the %uth time", (unsigned)r, late);
             }
             if (p_eglDestroySyncKHR) p_eglDestroySyncKHR(g_dpy, fence);
         }
@@ -4058,6 +4324,8 @@ static bool soft_wanted(void)
     return stat(own, &st) == 0;
 }
 
+static bool g_covers;                        /* the child window's next frame is the first over the app's window */
+
 /* The window's picture shown: the canvas moved to the GPU at its first present (unless gfx-soft), then drawn into the child window. */
 static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int width, int height)
 {
@@ -4074,13 +4342,14 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
             if (g_ctx != EGL_NO_CONTEXT && current()) gone_settle();
             if ((g_ctx != EGL_NO_CONTEXT ? window_fit(c->w, c->h) : window_make(c->w, c->h)) && current() && to_gpu(c)) {
                 g_window = c;
+                g_covers = true;
             } else {
                 player_log("gpu: the window stays drawn by base");
                 g_failed = true;
             }
         }
     }
-    if (c->g && g_window == c && current()) {
+    if (c->g && g_window == c && current() && (c->g->pic.fbo || picture_again(c))) {
         float pos[8] = { -1, 1, 1, 1, -1, -1, 1, -1 }, uv[8] = { 0, 0, 1, 0, 0, 1, 1, 1 }, col[4] = { 1, 1, 1, 1 };
         long long t0 = now_us(), t1;
         int part[4] = { x, y, x + width, y + height }, holes, i;
@@ -4141,6 +4410,10 @@ static bool MEGLER_CB w_present(void *user, void *canvas, int x, int y, int widt
         g_said.swap_ms += (double)(now_us() - t1) / 1000.0;
         g_said.show_ms += (double)(now_us() - t0) / 1000.0;
         g_said.frames++;
+        if (ok && g_covers) {
+            g_covers = false;
+            player_window_covered();
+        }
         videos_after(holes);
         gone_settle();
         said_maybe();

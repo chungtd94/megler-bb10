@@ -197,6 +197,7 @@ static bool g_buffer_new = true;                 /* ... is another than the post
 static int g_dirty[4];                           /* left, top, right, bottom of what changed since the last post; empty when right <= left */
 static pthread_cond_t g_post_cond = PTHREAD_COND_INITIALIZER;
 static bool g_poster;
+static bool g_dropped;                           /* the player's picture went as the GPU's window came over this one (player_window_covered) */
 
 static void *poster_main(void *arg)
 {
@@ -267,6 +268,7 @@ void player_window_turned(void)
     pthread_mutex_lock(&g_post_lock);
     pthread_mutex_lock(&g_last_lock);
     if (size[0] != g_shadow_w || size[1] != g_shadow_h) {
+        g_dropped = false;
         screen_destroy_window_buffers(g_player.win);
         if (!player_window_shape(g_player.win, size) || screen_create_window_buffers(g_player.win, 1) != 0)
             player_log("window: no buffer of %dx%d for the window turned (errno %d)", size[0], size[1], errno);
@@ -299,6 +301,13 @@ static void post_pixels(const void *pixels, int width, int height, int stride, i
         if (!g_shadow) {
             pthread_mutex_unlock(&g_last_lock);
             return;
+        }
+        /* (Of one that was let go of nothing is left: all of what is shown now goes in, not the part that changed.) */
+        if (g_dropped) {
+            x0 = y0 = 0;
+            pw = width;
+            ph = height;
+            g_dropped = false;
         }
     }
     /* (A picture on its way as the window was turned may be of the size before: what of it is in the new one.) */
@@ -338,6 +347,24 @@ static void post_pixels(const void *pixels, int width, int height, int stride, i
 }
 
 static void splash_over(void);
+
+/*
+ * The GPU's window is over this one from now on (gpu.c): the player's picture of what this one shows, which had the app's icon while it started, goes -- one of the screen's size, 8.3 MB on a
+ * Passport, that nobody saw from the app's first frame on. It is made again where this window is to show something after all (post_pixels).
+ */
+void player_window_covered(void)
+{
+    splash_over();
+    pthread_mutex_lock(&g_last_lock);
+    if (g_shadow) {
+        free(g_shadow);
+        g_shadow = NULL;
+        g_last = NULL;
+        g_dirty[0] = g_dirty[1] = g_dirty[2] = g_dirty[3] = 0;
+        g_dropped = true;
+    }
+    pthread_mutex_unlock(&g_last_lock);
+}
 
 static void MEGLER_CB w_present_pixels(void *user, const void *pixels, int width, int height, int stride)
 {

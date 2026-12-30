@@ -5,6 +5,8 @@ Page {
     id: page
     property string pkg
     property string appLabel
+    // (Nothing is written until the page has its app and shows what is set, which is when AppPage.qml says so: SettingsPage.qml.)
+    property bool ready: false
 
     function key(name) { return "app." + pkg + "." + name; }
     function pick(name, value) { megler.setSetting(key(name), value == "megler" ? "" : value); }
@@ -25,7 +27,8 @@ Page {
             CheckBox {
                 property string name
                 property string pkg
-                onCheckedChanged: megler.setFolder(pkg, name, checked)
+                property bool ready: false
+                onCheckedChanged: if (ready) megler.setFolder(pkg, name, checked)
             }
         },
         ComponentDefinition {
@@ -34,13 +37,14 @@ Page {
                 id: dd
                 property string group
                 property string cur
+                property bool ready: false
                 options: [
                     Option { text: megler.t("bb10.permission.default"); value: "default"; selected: dd.cur == "" || dd.cur == "granted-asked" },
                     Option { text: megler.t("permissions.allow"); value: "granted"; selected: dd.cur == "granted" },
                     Option { text: megler.t("bb10.permission.everyTime"); value: "ask"; selected: dd.cur == "ask" },
                     Option { text: megler.t("permissions.deny"); description: megler.t("permissions.deny.detail"); value: "denied-fixed"; selected: dd.cur == "denied-fixed" || dd.cur == "denied" }
                 ]
-                onSelectedValueChanged: if (selectedValue && group) megler.setPermission(page.pkg, group, selectedValue == "default" ? "" : selectedValue)
+                onSelectedValueChanged: if (ready && selectedValue) megler.setPermission(page.pkg, group, selectedValue == "default" ? "" : selectedValue)
             }
         },
         ComponentDefinition {
@@ -78,7 +82,7 @@ Page {
                     Option { text: "Português (Brasil)"; value: "pt-BR"; selected: locale.cur == value },
                     Option { text: "中文 (简体)"; value: "zh-CN"; selected: locale.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("locale", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("locale", selectedValue)
             }
 
             Header { title: megler.t("settings.theme") }
@@ -91,7 +95,7 @@ Page {
                     Option { text: megler.t("settings.theme.light"); value: "0"; selected: theme.cur == "0" },
                     Option { text: megler.t("settings.theme.dark"); value: "1"; selected: theme.cur == "1" }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("night", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("night", selectedValue)
             }
 
             Header { title: megler.t("bb10.density") }
@@ -108,7 +112,7 @@ Page {
                     Option { text: "400 dpi"; value: "400"; selected: density.cur == value },
                     Option { text: "480 dpi"; value: "480"; selected: density.cur == value }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("density", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("density", selectedValue)
             }
             Header { title: megler.t("settings.services") }
             DropDown {
@@ -120,7 +124,7 @@ Page {
                     Option { text: megler.t("settings.services.google"); value: "google"; selected: services.cur == "google" },
                     Option { text: "microG"; value: "microg"; selected: services.cur == "microg" }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("googleServices", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("googleServices", selectedValue)
             }
 
             Header { title: megler.t("settings.folders") }
@@ -135,6 +139,7 @@ Page {
                         c.name = list[i].name;
                         c.text = list[i].name;
                         c.checked = list[i].on;
+                        c.ready = true;
                         add(c);
                     }
                 }
@@ -152,7 +157,7 @@ Page {
                     Option { text: "1600"; description: megler.t("settings.render.1600"); value: "1600"; selected: render.cur == "1600" },
                     Option { text: megler.t("settings.render.native"); description: megler.t("settings.render.native.detail"); value: "0"; selected: render.cur == "0" }
                 ]
-                onSelectedValueChanged: if (selectedValue) page.pick("renderCap", selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue) page.pick("renderCap", selectedValue)
             }
 
             Header { title: megler.t("settings.background") }
@@ -165,7 +170,7 @@ Page {
                     Option { text: megler.t("settings.background.runs"); description: megler.t("bb10.background.runs.detail"); value: "run"; selected: background.cur == "run" },
                     Option { text: megler.t("settings.background.rests"); description: megler.t("bb10.background.rests.detail"); value: "rest"; selected: background.cur == "rest" }
                 ]
-                onSelectedValueChanged: if (selectedValue && page.pkg && (selectedValue == "megler" ? "" : selectedValue) != background.cur) {
+                onSelectedValueChanged: if (page.ready && selectedValue && page.pkg && (selectedValue == "megler" ? "" : selectedValue) != background.cur) {
                     background.cur = selectedValue == "megler" ? "" : selectedValue;
                     megler.setBackground(page.pkg, background.cur);
                 }
@@ -182,7 +187,7 @@ Page {
                     Option { text: megler.t("bb10.phone.no"); description: megler.t("bb10.phone.no.detail"); value: "no"; selected: phone.cur != "on" },
                     Option { text: megler.t("bb10.phone.yes"); description: megler.t("bb10.phone.yes.detail"); value: "on"; selected: phone.cur == "on" }
                 ]
-                onSelectedValueChanged: if (selectedValue && page.pkg && (selectedValue == "on") != (phone.cur == "on")) {
+                onSelectedValueChanged: if (page.ready && selectedValue && page.pkg && (selectedValue == "on") != (phone.cur == "on")) {
                     phone.cur = selectedValue == "on" ? "on" : "";
                     megler.setPhone(page.pkg, phone.cur == "on");
                 }
@@ -199,7 +204,7 @@ Page {
                     Option { text: megler.t("settings.links.all"); description: megler.t("settings.links.all.detail"); value: "all"; selected: links.cur == "all" },
                     Option { text: megler.t("settings.links.off"); description: megler.t("settings.links.off.detail"); value: "off"; selected: links.cur == "off" }
                 ]
-                onSelectedValueChanged: if (selectedValue && page.pkg) megler.setDefault("links." + page.pkg, selectedValue == "verified" ? "" : selectedValue)
+                onSelectedValueChanged: if (page.ready && selectedValue && page.pkg) megler.setDefault("links." + page.pkg, selectedValue == "verified" ? "" : selectedValue)
             }
             Container {
                 id: linksBox
@@ -238,6 +243,7 @@ Page {
                         d.group = list[i].group;
                         d.title = list[i].title;
                         d.cur = list[i].state;
+                        d.ready = true;
                         add(d);
                     }
                     if (list.length == 0) {

@@ -9,6 +9,7 @@
  *            earlier is taken away first. A call that comes in, or an alarm, is BB10's alert instead: a dialog over
  *            whatever is on the screen, with the notification's buttons (four at most), until it is answered.
  *   hide     The item taken out of the Hub, or the dialog closed.
+ *            (Megler's own, for an APK that waits to be installed -- installs.c -- opens Megler's library on it.)
  *   pressed  The item opens the app by its invoke target megler.<package>.open, which every BAR of Megler's has, with
  *            MEGLER_NOTIFICATION_PREFIX and the key as its data. An app that runs comes to the front and opens the page
  *            (megler_notification_answer); one that does not is started, and opens it as megler_start_activity's.
@@ -37,7 +38,7 @@ typedef struct notice {
     struct notice *next;
     bool hide;
     char key[24];
-    char *title, *text;
+    char *title, *text, *apk;
     int how, count;
     struct { int number, kind; char title[80]; } buttons[NOTIFICATION_MAX_PROMPT_CHOICES];
 } notice;
@@ -97,6 +98,20 @@ static void MEGLER_CB n_hide(void *user, const char *key)
     snprintf(n->key, sizeof(n->key), "%s", key);
     put(n);
 }
+
+/* An APK that waits for Megler's library (installs.c): pressed, the library is opened on it. */
+void player_notice_install(const char *key, const char *title, const char *text, const char *apk)
+{
+    notice *n = (notice *)calloc(1, sizeof(*n));
+    if (!n) return;
+    snprintf(n->key, sizeof(n->key), "%s", key);
+    n->title = strdup(title);
+    n->text = strdup(text);
+    n->apk = strdup(apk);
+    put(n);
+}
+
+void player_notice_gone(const char *key) { n_hide(NULL, key); }
 
 megler_notification_host player_notices_host(const char *package)
 {
@@ -173,11 +188,19 @@ static void show_now(const notice *n)
             const char *s = silence();
             if (s) notification_message_set_sound_url(m, s);
         }
-        snprintf(data, sizeof(data), "%s%s", MEGLER_NOTIFICATION_PREFIX, n->key);
-        notification_message_set_invocation_target(m, g_target);
         notification_message_set_invocation_action(m, "bb.action.OPEN");
-        notification_message_set_invocation_type(m, "application/x-megler");
-        notification_message_set_invocation_payload(m, data, (int)strlen(data));
+        if (n->apk) {
+            char uri[1000];
+            snprintf(uri, sizeof(uri), "file://%s", n->apk);
+            notification_message_set_invocation_target(m, "megler.library.apk");
+            notification_message_set_invocation_type(m, "application/vnd.android.package-archive");
+            notification_message_set_invocation_payload_uri(m, uri);
+        } else {
+            snprintf(data, sizeof(data), "%s%s", MEGLER_NOTIFICATION_PREFIX, n->key);
+            notification_message_set_invocation_target(m, g_target);
+            notification_message_set_invocation_type(m, "application/x-megler");
+            notification_message_set_invocation_payload(m, data, (int)strlen(data));
+        }
         r = notification_notify(m);
     }
     player_log("notifications: %s %s%s (%s)", alert ? "an alert" : "one", id, (n->how & MEGLER_NOTIFICATION_QUIET) ? ", quiet" : (n->how & MEGLER_NOTIFICATION_SILENT) ? ", silent" : "",
@@ -206,6 +229,7 @@ void player_notices_apply(void)
         }
         free(n->title);
         free(n->text);
+        free(n->apk);
         free(n);
     }
 }

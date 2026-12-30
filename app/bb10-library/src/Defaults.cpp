@@ -148,6 +148,7 @@ QString Library::defaultOf(const QString &key) const { return readDefaults().val
 void Library::setDefault(const QString &key, const QString &value)
 {
     QMap<QString, QString> values = readDefaults();
+    if (values.value(key) == value) return;
     if (value.isEmpty())
         values.remove(key);
     else

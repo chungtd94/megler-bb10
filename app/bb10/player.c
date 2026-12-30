@@ -200,13 +200,19 @@ void player_log(const char *fmt, ...)
     log_put(head, line, false);
 }
 
-/* (The core writes its lines to standard error itself: here to the log file, with the time since the start.) */
+/*
+ * (The core writes its lines to standard error itself: here to the log file, with the time since the start.) An error's line
+ * is a fault's report, after which there may be no more -- but not an error that the app says itself, by Log.e ("E/<tag>: "):
+ * Facebook, YouTube and Threads say hundreds, on their main threads, and each stood there until the flash had taken the file: 5
+ * and 3 seconds in Facebook, 8.5 in Threads (a BlackBerry Passport's log, 2026-12-28). If one of them ends the app, a line of
+ * the core's follows.
+ */
 static void MEGLER_CB core_log(int level, const char *line, void *user)
 {
     char head[24];
     (void)user;
     snprintf(head, sizeof(head), "%6ld ", since_start());
-    log_put(head, line, level >= MEGLER_LOG_ERROR);
+    log_put(head, line, level >= MEGLER_LOG_ERROR && strncmp(line, "E/", 2) != 0);
 }
 
 /*
@@ -451,8 +457,8 @@ static char *apk_report_kept(const char *apk)
 static int g_touches_said;
 
 /*
- * Whether a touch is of the phone's keys, not of its screen: the Passport's keyboard feels fingers, and tells of them by the same events with a place on it (its device is a keyboard).
- * They would be taps on the app as its user types. (Written by the NDK's word; no Passport was at hand.)
+ * Whether a touch at the app's window is of the phone's keys, not of its screen: such a one would be a tap on the app as its user types. (Written by the NDK's word, by which a keyboard's touches might come
+ * so; those of a Passport's keys are asked for apart and have no window: keys.c.)
  */
 static bool of_keys(screen_event_t ev)
 {
@@ -474,7 +480,7 @@ static bool of_keys(screen_event_t ev)
 static void touch_event(screen_event_t ev, int type)
 {
     int id = 0, pos[2] = { 0, 0 }, at[2] = { 0, 0 }, phase;
-    if (of_keys(ev)) return;
+    if (player_keys_touch(ev, type) || of_keys(ev)) return;
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_TOUCH_ID, &id);
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
     screen_get_event_property_iv(ev, SCREEN_PROPERTY_POSITION, at);
@@ -484,6 +490,7 @@ static void touch_event(screen_event_t ev, int type)
         player_log("touch: at %d,%d of the window, %d,%d of its source (the surface %dx%d, the screen %dx%d)", at[0], at[1], pos[0], pos[1],
                    g_player.surface_w, g_player.surface_h, g_player.screen_w, g_player.screen_h);
     }
+    player_keys_screen(phase, id);
     megler_touch(phase, id, (float)pos[0], (float)pos[1]);
 }
 
@@ -512,7 +519,7 @@ static void heap_said(void)
 
 /*
  * Taps asked for in <data>/flags/tap ("x y" a line, in the surface's pixels), each down and up 80 ms apart; "type <text>" puts a text in the field that has the focus, as the phone's
- * keyboard does, and "key <code>" presses one of Android's keys.
+ * keyboard does, "key <code>" presses one of Android's keys, and "keys <x1> <y1> <x2> <y2> <ms>" draws a finger over the phone's keys (keys.c), in the screen's pixels.
  */
 static void flag_taps(void)
 {
@@ -535,6 +542,12 @@ static void flag_taps(void)
                     usleep(16000);
                     megler_touch(k == steps ? 2 : 1, 9, x1 + (x2 - x1) * k / steps, y1 + (y2 - y1) * k / steps);
                 }
+                usleep(300000);
+                continue;
+            }
+            if (sscanf(line, "keys %f %f %f %f %d", &x1, &y1, &x2, &y2, &ms) == 5) {
+                player_log("flag: a finger over the keys, %.0f,%.0f further in %d ms", x2 - x1, y2 - y1, ms);
+                player_keys_try(x1, y1, x2, y2, ms);
                 usleep(300000);
                 continue;
             }
@@ -632,9 +645,10 @@ static void report_string(const char *report, const char *key, char *out, size_t
  */
 static void log_to_shared(const char *package)
 {
+    static bool there;
     char path[1100], prev[1100], own[1100];
     FILE *f, *old;
-    if (!package[0]) return;
+    if (!package[0] || there) return;
     mkdirs("/accounts/1000/shared/misc/megler/logs");
     snprintf(path, sizeof(path), "/accounts/1000/shared/misc/megler/logs/%s.log", package);
     snprintf(prev, sizeof(prev), "/accounts/1000/shared/misc/megler/logs/%s.prev.log", package);
@@ -654,7 +668,35 @@ static void log_to_shared(const char *package)
     if (g_log_file) fclose(g_log_file);
     g_log_file = f;
     pthread_mutex_unlock(&g_log_file_lock);
+    there = true;
     player_log("log: %s", path);
+}
+
+/*
+ * And from the first line on where the APK is one of the library's, apks/<package>.apk: an app that ends before its report is read has left no log at all so far. A user's Passport had Discord "crash" as it
+ * was opened, and in the logs they sent there was none of it, only that the library, the Play Store and a compile were ended in the same seconds: the machine's memory at the start is in the first line now.
+ */
+static void log_from_start(const char *apk)
+{
+    static const char apks[] = "/accounts/1000/shared/misc/megler/apks/";
+    struct stat proc, app;
+    char package[256], version[40] = "";
+    FILE *f;
+    size_t n;
+    if (strncmp(apk, apks, sizeof(apks) - 1) != 0) return;
+    snprintf(package, sizeof(package), "%s", apk + sizeof(apks) - 1);
+    n = strlen(package);
+    if (n < 5 || strcmp(package + n - 4, ".apk") || strchr(package, '/')) return;
+    package[n - 4] = 0;
+    log_to_shared(package);
+    /* (Megler's number as its library tells it: Library.cpp.) */
+    if ((f = fopen("/accounts/1000/shared/misc/megler/library/version", "r")) != NULL) {
+        if (!fgets(version, sizeof(version), f)) version[0] = 0;
+        fclose(f);
+    }
+    player_log("Megler %s, %s: %d MB of the phone's memory free at the start, the APK %d MB", version[0] ? version : "?", package, stat("/proc", &proc) == 0 ? (int)(proc.st_size >> 20) : -1,
+               stat(apk, &app) == 0 ? (int)(app.st_size >> 20) : -1);
+    log_write();
 }
 
 /* --------------------------------------------------------------------------------------------------------------- run */
@@ -908,47 +950,9 @@ void player_wake(void)
     sem_post(&g_wake_asked);
 }
 
-/*
- * The app in front of its user holds a lock on aot/in-front.lock, which has its name: the library's compile of the other apps gives way to it (compile_main below,
- * Compile.cpp of the library). Of the lowest priority as that is, it has the flash and some hundreds of MB of the memory to itself for a minute and more an app: right
- * after an update of Megler, with 24 apps to be looked through, TikTok Lite's first video came after 77 s, and after 15 with nothing compiled beside it (the Leap, 2026-12-27).
- */
-#define AOT_FOLDER "/accounts/1000/shared/misc/megler/aot"
-#define IN_FRONT_LOCK AOT_FOLDER "/in-front.lock"
+/* The app in front of its user says so, for the compiles that give way to it (aot.c). */
 static char g_front_name[256];
-
-static void in_front(bool now)
-{
-    static int fd = -1;
-    static bool held;
-    struct flock l;
-    if (held == now || (now && !g_front_name[0])) return;
-    if (fd < 0) fd = open(IN_FRONT_LOCK, O_RDWR | O_CREAT, 0664);
-    if (fd < 0) return;
-    memset(&l, 0, sizeof(l));
-    l.l_type = now ? F_RDLCK : F_UNLCK;
-    l.l_whence = SEEK_SET;
-    if (fcntl(fd, F_SETLK, &l) != 0) return;
-    held = now;
-    if (now && pwrite(fd, g_front_name, strlen(g_front_name), 0) > 0) ftruncate(fd, (off_t)strlen(g_front_name));
-}
-
-/* Whether an app is in front, other than `beside` (NULL: any). */
-static bool other_in_front(const char *beside)
-{
-    static int fd = -1;
-    char name[256];
-    struct flock l;
-    int n;
-    if (fd < 0 && (fd = open(IN_FRONT_LOCK, O_RDWR)) < 0) return false;
-    memset(&l, 0, sizeof(l));
-    l.l_type = F_WRLCK;
-    l.l_whence = SEEK_SET;
-    if (fcntl(fd, F_GETLK, &l) != 0 || l.l_type == F_UNLCK) return false;
-    n = (int)pread(fd, name, sizeof(name) - 1, 0);
-    name[n > 0 ? n : 0] = 0;
-    return !beside || strcmp(name, beside) != 0;
-}
+static void in_front(bool now) { player_in_front(g_front_name, now); }
 
 static void win_shown(void)
 {
@@ -966,6 +970,7 @@ static void win_shown(void)
     in_front(focused != 0);
     megler_set_paused(paused != 0);
     megler_set_focused(focused != 0);
+    player_hidden(paused != 0);
 }
 
 /*
@@ -995,52 +1000,13 @@ static int display_size(screen_context_t ctx, int *w, int *h)
 static int density_of(int across) { return across >= 1000 ? 480 : across >= 650 ? 320 : 240; }
 
 /*
- * The apps' code compiled ahead of time (ART) is in Megler's shared folder, aot/<package>: an app's own data folder is its sandbox's
- * alone, and it is the library that has the code compiled as it installs the app (--compile below). Whoever uses it holds a lock on
- * it: an app that runs one it shares with others of its kind, a compile the whole. A compile gives way to an app that comes in front
- * of its user (in_front), its own as well, within some three tenths of a second: the app waits for that, two seconds at the most, and
- * where it does not come runs without its code: false. (It did so at once, and right after an update of Megler, when each app's code is
- * looked at, two or three seconds an app, TikTok Lite's first video came after 35 s in place of 11.)
- */
-static int g_code_lock = -1;
-
-static bool code_folder(const char *package, bool compile, char *out, size_t cap)
-{
-    char p[1100];
-    struct flock l;
-    int turns;
-    if (!package[0]) return false;
-    snprintf(out, cap, "%s/%s", AOT_FOLDER, package);
-    snprintf(p, sizeof(p), "%s/lock", out);
-    g_code_lock = open(p, O_RDWR);
-    if (g_code_lock < 0) {
-        mkdirs(out);
-        g_code_lock = open(p, O_RDWR | O_CREAT, 0664);
-    }
-    if (g_code_lock < 0) return false;
-    memset(&l, 0, sizeof(l));
-    l.l_type = compile ? F_WRLCK : F_RDLCK;
-    l.l_whence = SEEK_SET;
-    for (turns = 0;; turns++) {
-        if (fcntl(g_code_lock, F_SETLK, &l) == 0) {
-            if (turns) player_log("code: the library was at it: its compile gave way after %d ms", turns * 20);
-            return true;
-        }
-        if (compile || g_background || turns >= 100) break;
-        usleep(20000);
-    }
-    close(g_code_lock);
-    g_code_lock = -1;
-    return false;
-}
-
-/*
  * megler-player <apk> [--splits <dir>] --root <root> --data <a folder of its own> --compile: the app's code compiled and nothing
  * more of it run (megler_compile_ahead_only), as Android's installd has dex2oat do when it installs an app: no window, no events.
  * What it says goes to stdout: "step: compile <package> <percent>" as it goes, "compiled: <how it went>" at the end. The exit: 0 compiled
- * (now or already), 1 failed, 3 the app runs, 4 there is nothing to compile, 5 ended from outside, 6 another app is in front of its user, to which it gives way
- * (in_front above; with --beside <package> not to that one: an app store waits for the app it installed). With --more others are to be compiled after it: its code is not looked
- * into the phone's memory for a start of the app (2 to 5 s of the flash, and 70 MB that the next compile has a use for).
+ * (now or already), 1 failed, 3 it is being compiled already, or runs (--in-place), 4 there is nothing to compile, 5 ended from outside, 6 an app is in front of its user, to
+ * which it gives way (aot.c; with --beside <package> not to that one: an app store waits for the app it installed) and which the phone has not the memory for beside it. With --more others are
+ * to be compiled after it: its code is not looked into the phone's memory for a start of the app (2 to 5 s of the flash, and 70 MB that the next compile has a use for). --in-place: in the
+ * folder the app's code is in. --second: another compile is under way, which began before.
  */
 static volatile int g_compile_result = -1;
 static char g_compile_said[600];
@@ -1065,16 +1031,17 @@ static void MEGLER_CB compile_ended(void *user, int status, const char *reason)
     g_compile_ended = 1;
 }
 
-static int compile_main(megler_run_config *run, const char *package, const char *beside, bool more)
+static int compile_main(megler_run_config *run, const char *package, const char *beside, bool more, bool in_place, bool second)
 {
     static char code[1100];
     struct sched_param p;
     struct flock all;
-    int policy, said = -1, fd;
+    char name[256];
+    int policy, said = -1, fd, seconds;
     bool away;
-    if (other_in_front(beside)) return 6;
-    if (!code_folder(package, true, code, sizeof(code))) {
-        printf("compiled: %s runs, or its code is being compiled already\n", package);
+    if (player_other_in_front(beside, name, sizeof(name))) return 6;
+    if (!player_code_next(package, in_place, code, sizeof(code))) {
+        printf("compiled: %s %s\n", package, in_place ? "runs, or its code is being compiled already" : "is being compiled already");
         return 3;
     }
     run->code_dir = code;
@@ -1101,22 +1068,16 @@ static int compile_main(megler_run_config *run, const char *package, const char 
     while (g_compile_result < 0) {
         const int now = megler_compile_progress();
         if (now >= 0 && now / 10 != said) printf("step: compile %s %d\n", package, said = now / 10);
-        away = other_in_front(beside);
+        away = player_other_in_front(beside, name, sizeof(name));
+        /* (Once the compiler itself is at work: before that it has what other processes wait for -- the system's libraries' records --, and at the very end it is as good as done.) */
+        if (away && !g_compile_left && g_compile_result < 0 && now >= 1 && (now >= 97 || player_compile_rests(package, beside, in_place, second ? 500 : 300, &g_compile_left))) away = false;
         if (g_compile_ended && g_compile_result < 0) {
             printf("compiled: %s ended before it was\n", package);
             log_write();
             return 5;
         }
         if (g_compile_left || away) {
-            /*
-             * (Said to the next compile, which would count this one with those that ended their process: four of these, and an app was compiled no more. Google
-             * Play Store was not on the Leap after an afternoon of apps closed all at once, its compile with them.)
-             */
-            char mark[600];
-            int fd;
-            snprintf(mark, sizeof(mark), "%s/%s.suspended", AOT_FOLDER, package);
-            fd = open(mark, O_WRONLY | O_CREAT, 0666);
-            if (fd >= 0) close(fd);
+            player_compile_suspended(package, true);
             megler_compile_left();
             log_write();
             return away ? 6 : 5;
@@ -1124,6 +1085,9 @@ static int compile_main(megler_run_config *run, const char *package, const char 
         usleep(200000);
     }
     printf("compiled: %s\n", g_compile_said);
+    if ((fd = player_compile_rested(&seconds)) != 0) printf("compiled: it stood still %d times, %d s in all, for apps in front of their user\n", fd, seconds);
+    if (!in_place && (g_compile_result == MEGLER_COMPILED || g_compile_result == MEGLER_COMPILED_ALREADY) && !player_code_made(package))
+        printf("compiled: %s runs: it has its new code from its next start on\n", package);
     log_write();
     return g_compile_result == MEGLER_COMPILED || g_compile_result == MEGLER_COMPILED_ALREADY ? 0 : g_compile_result == MEGLER_COMPILE_NONE ? 4 : 1;
 }
@@ -1187,7 +1151,7 @@ int main(int argc, char **argv)
     int density = 0, i, quit = 0;             /* (0: by the screen, density_of) */
     char *report, package[256], label[256], held[32];
     static char code[1100];
-    bool java, compile = false, more = false;
+    bool java, compile = false, more = false, in_place = false, second = false;
 
     if (argc > 1 && !strcmp(argv[1], "--tool")) return player_tool(argc - 1, argv + 1);
     g_main_loop = pthread_self();
@@ -1213,6 +1177,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--splits") && i + 1 < argc) splits = argv[++i];
         else if (!strcmp(argv[i], "--compile")) compile = true;
         else if (!strcmp(argv[i], "--beside") && i + 1 < argc) beside = argv[++i];
+        else if (!strcmp(argv[i], "--in-place")) in_place = true;
+        else if (!strcmp(argv[i], "--second")) second = true;
         else if (!strcmp(argv[i], "--more")) more = true;
         else if (!apk) apk = argv[i];
     }
@@ -1260,10 +1226,11 @@ int main(int argc, char **argv)
             }
         }
         player_services(package[0] ? package : NULL, &run.gms_apk_path, &run.gms_splits_dir, &run.gsf_apk_path);
-        i = compile_main(&run, package, beside, more);
+        i = compile_main(&run, package, beside, more, in_place, second);
         fflush(NULL);
         _exit(i);
     }
+    log_from_start(apk);
     phone_first(true);
     if (bps_initialize() != BPS_SUCCESS) player_log("bps_initialize failed");
     if (screen_create_context(&g_player.ctx, SCREEN_APPLICATION_CONTEXT) != 0) {
@@ -1376,7 +1343,7 @@ int main(int argc, char **argv)
         run.android_root = root;
         /* (An app of BB10's own shared folder alone: a run over SSH with a data folder of its own keeps its code there too.) */
         run.ld_records_dir = AOT_FOLDER "/ld-cache";
-        if (code_folder(package, false, code, sizeof(code))) run.code_dir = code;
+        if (player_code_folder(package, g_background, code, sizeof(code))) run.code_dir = code;
         else player_log("code: being compiled by the library now: the app runs without it this time");
         player_gfx_fonts(root);
         /* (The window drawn on the GPU unless the flag gfx-soft says otherwise: gpu.c; every other canvas by gfx.c.) */
@@ -1424,7 +1391,10 @@ int main(int argc, char **argv)
         player_log("megler_run: %s", megler_last_error());
         return 1;
     }
-    if (!g_background) megler_set_focused(true);
+    if (!g_background) {
+        megler_set_focused(true);
+        player_keys_begin();
+    }
 
     flags_begin();
     phone_first(true);
@@ -1434,6 +1404,7 @@ int main(int argc, char **argv)
         int got;
         player_devices_apply();
         player_keyboard_apply();
+        player_installs_apply();
         if (g_away) {
             g_away = false;
             put_away();
@@ -1478,6 +1449,7 @@ int main(int argc, char **argv)
         if (player_nowplaying_event(ev)) continue;
         if (player_keyboard_event(ev)) continue;
         if (player_permissions_event(ev)) continue;
+        if (player_installs_event(ev)) continue;
         if (player_cards_event(ev)) continue;
         if (player_notices_event(ev)) continue;
         if (player_volume_event(ev)) continue;
@@ -1490,8 +1462,10 @@ int main(int argc, char **argv)
                 touch_event(sev, type);
             else if (type == SCREEN_EVENT_KEYBOARD)
                 player_keyboard_screen(sev);
-            else
+            else {
+                if (type == SCREEN_EVENT_INPUT_CONTROL) player_keys_gone();
                 player_input_screen(sev, type);
+            }
         } else if (bps_event_get_domain(ev) == navigator_get_domain()) {
             int code = (int)bps_event_get_code(ev);
             if (code == NAVIGATOR_INVOKE_TARGET) {
@@ -1506,6 +1480,7 @@ int main(int argc, char **argv)
                 quit = 1;
             } else if (code == NAVIGATOR_EXIT) {
                 player_log("navigator: exit");
+                player_installs_leave();
                 player_log_flush();                     /* (the navigator waits a moment, and no longer) */
                 megler_stop();
                 quit = 1;
@@ -1531,6 +1506,7 @@ int main(int argc, char **argv)
                 /* (The app itself is told by the core, which looks at the same twice a second: mg_mem_room.) */
                 player_log("navigator: the phone is short of memory (%d)", navigator_event_get_severity(ev));
                 player_gpu_trim();
+                player_hidden_short();
             } else if (code == NAVIGATOR_APP_STATE) {
                 /* The scheduler's partitions: an app without run_when_backgrounded is stopped behind others (a frozen
                  * process, as Windows' suspended app): what it holds is let go first, and taken back as it runs again. */

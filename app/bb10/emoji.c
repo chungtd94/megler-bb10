@@ -13,8 +13,15 @@
 
 bool (*pictures_decode)(const void *png, size_t size, void *pixels, int w, int h, int stride);
 
+/*
+ * A glyph's picture: its PNG in the file (size 0: none) and its measures. Until it is first asked for (picture_of) `format` is its record's, and
+ * the place and the length are the whole record's: the measures stand before each PNG, so all of them read as the font was opened were
+ * 2,192 of the 2,292 pages of Android's, a whole file of 9 MB read a page at a time by whoever drew the first emoji -- half a second at best,
+ * and up to 4.7 s, with the app standing still, on a phone whose flash was busy (Instagram Lite on a BlackBerry Passport, 2026-12-28).
+ */
 typedef struct where {
-    uint32_t at, size;                           /* the PNG in the file; 0: none */
+    uint32_t at, size;
+    uint8_t format;                              /* of a record that has not been read: 17, 18 or 19; 0: read */
     uint8_t w, h, advance;
     int8_t left, top;
 } where;
@@ -85,25 +92,44 @@ FT_Face pictures_face(FT_Library ft, const uint8_t *f, size_t size)
     return NULL;
 }
 
-/* A glyph's record from the CBDT's data at `at` (of the file), `len` long, in the index's image format. */
-static void glyph_set(pictures *p, int glyph, int format, uint32_t at, uint32_t len, const uint8_t *big)
+/* What stands before the PNG in a record of an image format: the measures (17: five bytes, 18: eight; 19 has them in the index) and the PNG's length. */
+static uint32_t record_head(int format) { return format == 17 ? 9 : format == 18 ? 12 : 4; }
+
+static void measures(where *g, const uint8_t *big)
 {
-    where *g;
-    const uint8_t *d = p->font + at;
-    uint32_t head = format == 17 ? 9 : format == 18 ? 12 : 4, png;
-    if (glyph < 0 || glyph >= p->nglyphs || len <= head || at < p->cbdt || at - p->cbdt > p->cbdt_size || len > p->cbdt_size - (at - p->cbdt)) return;
-    g = &p->glyphs[glyph];
-    if (format == 17 || format == 18) big = d;
-    else if (format != 19 || !big) return;
-    png = u32(d + head - 4);
-    if (png > len - head) return;
-    g->at = at + head;
-    g->size = png;
     g->h = big[0];
     g->w = big[1];
     g->left = (int8_t)big[2];
     g->top = (int8_t)big[3];
     g->advance = big[4];
+}
+
+/* Where a glyph's record is: `at` (of the file), in the CBDT's data, `len` long, in the index's image format. Nothing of it is read. */
+static void glyph_set(pictures *p, int glyph, int format, uint32_t at, uint32_t len, const uint8_t *big)
+{
+    where *g;
+    if (glyph < 0 || glyph >= p->nglyphs || len <= record_head(format) || at < p->cbdt || at - p->cbdt > p->cbdt_size || len > p->cbdt_size - (at - p->cbdt)) return;
+    if (format != 17 && format != 18 && (format != 19 || !big)) return;
+    g = &p->glyphs[glyph];
+    g->at = at;
+    g->size = len;
+    g->format = (uint8_t)format;
+    if (format == 19) measures(g, big);
+}
+
+/* A glyph's picture, its record read where it has not been; NULL when it has none. */
+static const where *picture_of(pictures *p, FT_UInt glyph)
+{
+    where *g = glyph < (FT_UInt)p->nglyphs ? &p->glyphs[glyph] : NULL;
+    if (g && g->format) {
+        const uint8_t *d = p->font + g->at;
+        const uint32_t head = record_head(g->format), png = u32(d + head - 4);
+        if (g->format != 19) measures(g, d);
+        g->at += head;
+        g->size = png <= g->size - head ? png : 0;
+        g->format = 0;
+    }
+    return g && g->size ? g : NULL;
 }
 
 pictures *pictures_open(const uint8_t *f, size_t size, int *em)
@@ -172,14 +198,15 @@ pictures *pictures_open(const uint8_t *f, size_t size, int *em)
 float pictures_advance(pictures *p, FT_UInt glyph)
 {
     uint32_t i = (int)glyph < p->nhm ? glyph : (uint32_t)(p->nhm - 1);
+    const where *g;
     if (p->hmtx && p->nhm > 0 && 4 * (i + 1) <= p->hmtx_size) return (float)u16(p->font + p->hmtx + 4 * i);
-    return (int)glyph < p->nglyphs ? (float)p->glyphs[glyph].advance * (float)p->em / (float)p->ppem : 0;
+    return (g = picture_of(p, glyph)) != NULL ? (float)g->advance * (float)p->em / (float)p->ppem : 0;
 }
 
 bool pictures_box(pictures *p, FT_UInt glyph, float *left, float *top, float *w, float *h)
 {
-    const where *g = (int)glyph < p->nglyphs ? &p->glyphs[glyph] : NULL;
-    if (!g || !g->size || !g->w || !g->h) return false;
+    const where *g = picture_of(p, glyph);
+    if (!g || !g->w || !g->h) return false;
     *left = (float)g->left / (float)p->ppem;
     *top = (float)g->top / (float)p->ppem;
     *w = (float)g->w / (float)p->ppem;
@@ -205,8 +232,9 @@ static const uint32_t *whole(pictures *p, FT_UInt glyph, int *w, int *h)
 {
     static struct { pictures *p; FT_UInt glyph; uint32_t *px; } last[4];
     static int at;
-    const where *g = &p->glyphs[glyph];
+    const where *g = picture_of(p, glyph);
     int i;
+    if (!g) return NULL;
     *w = g->w;
     *h = g->h;
     for (i = 0; i < 4; i++)
@@ -253,7 +281,7 @@ const void *pictures_image(pictures *p, FT_UInt glyph, int w, int h, uint32_t *i
     static uint32_t versions;
     int i, slot = 0, sw, sh;
     const uint32_t *px;
-    if ((int)glyph >= p->nglyphs || !p->glyphs[glyph].size || w <= 0 || h <= 0 || w > 1024 || h > 1024) return NULL;
+    if (!picture_of(p, glyph) || w <= 0 || h <= 0 || w > 1024 || h > 1024) return NULL;
     g_turn++;
     for (i = 0; i < KEPT; i++) {
         if (g_kept[i].px && g_kept[i].p == p && g_kept[i].glyph == glyph && g_kept[i].w == w && g_kept[i].h == h) break;

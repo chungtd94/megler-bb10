@@ -1383,6 +1383,7 @@ int player_tool(int argc, char **argv)
     if (!strcmp(t, "type") && argc >= 3) return tool_type(argv[2]);
     if (!strcmp(t, "media") && argc >= 3) return tool_media(argv[2]);
     if (!strcmp(t, "encode") && argc >= 6) return player_omxenc_try(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argv[5]);
+    if (!strcmp(t, "decode") && argc >= 3) return player_codec_try(argv[2]);
     if (!strcmp(t, "drawbench")) return player_drawbench();
     if (!strcmp(t, "swipe") && argc >= 7) return tool_swipe(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]));
     fprintf(stderr, "megler-player --tool: report|icon|describe|apps|unpack|bar|root|root-check|install|player-put|uninstall|launch|clear-data|clear-cache|shot|tap|swipe|type|mouse|pad|key|media\n");

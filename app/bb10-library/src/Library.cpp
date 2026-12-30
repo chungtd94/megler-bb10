@@ -20,6 +20,8 @@
 #include <QTimer>
 
 #include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
 
 static const char *const SHARED = "/accounts/1000/shared/misc/megler";
 
@@ -52,7 +54,7 @@ static void installOutcome(const QString &name, const QString &what, const QStri
 
 static void removeFromApps(const QString &path)
 {
-    QProcess::execute("rm", QStringList() << "-rf" << path << path + ".name");
+    QProcess::execute("rm", QStringList() << "-rf" << path << path + ".name" << path + ".taken");
 }
 
 /* What an app handed over and nobody took in, two days after: Play Store's own update of 74 MB lay there for eight. */
@@ -60,6 +62,20 @@ static void forgottenRemoved()
 {
     foreach (const QFileInfo &f, QDir(shared("from-apps")).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot))
         if (!f.fileName().endsWith(".name") && f.lastModified().secsTo(QDateTime::currentDateTime()) > 2 * 86400) removeFromApps(f.filePath());
+}
+
+/* That Megler runs, for the apps that hand something over (the player's installs.c): a lock on a file, held from the start to the end. (One that is just being replaced may hold it still: asked again.) */
+static void sayRunning()
+{
+    static int held = -1;
+    struct flock l;
+    int fd;
+    if (held >= 0 || (fd = ::open(shared("library/running").toUtf8().constData(), O_RDWR | O_CREAT, 0664)) < 0) return;
+    memset(&l, 0, sizeof(l));
+    l.l_type = F_WRLCK;
+    l.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &l) == 0) held = fd;
+    else ::close(fd);
 }
 
 Library::Library(QObject *parent)
@@ -91,8 +107,18 @@ Library::Library(QObject *parent)
     connect(m_invoke, SIGNAL(invoked(const bb::system::InvokeRequest &)), this, SLOT(onInvokedWith(const bb::system::InvokeRequest &)));
     QDir().mkpath(shared("logs"));
     QDir().mkpath(shared("inbox"));
+    QDir().mkpath(shared("library"));
     forgottenRemoved();
     log(QString("library: Megler %1 started").arg(version()));
+    {
+        /* (For the first line of each app's log: a player knows no number of its own.) */
+        QFile told(shared("library/version"));
+        if (!told.open(QIODevice::ReadOnly) || told.readAll() != version().toUtf8()) {
+            told.close();
+            if (told.open(QIODevice::WriteOnly | QIODevice::Truncate)) told.write(version().toUtf8());
+        }
+        told.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther);
+    }
     loadStrings();
     reload();
     readForm();
@@ -104,6 +130,10 @@ Library::Library(QObject *parent)
         queue("bundled", "-");
         queue("inbox", "-");
     }
+    handedOver();
+    QTimer *handed = new QTimer(this);
+    connect(handed, SIGNAL(timeout()), this, SLOT(handedOver()));
+    handed->start(5000);
     readFlags();
     /* Megler's strings where the players read their words (permissions.c). */
     QDir().mkpath(shared("strings"));
@@ -304,7 +334,44 @@ void Library::addFile(const QString &path)
 {
     QString p = path;
     if (p.startsWith("file://")) p = p.mid(7);
+    if (p.startsWith(shared("from-apps/"))) {
+        QFile said(p + ".taken");
+        said.open(QIODevice::WriteOnly);
+    }
     queue("import", p);
+}
+
+/* Whether that file is on its way into the library. */
+bool Library::takes(const QString &path) const
+{
+    if (m_proc && m_current.what == "import" && m_current.arg == path) return true;
+    foreach (const Step &q, m_queue)
+        if (q.what == "import" && q.arg == path) return true;
+    return false;
+}
+
+/*
+ * What apps handed over (from-apps/, the player's installs.c) and could not open Megler for: BlackBerry 10 lets no app that is behind others do that, and Play Store's download is over while its user is
+ * elsewhere, as a rule. Looked for as Megler starts and comes to the front, and every five seconds while it runs. What has no .name yet is still being copied; what has one since a moment ago is, as a rule,
+ * what Megler is just being opened for. After half an hour the app was told that its install failed, and may have brought another version since: then only what the library does not have at all.
+ */
+void Library::handedOver()
+{
+    const QDateTime now = QDateTime::currentDateTime();
+    sayRunning();
+    foreach (const QFileInfo &f, QDir(shared("from-apps")).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time | QDir::Reversed)) {
+        const QString path = f.filePath();
+        const QFileInfo named(path + ".name");
+        if (path.endsWith(".name") || path.endsWith(".taken") || !named.exists() || takes(path)) continue;
+        const int age = named.lastModified().secsTo(now);
+        if (age < 8) continue;
+        if (age > 1800) {
+            const QString package = fromAppsName(path).remove(QRegExp("\\.(apks|apk|xapk|apkm|zip)$"));
+            if (package.count('.') < 1 || QFile::exists(shared("apks/" + package + ".apk"))) continue;
+        }
+        log(QString("library: %1 was handed over %2 s ago, and Megler was not opened for it: taken in").arg(path).arg(age));
+        addFile(path);
+    }
 }
 
 void Library::installHome(const QString &package) { queue("home", package); }
@@ -382,6 +449,13 @@ void Library::onInvokedWith(const bb::system::InvokeRequest &request)
             m_restartTimer->start(300);
             return;
         }
+        /* (And "App permissions": megler:permissions, or an app's own.) */
+        if (asked.startsWith("permissions")) {
+            const QString of = asked.mid(11).trimmed();
+            log("library: asked for the permissions of " + (of.isEmpty() ? QString("the apps") : of));
+            emit askPermissions(app(of).isEmpty() ? QString() : of);
+            return;
+        }
         log("library: asked for Free Up Space");
         emit askFreeSpace();
         return;
@@ -394,6 +468,11 @@ void Library::onInvokedWith(const bb::system::InvokeRequest &request)
     QString path = request.uri().toLocalFile();
     if (path.isEmpty()) path = request.uri().toString();
     log(QString("library: asked to open %1 (%2)").arg(path, request.mimeType()));
+    /* (Asked twice for one, or by a notification that was pressed after Megler had found it by itself.) */
+    if (path.startsWith(shared("from-apps/")) && (takes(path) || !QFile::exists(path))) {
+        log("library: it has that already");
+        return;
+    }
     if (!path.isEmpty()) addFile(path);
 }
 
@@ -594,6 +673,8 @@ void Library::onFinished(int code, QProcess::ExitStatus status)
     m_proc->deleteLater();
     m_proc = 0;
     log(QString("library: %1 %2 %3").arg(s.what, s.arg, ok ? "done" : "failed: " + m_error));
+    /* (What is shown is what it means, not the tool's lines: "Megler not installed: player: root: /base/bin/__root did not run the script", as a phone whose root had gone said it.) */
+    if (!ok && m_out.contains("no way to root")) m_error = t("bb10.root.no");
     reload();
     if (again) {
         m_homeAgain << s.arg;
@@ -695,6 +776,7 @@ void Library::setSetting(const QString &key, const QString &value)
 {
     QFile f(shared("settings.ini"));
     QStringList lines;
+    if (setting(key) == value) return;
     if (f.open(QIODevice::ReadOnly)) {
         QTextStream in(&f);
         in.setCodec("UTF-8");

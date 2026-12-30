@@ -144,6 +144,7 @@ signals:
     void otaOffer(const QString &version, const QString &size, const QString &notes);
     /* The page Free Up Space: to be opened (Android's Settings asked), what was found, how the removal goes, how it ended. */
     void askFreeSpace();
+    void askPermissions(const QString &package);
     void freeSpaceFound(const QVariantList &things, int unmeasured, bool listed);
     void freeSpaceAt(const QString &package);
     void freeSpaceDone(const QString &freed, int failed, const QString &later);
@@ -171,6 +172,7 @@ private slots:
     void compileLeave();
     void onFront();
     void onBehind();
+    void handedOver();
     void onCompileOutput();
     void onCompiled(int code, QProcess::ExitStatus status);
 
@@ -208,6 +210,7 @@ private:
     QString m_restarts;                              /* the app that is to be opened again once it has ended */
     int m_restartsTurns;
     class QTimer *m_restartTimer;
+    bool takes(const QString &path) const;
     bool putInPlaceLeft();
     void putInPlace();
     void readForm();
@@ -261,6 +264,9 @@ private:
     int compileOf(const QObject *process) const;
     bool compiling(const QString &package) const;
     bool roomForAnother(const QString &package) const;
+    bool inPlace(const QString &package) const;
+    int failed(const QString &package, bool once) const;
+    void clearCompiled() const;
     void readCompile(int which);
     QStringList m_toCompile, m_notCompiled;
     bool m_compileReady;

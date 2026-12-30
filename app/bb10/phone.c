@@ -45,7 +45,8 @@ static void tell_battery(battery_info_t *info)
     now.level = level < 0 ? 0 : level > 100 ? 100 : level;
     /* (A USB port gives half an ampere; what gives more is taken for a charger.) */
     now.plugged = charger != BATTERY_CHARGER_PLUGGED && charger != BATTERY_CHARGER_CHARGING ? 0 : ma > 0 && ma <= 500 ? 2 : 1;
-    now.status = charger == BATTERY_CHARGER_CHARGING ? 2 : charger == BATTERY_CHARGER_PLUGGED ? (now.level >= 100 ? 5 : 4) : charger == BATTERY_CHARGER_NONE ? 3 : 1;
+    /* (What the phone says of its charger as nothing is plugged in is not always NONE: a Passport running on its battery was told "unknown", which apps read as neither charging nor not.) */
+    now.status = charger == BATTERY_CHARGER_CHARGING ? 2 : charger == BATTERY_CHARGER_PLUGGED ? (now.level >= 100 ? 5 : 4) : now.present || charger == BATTERY_CHARGER_NONE ? 3 : 1;
     now.voltage_mv = mv > 2000 && mv < 6000 ? mv : 0;
     now.temperature = degrees > -60 && degrees < 120 ? (int)(degrees * 10) : INT_MIN;
     megler_set_battery(&now);

@@ -390,6 +390,21 @@ bool player_shader_bitmap(const void *shader, player_bitmap_shader *out)
     return true;
 }
 
+/* That bitmap, for a texture of it: the shader's own copy of its pixels, by the number and the version it had. */
+bool player_shader_image(const void *shader, megler_gfx_image *out)
+{
+    const gradient *g = (const gradient *)shader;
+    if (!ours(shader) || g->kind != G_BITMAP) return false;
+    memset(out, 0, sizeof(*out));
+    out->pixels = g->px;
+    out->width = g->w;
+    out->height = g->h;
+    out->stride = g->w * 4;
+    out->id = g->id;
+    out->version = g->version;
+    return true;
+}
+
 void player_shaders_host(megler_gfx_host *h)
 {
     g_base = *h;

@@ -46,6 +46,7 @@
  "bb10.updates.footer": "New versions of Megler come from its releases on GitHub (Computershik73/megler-bb10): this Megler takes the BAR named Megler-BB10-<version>.bar, checked against the SHA-256 GitHub gives.",
  "bb10.permission.default": "As by default (asked when the app needs it)",
  "bb10.permission.everyTime": "Ask every time",
+ "bb10.permissions.choose": "Choose an app: what it may have is in its App Settings, under Permissions.",
  "bb10.permission.none": "The app asks for none of Android's permissions that need the user's yes.",
  "bb10.browser.own": "The BlackBerry Browser",
  "bb10.browser.own.detail": "The browser BlackBerry 10 opens web pages with",
@@ -62,5 +63,7 @@
  "bb10.checks": "Checks",
  "bb10.checks.about": "Probe: how Android code can run on this phone, measured -- its lines are shown when it ends (a minute or so). The core's whole self-test is a program of its own here (mg_tests, the test kit).",
  "ota.summary.none": "GitHub has no Megler for BlackBerry 10 yet (a release's Megler-BB10-<version>.bar)",
- "bb10.free.packages.detail": "In Downloads: {names}"
+ "bb10.free.packages.detail": "In Downloads: {names}",
+ "bb10.install.waits.title": "{name} is downloaded",
+ "bb10.install.waits": "Tap for Megler to install it"
 }

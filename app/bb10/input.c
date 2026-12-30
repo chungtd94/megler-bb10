@@ -19,12 +19,12 @@
 
 static int meta_of(int mods)
 {
-    return (mods & KEYMOD_SHIFT ? 0x41 : 0) | (mods & (KEYMOD_ALT | KEYMOD_ALTGR) ? 0x12 : 0) | (mods & KEYMOD_CTRL ? 0x3000 : 0) | (mods & KEYMOD_CAPS_LOCK ? 0x100000 : 0) |
+    return (mods & (KEYMOD_SHIFT | KEYMOD_SHIFT_LOCK) ? 0x41 : 0) | (mods & (KEYMOD_ALT | KEYMOD_ALTGR) ? 0x12 : 0) | (mods & KEYMOD_CTRL ? 0x3000 : 0) | (mods & KEYMOD_CAPS_LOCK ? 0x100000 : 0) |
            (mods & KEYMOD_NUM_LOCK ? 0x200000 : 0);
 }
 
 /* Whether the phone has keys of its own: a Q10, a Q5, a Passport, a Classic. */
-static bool phone_has_keys(void)
+bool player_has_keys(void)
 {
     static int has = -1;
     if (has < 0) {
@@ -44,7 +44,7 @@ static bool phone_has_keys(void)
  */
 int player_key_norm(int sym, int cap)
 {
-    if (sym >= 0x80 && sym < 0x100 && (cap == 0 || cap == sym) && phone_has_keys())
+    if (sym >= 0x80 && sym < 0x100 && (cap == 0 || cap == sym) && player_has_keys())
         switch (sym) {
         case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE9: case 0xEA: case 0xD3: case 0xFF: return 0xF000 + sym;
         }
