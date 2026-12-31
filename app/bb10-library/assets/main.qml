@@ -2,6 +2,7 @@
 import bb.cascades 1.3
 import bb.system 1.2
 import bb.cascades.pickers 1.0
+import "notes.js" as Notes
 
 NavigationPane {
     id: nav
@@ -284,9 +285,10 @@ NavigationPane {
             toast.show();
         });
         megler.otaOffer.connect(function (version, size, notes) {
+            var news = Notes.plain(notes, megler.languageName(), 1500);
             otaOffer.version = version;
             otaOffer.body = megler.tf("bb10.ota.offer", { "version": version, "current": megler.version, "size": size })
-                + (notes ? "\n\n" + megler.t("ota.offer.news") + "\n" + notes : "");
+                + (news ? "\n\n" + megler.t("ota.offer.news") + "\n" + news : "");
             otaOffer.show();
         });
         megler.appsChanged.connect(showApps);

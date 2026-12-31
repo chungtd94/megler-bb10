@@ -84,6 +84,7 @@ def run(name, change):
         t = re.sub(r"(?m)^\s*(?:ActionBar\.placement|textStyle\.fontFamily):.*$", "", t)
         t = t.replace("property variant", "property var")
         open(os.path.join(out, "pages", os.path.basename(p)), "w", encoding="utf-8", newline="\n").write(t)
+    for p in glob.glob(os.path.join(PAGES, "*.js")): shutil.copy(p, os.path.join(out, "pages"))
     env = dict(os.environ, QT_LOGGING_TO_CONSOLE="1", QML2_IMPORT_PATH=out, QT_QPA_PLATFORM="offscreen", PATH=os.path.dirname(QML) + os.pathsep + os.environ["PATH"])
     try:
         said = subprocess.run([QML, "-I", out, os.path.join(out, "test.qml")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30).stdout

@@ -85,7 +85,7 @@ public class Main extends Activity {
                                             "capture-output", "capture-inline", "video", "web-input", "orientation", "write-refused", "open-tree",
                                             "save-cancel", "save-linked", "save-apart", "share-text", "share-files", "share-chosen",
                                             "open-alone", "open-chosen", "open-shared", "open-gone",
-                                            "print", "wallpaper", "set-as" };
+                                            "print", "wallpaper", "ringtone", "set-as", "event-file", "contact-file", "downloads" };
 
     private void report(boolean good) {
         if (good) ok++;
@@ -235,12 +235,38 @@ public class Main extends Activity {
                 startActivityForResult(new Intent(Intent.ACTION_VIEW).setDataAndType(mine("gone.jpg"), "image/jpeg"), 31);
                 return;
             case "wallpaper": report(wallpaper()); next(); return;
+            case "ringtone": ringtone(); return;
+            /* An event and a contact where the phone has no page for either: each goes on as a file of its kind (the test's shell reads it). */
+            case "event-file":
+                startActivityForResult(new Intent(Intent.ACTION_INSERT, android.net.Uri.parse("content://com.android.calendar/events")).putExtra("title", "Tea, and more; \u0447\u0430\u0439")
+                    .putExtra("description", "one\ntwo " + new String(new char[40]).replace('\0', '\u0436'))
+                    .putExtra("beginTime", 1800000000000L).putExtra("endTime", 1800003600000L).putExtra("rrule", "FREQ=MONTHLY;BYDAY=2TU"), 33);
+                return;
+            case "contact-file":
+                startActivityForResult(new Intent(Intent.ACTION_INSERT).setType("vnd.android.cursor.dir/contact").putExtra("name", "Ann, B").putExtra("phone", "+123").putExtra("email", "a@megler.example"), 34);
+                return;
             case "set-as": {
                 // A gallery's "Set as": of this app's screens none takes it, so the phone's own window asks for which screen.
                 Intent set = new Intent(Intent.ACTION_ATTACH_DATA).setDataAndType(mine("photo-out.jpg"), "image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 if (getPackageManager().queryIntentActivities(set, 0).size() != 1) { detail = "not one takes it"; report(false); next(); return; }
                 startActivityForResult(Intent.createChooser(set, "Set as"), 32);
                 getWindow().getDecorView().postDelayed(this::lockScreen, 500);
+                return;
+            }
+            /* The phone's downloads, as a browser shows them: a list of ours, the last one first; one of them opens, and Back leaves. And a folder, by its path. */
+            case "downloads": {
+                final File old = new File(android.os.Environment.getExternalStorageDirectory(), "Download/a-before.txt");
+                try (java.io.FileOutputStream o = new java.io.FileOutputStream(old)) { o.write("old".getBytes("UTF-8")); }
+                old.setLastModified(1700000000000L);
+                final StringBuilder by = new StringBuilder();
+                for (Intent i : new Intent[] { new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS), new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.APP_FILES"),
+                        new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.fromFile(old.getParentFile()), "resource/folder"), new Intent(Intent.ACTION_VIEW).setDataAndType(Uri.fromFile(old), "resource/folder") }) {
+                    final ResolveInfo who = getPackageManager().resolveActivity(i, 0);
+                    by.append(who == null ? "nobody" : who.activityInfo.packageName).append(' ');
+                }
+                if (!by.toString().equals("com.android.documentsui com.android.documentsui com.android.documentsui nobody ")) { detail = by.toString(); report(false); next(); return; }
+                startActivityForResult(new Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS), 35);
+                getWindow().getDecorView().postDelayed(this::downloads, 1500);
                 return;
             }
             case "print":
@@ -365,7 +391,7 @@ public class Main extends Activity {
         case 22: return code == RESULT_CANCELED && data == null || fail("code " + code);
         case 23: return saved(code, data, "content://com.android.externalstorage.documents/document/primary%3ADocuments%2Fnote%201.5.txt", "note 1.5.txt", "text/plain");
         case 24: return saved(code, data, "content://megler.picked/saved/%7Bword-1%7D/backup_%20all.json", "backup_ all.json", "application/json");
-        case 25: case 26: case 28: case 29: case 30: case 31: return code == RESULT_CANCELED && data == null || fail("code " + code);
+        case 25: case 26: case 28: case 29: case 30: case 31: case 33: case 34: case 35: return code == RESULT_CANCELED && data == null || fail("code " + code);
         case 32: return code == RESULT_OK || fail("code " + code);
         case 27: return code == 5 && data != null && String.valueOf(firstPicked).equals(data.getStringExtra("got")) || fail("code " + code + " " + data);
         default:
@@ -435,7 +461,45 @@ public class Main extends Activity {
         getWindowManager().getDefaultDisplay().getRealMetrics(d);
         return ("truetrue " + d.widthPixels + "x" + d.heightPixels + " true true truetrue refused").equals(b.toString()) || fail(b.toString());
     }
+    /* A sound made the phone's ringtone, as an app of ringtones does it: given to the phone's own page that keeps one (the test's shell keeps an MP3 and has no use for an Ogg), and its user told what came of it. The same one
+       again asks nobody. It is this app's default whatever comes of it. */
+    private void ringtone() throws Exception {
+        final File song = new File(getFilesDir(), "Song 1.mp3"), other = new File(getFilesDir(), "Other.ogg"), copies = new File(getFilesDir().getParentFile(), "megler-tones");
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(song)) { o.write("ID3".getBytes("UTF-8")); o.write(new byte[4097]); }
+        try (java.io.FileOutputStream o = new java.io.FileOutputStream(other)) { o.write("OggS".getBytes("UTF-8")); o.write(new byte[96]); }
+        final int ring = android.media.RingtoneManager.TYPE_RINGTONE, note = android.media.RingtoneManager.TYPE_NOTIFICATION;
+        android.media.RingtoneManager.setActualDefaultRingtoneUri(this, ring, Uri.fromFile(song));
+        getWindow().getDecorView().postDelayed(() -> {
+            android.media.RingtoneManager.setActualDefaultRingtoneUri(this, ring, Uri.fromFile(song));
+            android.media.RingtoneManager.setActualDefaultRingtoneUri(this, note, Uri.fromFile(other));
+        }, 1500);
+        getWindow().getDecorView().postDelayed(() -> {
+            final String got = android.media.RingtoneManager.getActualDefaultRingtoneUri(this, ring) + " " + android.media.RingtoneManager.getActualDefaultRingtoneUri(this, note) + " " + (copies.list() == null ? -1 : copies.list().length);
+            report((Uri.fromFile(song) + " " + Uri.fromFile(other) + " 0").equals(got) || fail(got));
+            next();
+        }, 3000);
+    }
     /* "Set wallpaper" as it is on the screen, its second line tapped: the lock screen. */
+    private void downloads() {
+        try {
+            final Class<?> root = Class.forName("megler.ViewRoot");
+            final java.lang.reflect.Method all = root.getDeclaredMethod("windows"), view = root.getMethod("getView");
+            all.setAccessible(true);
+            android.widget.ListView list = null;
+            for (Object r : (List<?>) all.invoke(null)) { final android.widget.ListView l = list((android.view.View) view.invoke(r)); if (l != null) list = l; }
+            if (list == null) throw new IllegalStateException("no list of them");
+            final StringBuilder lines = new StringBuilder();
+            for (int k = 0; k < list.getChildCount(); k++) lines.append(((android.widget.TextView) list.getChildAt(k)).getText()).append('|');
+            final android.app.Activity shown = (android.app.Activity) list.getContext();
+            Log.i(T, "downloads: " + shown.getTitle() + ": " + lines);
+            list.performItemClick(list.getChildAt(0), 0, 0);
+            getWindow().getDecorView().postDelayed(shown::onBackPressed, 1500);
+        } catch (Throwable e) {
+            detail = e.toString();
+            report(false);
+            next();
+        }
+    }
     private void lockScreen() {
         try {
             final Class<?> root = Class.forName("megler.ViewRoot");

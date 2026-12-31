@@ -7,6 +7,7 @@
 
 #include <bb/data/JsonDataAccess>
 #include <bb/device/BatteryInfo>
+#include <bb/device/HardwareInfo>
 #include <bb/system/SystemDialog>
 
 #include <QDateTime>
@@ -36,6 +37,8 @@ static QString brought(const QString &name)
 bool Library::googlePlayBundled() const { return !brought(GMS_APK).isEmpty() || !brought(STORE_APK).isEmpty(); }
 
 bool Library::googleServicesInstalled() const { return QFile::exists(sharedPath("apks/com.google.android.gms.apk")); }
+
+bool Library::phoneHasKeys() const { return bb::device::HardwareInfo().isPhysicalKeyboardDevice(); }
 
 /*
  * At every start, once the library has read its inbox: the question while it was never answered and Megler has Google's
@@ -298,7 +301,7 @@ void Library::onReleases(int code, QProcess::ExitStatus status)
         args["size"] = QString::number(size / 1048576.0, 'f', 1) + " MB";
         m_otaState = tf("ota.summary.found", args);
         /* (This Megler's package says of what blocks its files are: what changed is downloaded, most likely a small part of that.) */
-        emit otaOffer(best, args["size"].toString() + (m_otaDigest.isEmpty() || !QFile::exists(installedPackage() + "/blocks.map") ? QString() : " " + t("bb10.ota.inPart")), notes.left(1500));
+        emit otaOffer(best, args["size"].toString() + (m_otaDigest.isEmpty() || !QFile::exists(installedPackage() + "/blocks.map") ? QString() : " " + t("bb10.ota.inPart")), notes.left(40000));
     }
     log("library: updates: " + m_otaState);
     emit otaChanged();
@@ -493,6 +496,7 @@ void Library::putInPlace()
 {
     QVariantMap a;
     const bool same = !m_form.isEmpty() && m_form == libraryForm();
+    tellVersion();
     a["version"] = version();
     a["suffix"] = "BB10";
     a["time"] = QDateTime::currentDateTimeUtc().toString("hh:mm");

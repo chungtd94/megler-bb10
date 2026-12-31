@@ -93,6 +93,33 @@ Page {
             }
             Label { text: megler.t("bb10.timezone.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
+            // What a letter of the phone's keys is (app/bb10/input.c, player_key_norm), and Vietnamese by Telex (app/bb10/telex.h).
+            Header { title: megler.t("bb10.typing") }
+            DropDown {
+                id: letters
+                property string cur: megler.setting("megler.letters")
+                visible: megler.phoneHasKeys()
+                title: megler.t("bb10.typing.letters")
+                options: [
+                    Option { text: megler.t("bb10.typing.letters.printed"); value: "printed"; selected: letters.cur == "" },
+                    Option { text: megler.t("bb10.typing.letters.azerty"); description: megler.t("bb10.typing.letters.azerty.detail"); value: "azerty"; selected: letters.cur == value },
+                    Option { text: megler.t("bb10.typing.letters.qwertz"); description: megler.t("bb10.typing.letters.qwertz.detail"); value: "qwertz"; selected: letters.cur == value }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.letters", selectedValue == "printed" ? "" : selectedValue)
+            }
+            DropDown {
+                id: vietnamese
+                // (Not said: Telex where the phone's language is Vietnamese; keyboard.c, telex_on.)
+                property string cur: megler.setting("megler.vietnamese") != "" ? megler.setting("megler.vietnamese") : (megler.phoneLocale().substring(0, 2) == "vi" ? "telex" : "off")
+                title: megler.t("bb10.typing.vietnamese")
+                options: [
+                    Option { text: megler.t("bb10.typing.vietnamese.off"); value: "off"; selected: vietnamese.cur == value },
+                    Option { text: "Telex"; description: megler.t("bb10.typing.vietnamese.telex.detail"); value: "telex"; selected: vietnamese.cur == value }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue) megler.setSetting("megler.vietnamese", selectedValue)
+            }
+            Label { text: megler.t("bb10.typing.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
+
             Header { title: megler.t("bb10.density") }
             DropDown {
                 id: density
@@ -186,6 +213,36 @@ Page {
                 }
             }
             Label { text: megler.t("bb10.background.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
+
+            // Google's messages for apps that are closed (ClosedApps.cpp).
+            Header { title: megler.t("bb10.push") }
+            DropDown {
+                id: push
+                property string cur: megler.setting("megler.push")
+                title: megler.t("bb10.push")
+                options: [
+                    Option { text: megler.t("bb10.push.on"); description: megler.t("bb10.push.on.detail"); value: "on"; selected: push.cur == "on" },
+                    Option { text: megler.t("bb10.push.off"); description: megler.t("bb10.push.off.detail"); value: "off"; selected: push.cur != "on" }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue && (selectedValue == "on") != (push.cur == "on")) {
+                    push.cur = selectedValue;
+                    megler.setPush(push.cur == "on");
+                }
+            }
+            DropDown {
+                id: hub
+                property string cur: megler.setting("megler.hub")
+                title: megler.t("bb10.hub")
+                options: [
+                    Option { text: megler.t("bb10.push.on"); description: megler.t("bb10.hub.on.detail"); value: "on"; selected: hub.cur != "off" },
+                    Option { text: megler.t("bb10.push.off"); description: megler.t("bb10.hub.off.detail"); value: "off"; selected: hub.cur == "off" }
+                ]
+                onSelectedValueChanged: if (page.ready && selectedValue && (selectedValue == "off") != (hub.cur == "off")) {
+                    hub.cur = selectedValue == "off" ? "off" : "";
+                    megler.setHub(selectedValue != "off");
+                }
+            }
+            Label { text: (megler.pushState() ? megler.pushState() + ". " : "") + megler.t("bb10.push.footer"); multiline: true; textStyle.base: SystemDefaults.TextStyles.SubtitleText }
 
             // The browser web links open in, and what "Always" in "Open with" was said to (Defaults.cpp, megler.Resolver).
             Header { title: megler.t("settings.browser") }

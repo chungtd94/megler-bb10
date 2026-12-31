@@ -195,6 +195,11 @@ public final class Processes {
             super("process " + process + " called exit(" + status + ") and ended, as on Android: the app's other processes go on");
             this.process = process;
         }
+        /** Of the main thread, taken out of a process that ended as it was starting it (leave). */
+        Exited(String process) {
+            super("process " + process + " ended with the main thread in its code: the app's other processes go on");
+            this.process = process;
+        }
     }
 
     /**
@@ -257,6 +262,8 @@ public final class Processes {
     }
     static String mainEndedBy() { return sMainEndedBy; }
     /* (On the main thread, from no code of the app's: the end is the app's own process's, Restarts.atExit.) */
+    /** The process has nothing left to do (megler.Push), and ends as an app's does whose main process was ended. */
+    static void finished() { leave(); }
     private static void leave() {
         Installs.settle();
         Native.killing();
@@ -400,17 +407,24 @@ public final class Processes {
      * code like it loaded that scope's class for a name, which is not the class the process's own code has -- Bilibili concept's
      * ":ijkservice" ended on "BuvidHelperImpl cannot be cast to IBuvid" (issue #102), as CCTV News' ":channel" did in its
      * Application before (make). Nothing changes where the code is the own scope's, or the loader is that process's already.
+     * The main thread can be taken out of that code while it is open, should the process end (inside).
      */
     static final class InScope implements AutoCloseable {
         private final Thread thread = Thread.currentThread();
         private final ClassLoader before = thread.getContextClassLoader();
-        private final boolean set;
+        private final boolean set, main;
+        private final Scope outer;
         InScope(ClassLoader code) {
             Scope s = scopeOf(code);
             set = s != null && !isOf(before, s.loader);
             if (set) thread.setContextClassLoader(s.loader);
+            main = s != null && android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+            outer = main ? inside(s) : null;
         }
-        @Override public void close() { if (set) thread.setContextClassLoader(before); }
+        @Override public void close() {
+            if (main) inside(outer);
+            if (set) thread.setContextClassLoader(before);
+        }
     }
 
     /* The scope of class loader `l` (or one under it); null for the app's own process. (As nameOf.) */
@@ -441,6 +455,7 @@ public final class Processes {
             + ", as Android ends that process alone; its services are gone, and the app's other processes go on");
         // (Its handler with it: a thread of it that runs on and throws has nobody to tell.)
         if (s.pid != 0) defaultHandler(s.pid - PID_BASE, LOGGED);
+        if (sInside == s && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) leave(s);
         Services.ended(s);
         if (s.isolated) {
             Services.died(s);
@@ -450,6 +465,37 @@ public final class Processes {
             if (s.loader instanceof ServiceClassLoader) Native.processEnded(((ServiceClassLoader) s.loader).scope());
         }
         return true;
+    }
+
+    /*
+     * The main thread is every process's here: it makes its Application and runs its onCreate (make), and its services' code (InScope). Where that waits for a thread of the process's
+     * own, and the process has ended by that thread -- a fault of its native code, which stops it for good, or its exit --, nobody ever answers, and with the main thread the whole app
+     * stood still: WeChat's ":tools" ended so as its first tasks ran beside its Application (site report #402). On Android that process dies with all its threads, its main one among
+     * them. So the main thread is taken out of it: whatever wait it is in ends with Exited, again and again until it has left, as code that catches what it does not know may wait
+     * once more. (One process may start another from its code, on the same thread: the innermost is the one it can be taken out of, then the one around it.)
+     */
+    private static volatile Scope sInside;
+    /* On the main thread: it runs the code of `s` from now on, null: the app's own; what it ran before. */
+    private static Scope inside(Scope s) {
+        final Scope before = sInside;
+        sInside = s;
+        Native.mayLeave(s != null);
+        if (s != null && s.dead) leave(s);
+        return before;
+    }
+    private static void leave(Scope s) {
+        Thread t = new Thread(() -> {
+            boolean said = false;
+            while (sInside == s) {
+                if (Native.leaveWait(new Exited(s.name)) && !said) {
+                    said = true;
+                    android.util.Log.i("Megler", "process " + s.name + " has ended with the main thread in its code: it is taken out of what it waits for there");
+                }
+                try { Thread.sleep(20); } catch (InterruptedException e) { /* nobody's */ }
+            }
+        }, "megler-leave");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -605,6 +651,9 @@ public final class Processes {
                 sScopes.put(process, s);
             }
         }
+        // (The process whose code asks for it has ended meanwhile, this thread not waiting for anything just then: leave.)
+        final Scope asks = sInside;
+        if (asks != null && asks.dead && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) throw new Exited(asks.name);
         if (s != null && s.ended != null) throw new Ended(s, c.name);
         return s;
     }
@@ -681,9 +730,10 @@ public final class Processes {
     }
 
     /**
-     * A descriptor detached by code of one of the app's isolated processes (ParcelFileDescriptor.detachFd) is that process's
+     * A descriptor that code of one of the app's isolated processes takes out of a parcel, or detaches (ParcelFileDescriptor.detachFd), is that process's
      * own from now on, as the one a process was handed is on Android: its end closes it (Native.fdProcess). Nothing for the
-     * app's own process's code.
+     * app's own process's code. (Out of a parcel too since 0.1.0.1041: a renderer of Chromium's that ends before it has detached its end of the channel, as its
+     * library found no room, was never heard to have ended, and the page it was for stayed black.)
      */
     public static void claimDescriptor(int fd) {
         if (!sAnyOther) return;
@@ -735,7 +785,16 @@ public final class Processes {
                               android.content.pm.ApplicationInfo appInfo) {
         Scope s;
         try {
-            ServiceClassLoader loader = libraries != null ? new ServiceClassLoader(apk, libraries) : new ServiceClassLoader(apk);
+            // Its loader has the DEX files as the app's own has them open. The code compiled from them each loader maps anew,
+            // 90 MB of addresses for Edge, for a renderer that runs a few hundred of its methods: a sandboxed process goes
+            // without, and any other where addresses are few.
+            ServiceClassLoader loader;
+            Native.shareCode(isolated ? 1 : 2);
+            try {
+                loader = libraries != null ? new ServiceClassLoader(apk, libraries) : new ServiceClassLoader(apk);
+            } finally {
+                Native.shareCode(0);
+            }
             // A pid of its own, isolated or not, as each process on Android has: Gecko keeps its child processes by pid
             // (GeckoProcessManager's content processes, its IPC's endpoints), and with the app's pid in every one of them
             // Fennec's parent took its own process for a child's (issue #93).
@@ -765,6 +824,8 @@ public final class Processes {
         Thread thread = Thread.currentThread();
         ClassLoader context = thread.getContextClassLoader();
         thread.setContextClassLoader(s.loader);
+        final boolean main = android.os.Looper.myLooper() == android.os.Looper.getMainLooper();
+        final Scope outer = main ? inside(s) : null;
         try {
             Application a = Application.class.getName().equals(cls) ? new Application()
                 : (Application) s.loader.loadClass(cls).getDeclaredConstructor().newInstance();
@@ -786,13 +847,17 @@ public final class Processes {
              * Threads its Application started run on, there being one native process; the scope keeps its name for them.
              */
             s.ended = t;
-            android.util.Log.e("AndroidRuntime", "FATAL EXCEPTION: main\nProcess: " + process + ", PID: " + android.os.Process.myPid(),
+            // (Taken out of a process that had ended by another thread, which has been said: leave.)
+            if (!(t instanceof Exited && s.dead)) android.util.Log.e("AndroidRuntime", "FATAL EXCEPTION: main\nProcess: " + process + ", PID: " + android.os.Process.myPid(),
                 new RuntimeException("Unable to " + (s.app == null ? "instantiate" : "create") + " application " + cls + ": " + t, t));
             android.util.Log.e("Megler", "process " + process + " ended as its Application was made, as it crashes on Android: its"
                 + " activities and services are not made from now on, and the app's other processes go on");
         } finally {
+            if (main) inside(outer);
             thread.setContextClassLoader(context);
         }
+        // (It ended meanwhile, whatever its Application made of it: of.)
+        if (main && s.dead && s.ended == null) s.ended = new Exited(s.name);
         return s;
     }
 
@@ -840,6 +905,7 @@ public final class Processes {
                 android.util.Log.i("Megler", "process " + s.name + ": content provider " + d.c.name + " made there");
             } catch (Throwable t) {
                 android.util.Log.w("Megler", "process " + s.name + ": content provider " + d.c.name + " did not start", t);
+                if (t instanceof Exited && s.dead) { d.done = true; throw (Exited) t; }
             }
             d.done = true;
         }
@@ -850,8 +916,12 @@ public final class Processes {
      * it now if it was not yet (of, on the main thread, as every process's Application is made); null for any other authority,
      * and for a process that ended as its Application was made (its provider is never published, as on Android). Asked on
      * another thread, the main thread makes it, and the caller waits for it as Android's acquireProvider waits for the
-     * process to publish it -- up to 5 seconds, after which (the main thread busy, maybe waiting for this one) it is made on
-     * this thread.
+     * process to publish it: up to 20 seconds, as there. A main thread that stands still for 5 of them, in a wait or for a
+     * lock, may be waiting for this very one, and the process is made on this thread. (It was so whenever the main thread
+     * had not come to it in 5 seconds, busy or not, and an Application made on another thread is one Android has none of:
+     * Yandex Market's asks at once whether it is on the main one, and its ":passport" process ended, "This is not a main
+     * thread!", where the app's own start took longer than that.) It is the next thing the main thread does, ahead of what
+     * waits in its queue: on Android a process starts beside that queue, not behind it.
      */
     public static android.content.ContentProvider providerElsewhere(String authority) {
         Deferred d;
@@ -861,14 +931,20 @@ public final class Processes {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
             final Deferred w = d;
             final java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> { try { start(w); } finally { started.countDown(); } });
+            new android.os.Handler(android.os.Looper.getMainLooper()).postAtFrontOfQueue(() -> { try { start(w); } finally { started.countDown(); } });
+            final Thread main = android.os.Looper.getMainLooper().getThread();
+            int still = 0, waited = 0;
             try {
-                if (started.await(5, java.util.concurrent.TimeUnit.SECONDS)) return d.made;
+                while (still < 5000 && waited < 20000) {
+                    if (started.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)) return d.made;
+                    waited += 100;
+                    still = main.getState() == Thread.State.RUNNABLE ? 0 : still + 100;
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             android.util.Log.w("Megler", "content provider " + d.c.name + ": the main thread did not start process " + d.process
-                + " for it in 5 s; started on " + Thread.currentThread().getName());
+                + " for it in " + waited / 1000 + " s, " + (still > 0 ? "standing still for " + still / 1000 : "busy") + "; started on " + Thread.currentThread().getName());
         }
         start(d);
         return d.made;

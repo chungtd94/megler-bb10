@@ -236,8 +236,13 @@ final class Small {
     /* How many of the process's descriptors are open on the file. */
     private static int openOn(java.io.File f) {
         int n = 0;
-        for (int i = 0; i < 1024; i++) try { if (android.system.Os.readlink("/proc/self/fd/" + i).endsWith("/" + f.getName())) n++; } catch (android.system.ErrnoException e) { }
+        for (String i : new java.io.File("/proc/self/fd").list()) try { if (android.system.Os.readlink("/proc/self/fd/" + i).endsWith("/" + f.getName())) n++; } catch (android.system.ErrnoException e) { }
         return n;
+    }
+    /* The same, once they are `so` many: the finalizers' thread closes what nobody read, and on a loaded machine the collections are over before it has. */
+    private static int openOn(java.io.File f, int so) throws InterruptedException {
+        for (int i = 0; i < 60 && openOn(f) != so; i++) collected();
+        return openOn(f);
     }
     private static void collected() throws InterruptedException { for (int i = 0; i < 4; i++) { System.gc(); System.runFinalization(); Thread.sleep(20); } }
     private interface Into { void write(android.os.Parcel p) throws Exception; }
@@ -293,7 +298,7 @@ final class Small {
             } catch (Exception e) { is = e.toString(); }
             if (!"0123456789".equals(is)) said.append(i).append(": ").append(is).append("; ");
         }
-        said.append(got.size()).append(' ').append(numbers.size()).append(' ').append(openOn(f));
+        said.append(got.size()).append(' ').append(numbers.size()).append(' ').append(openOn(f, 9));
         for (ParcelFileDescriptor d : got) if (d != null) d.close();
         said.append(' ').append(openOn(f));
         // Nobody read them: gone with the parcel, and with one that was only dropped.
@@ -304,7 +309,7 @@ final class Small {
             t.join();   // (and nothing of its stack is left to hold the last)
         }
         collected();
-        said.append(' ').append(openOn(f));
+        said.append(' ').append(openOn(f, 0));
         f.delete();
         return said.toString();
     }
@@ -388,6 +393,22 @@ final class Small {
             said.append(' ').append(is.invoke(v));
         }
         return said.toString();
+    }
+    /**
+     * The earth's magnetic field: how far a compass' north is from the map's, at three places, against the World Magnetic Model's own values for the start of 2020 (its report, table of test values, at sea
+     * level). It was 0 everywhere, and an app's compass showed the magnetic north for the true one: by 11 degrees in Moscow, 13 in San Francisco.
+     */
+    static String magnetic() {
+        final StringBuilder bad = new StringBuilder();
+        final java.util.GregorianCalendar day = new java.util.GregorianCalendar(java.util.TimeZone.getTimeZone("UTC"));
+        day.clear();
+        day.set(2020, 0, 1);
+        for (double[] p : new double[][] { { 80, 0, -1.28, 83.14, 55000.1 }, { 0, 120, 0.16, -15.42, 41104.9 }, { -80, 240, 69.36, -72.20, 55120.6 } }) {
+            final android.hardware.GeomagneticField f = new android.hardware.GeomagneticField((float) p[0], (float) p[1], 0, day.getTimeInMillis());
+            if (Math.abs(f.getDeclination() - p[2]) > 0.02 || Math.abs(f.getInclination() - p[3]) > 0.02 || Math.abs(f.getFieldStrength() - p[4]) > 5)
+                bad.append(p[0]).append(' ').append(p[1]).append(": ").append(f.getDeclination()).append(' ').append(f.getInclination()).append(' ').append(f.getFieldStrength()).append("; ");
+        }
+        return bad.toString();
     }
     /** One modem and one SIM, by every way to ask; and what this process has in memory: some megabytes, by whichever of Debug's words, and nothing of another's. */
     static String phoneAndMemory(Activity a) throws Exception {

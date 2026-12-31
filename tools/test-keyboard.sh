@@ -12,5 +12,5 @@ for f in process.h sys/neutrino.h; do echo '#include <sys/platform.h>' > "$D/inc
 gcc -std=gnu11 -g -fsanitize=address,undefined -Wall -Wno-unused-function -ffunction-sections -Wl,--gc-sections -I"$D/inc" -I"$H/app/bb10" -I"$H/core/include" -o "$D/t" "$H/tools/test-keyboard.c" -lpthread
 # (A phone each.)
 bad=0
-for p in letters events classic screen turkish fingers awake; do "$D/t" $p || bad=1; done
+for p in letters events classic screen turkish fingers awake azerty vietnamese alt alt-azerty; do "$D/t" $p || bad=1; done
 exit $bad

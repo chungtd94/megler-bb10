@@ -40,7 +40,6 @@ public class RuntimeShader extends android.graphics.Shader {
     private boolean mRunSaid;
     private static int sRunsSaid;
     private static final java.util.HashSet<String> sInputsSaid = new java.util.HashSet<>();
-    private static final int MAX_PIXELS = 3 << 20;
     private static final java.util.regex.Pattern COLOR_UNIFORM =
         java.util.regex.Pattern.compile("layout\\s*\\(\\s*color\\s*\\)\\s*uniform\\s+\\w+\\s+(\\w+)");
     public RuntimeShader(java.lang.String sksl) {
@@ -166,40 +165,41 @@ public class RuntimeShader extends android.graphics.Shader {
         }
     }
 
+    private long mProgram, mProgramSerial;
+    private float[] mProgramMatrix;
+
+    /*
+     * The program as a shader the graphics processor runs where it is drawn (megler.Gfx.rsProgram), or 0: a program with inputs, one the shell has not made yet or cannot make. A list keeps the shader
+     * it drew with, whose uniforms stay as they were then: another for each change of them. The glow round Telegram's voice panel is one, 720 x 155 pixels with another time in each frame: run by
+     * the processor it held the main thread for 0.1 to 0.3 s a frame, and the recording's time stood still.
+     */
+    private long meglerProgram() {
+        synchronized (mInputs) { if (!mInputs.isEmpty()) return 0; }
+        final Matrix local = new Matrix();
+        final float[] matrix = getLocalMatrix(local) && !local.isIdentity() ? local.meglerAffine() : null;
+        final long serial = megler.Gfx.rsSerial(mRs);
+        if (mProgram != 0 && serial == mProgramSerial && java.util.Arrays.equals(matrix, mProgramMatrix)) return mProgram;
+        final long made = megler.Gfx.rsProgram(mRs);
+        if (made == 0) return 0;
+        if (matrix != null) megler.Gfx.shMatrix(made, matrix);
+        if (mProgram != 0) megler.Gfx.shFree(mProgram);
+        mProgram = made; mProgramSerial = serial; mProgramMatrix = matrix;
+        return made;
+    }
+
     /*
      * The program run over l, t, r, b of the canvas (NaN: over its clip), clipped, at the canvas's scale; the bitmap shader of
      * that picture, or 0 for nothing to fill (left out).
      */
     private long meglerRun(Canvas c, float l, float t, float r, float b) {
-        int[] clip = new int[4];
-        float[] aff = new float[6];
-        boolean hasClip = c != null && c.meglerClipBounds(clip);
-        if (!(l <= r) || !(t <= b)) {
-            if (l > r && t > b) { float x = l; l = r; r = x; x = t; t = b; b = x; }   // NaN stays NaN
-            else if (l > r) { float x = l; l = r; r = x; }
-            else if (t > b) { float x = t; t = b; b = x; }
+        if (c.isHardwareAccelerated()) {
+            long program = meglerProgram();
+            if (program != 0) return program;
         }
-        if (Float.isNaN(l) || Float.isNaN(t) || Float.isNaN(r) || Float.isNaN(b)) {
-            if (!hasClip) return 0;
-            l = clip[0]; t = clip[1]; r = clip[2]; b = clip[3];
-        } else if (hasClip && clip[2] > clip[0] && clip[3] > clip[1]) {
-            l = Math.max(l, clip[0]); t = Math.max(t, clip[1]); r = Math.min(r, clip[2]); b = Math.min(b, clip[3]);
-        }
-        if (!(r > l) || !(b > t)) return 0;
-        float scale = 1;
-        if (c != null && c.meglerMatrix(aff)) {
-            float det = Math.abs(aff[0] * aff[4] - aff[1] * aff[3]);
-            if (det > 0 && !Float.isInfinite(det)) scale = (float) Math.sqrt(det);
-        }
-        scale = Math.max(0.25f, Math.min(4f, scale));
-        int x0, y0, w, h;
-        for (;;) {
-            x0 = (int) Math.floor(l * scale); y0 = (int) Math.floor(t * scale);
-            w = (int) Math.ceil(r * scale) - x0; h = (int) Math.ceil(b * scale) - y0;
-            if ((long) w * h <= MAX_PIXELS || scale < 0.05f) break;
-            scale *= 0.7f;
-        }
-        if (w <= 0 || h <= 0) return 0;
+        final Region at = new Region();
+        if (!at.of(c, l, t, r, b)) return 0;
+        final int x0 = at.x, y0 = at.y, w = at.w, h = at.h;
+        final float scale = at.scale;
         if (!meglerInputs(0)) return 0;
         long serial = megler.Gfx.rsSerial(mRs);
         float[] inverse = inverseOf(this);
@@ -278,6 +278,8 @@ public class RuntimeShader extends android.graphics.Shader {
             mSolid = 0;
             if (mRun != 0) megler.Gfx.shFree(mRun);
             mRun = 0;
+            if (mProgram != 0) megler.Gfx.shFree(mProgram);
+            mProgram = 0;
             if (mRs != 0) megler.Gfx.rsFree(mRs);
             mRs = 0;
         }

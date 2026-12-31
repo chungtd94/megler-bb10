@@ -6,6 +6,7 @@
 
 #include "artvm/mg_aot.h"
 #include "bionic/mg_bionic.h"
+#include "bionic/mg_net.h"
 #include "mg_core.h"
 #include "host/mg_host.h"
 #include "drivers/mg_java.h"
@@ -453,6 +454,9 @@ bool megler_file_by_handle(const char *path, megler_handle_opener open, void *us
 const char *megler_version(void) { return "0.1"; }
 void megler_free(void *p) { free(p); }
 
+/* (The app's own malloc comes to the reserve the same way: mg_libc_mem.c, no_room.) */
+bool megler_spare_addresses(void) { return mg_host_reserve_free_for(1u << 20, "an allocation of the shell's own that found no room"); }
+
 bool megler_run(const megler_run_config *config) { return mg_run_start(config); }
 bool megler_running(void) { return mg_run_active(); }
 const char *megler_last_error(void) { return mg_run_last_error(); }
@@ -623,6 +627,11 @@ void megler_set_theme(uint32_t accent_argb, bool night)
     mg_info("phone: the accent colour is #%06X, the theme %s", (unsigned)(accent_argb & 0xFFFFFF), night ? "dark" : "light");
 }
 
+void megler_set_radio_version(const char *version)
+{
+    mg_java_set_radio_version(version);
+}
+
 /*
  * The battery is the core's mg_battery (run/mg_run.h), which has all that Android's intent says; the shell's has what a
  * phone with Windows can say, and the rest is made up here, plausibly: a lithium cell's voltage runs from about 3.4 V
@@ -669,6 +678,8 @@ void megler_set_network(const megler_network *now)
                  n.roaming ? ", roaming" : "", now ? "" : " (as before the shell said one)");
 }
 
+void megler_set_push_elsewhere(bool on) { mg_net_push_elsewhere(on); }
+
 void megler_set_audio_output(int type, const char *name)
 {
     static const struct {
@@ -710,6 +721,11 @@ void megler_set_media_volume(float level, bool muted, bool settable)
                 now.settable ? "may be set" : "not to be set");
 }
 
+/* What a lithium cell's label has as its voltage: milliwatt-hours become the milliampere-hours that are printed beside it. */
+#define CELL_MV 3800
+
+static int uah_of(int mwh) { return mwh > 0 && mwh < 8000000 ? (int)((i64)mwh * 1000000 / CELL_MV) : 0; }
+
 void megler_set_battery(const megler_battery *now)
 {
     mg_battery b;
@@ -727,5 +743,13 @@ void megler_set_battery(const megler_battery *now)
     b.voltage_mv = now->voltage_mv > 0 ? now->voltage_mv : 3400 + 8 * b.level;
     b.temperature = now->temperature == INT_MIN ? 250 : now->temperature;
     mg_strlcpy(b.technology, "Li-ion", sizeof(b.technology));
+    b.has_current = now->present && now->rate_known && now->rate_mw > -1000000 && now->rate_mw < 1000000;
+    if (b.has_current) b.current_ua = (int)((i64)now->rate_mw * 1000000 / b.voltage_mv);
+    if (now->present) {
+        b.charge_uah = uah_of(now->remaining_mwh);
+        b.full_uah = uah_of(now->full_mwh);
+        b.design_uah = uah_of(now->design_mwh);
+        if (b.charge_uah) b.energy_mwh = now->remaining_mwh;
+    }
     mg_battery_set(&b);
 }

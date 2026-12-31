@@ -36,6 +36,11 @@ void mg_voice_clear(mg_voice *v);
 void mg_voice_set_playing(mg_voice *v, bool playing);
 /* A voice that plays goes on till what waits has been heard, and then rests, as if set not to play. */
 void mg_voice_play_out(mg_voice *v);
+/*
+ * It begins, set playing, once `frames` of its own rate wait to be played, a fifth of a second after it had the first of them at the latest, and at once where it is played out:
+ * till then it gives nothing and stands where it is. For one start; 0: with the first of them, as any other.
+ */
+void mg_voice_fill_first(mg_voice *v, u32 frames);
 void mg_voice_set_gain(mg_voice *v, float gain);
 /* Left and right, besides the gain: SoundPool's and AudioTrack's two volumes. Both 1 when made. */
 void mg_voice_set_gains(mg_voice *v, float left, float right);
@@ -106,6 +111,8 @@ void mg_audio_film_begins(void);
  * first voice. Any thread. The Java driver's sampler asks, to rest while the app is neither seen nor heard (drivers/mg_java.c).
  */
 bool mg_audio_heard_within(u32 ms);
+/* Whether something plays in Android's stream `stream` now, whichever of the app's ways of playing it is: a voice set playing that has sound to give, or ran out of it less than a tenth of a second ago. */
+bool mg_audio_stream_sounds(int stream);
 /* The tests' word: after how long with nothing played the mixer rests (megler_audio_host.rest), 3000 ms as Android's until then. */
 void mg_audio_rest_after(int ms);
 
@@ -120,6 +127,8 @@ typedef struct aa_stream mg_pcm;
 mg_pcm *mg_pcm_open(int rate, int channels, int format, int buffer_ms);
 /* At most `frames` frames written ahead (AudioTrack's buffer size), as many of them as it can hold: how many it holds. */
 int mg_pcm_buffer(mg_pcm *p, int frames);
+/* Played from its beginning -- never played yet, stopped or flushed -- it is heard once so many frames have been written (AudioTrack's start threshold: mg_voice_fill_first). */
+void mg_pcm_first(mg_pcm *p, int frames);
 int mg_pcm_write(mg_pcm *p, const void *frames, int count, bool wait);
 void mg_pcm_play(mg_pcm *p, bool play);
 void mg_pcm_flush(mg_pcm *p);
@@ -133,6 +142,7 @@ void mg_pcm_session(mg_pcm *p, int session);  /* its audio session (mg_voice_set
 u64 mg_pcm_position(mg_pcm *p);           /* frames played */
 u64 mg_pcm_heard(mg_pcm *p);              /* frames heard by now (mg_voice_heard) */
 int mg_pcm_pending(mg_pcm *p);            /* frames written and not yet heard */
+u32 mg_pcm_dry(mg_pcm *p);                /* how often it ran dry while it played (AudioTrack.getUnderrunCount) */
 void mg_pcm_close(mg_pcm *p);
 
 #define MG_AUDIO_RATE 44100

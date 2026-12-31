@@ -19,7 +19,7 @@
 #include <string.h>
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static char g_battery_said[120], g_network_said[120], g_sim_said[200];
+static char g_battery_said[120], g_network_said[120], g_sim_said[200], g_firmware_said[96];
 static bool g_asked;
 
 /* Whether `line` is news to the log and the core, and kept as what they know. */
@@ -33,12 +33,15 @@ static bool news(char *said, size_t cap, const char *line)
     return is;
 }
 
+/* Milliampere-hours of a cell, as BPS has them, in milliwatt-hours, as the core does; 0 where the phone does not say. */
+static int cell_mwh(int mah) { return mah != BATTERY_INVALID_VALUE && mah > 0 && mah < 100000 ? mah * 19 / 5 : 0; }
+
 static void tell_battery(battery_info_t *info)
 {
     megler_battery now;
     char line[120];
     const int level = battery_info_get_state_of_charge(info), charger = battery_info_get_charger_info(info), mv = battery_info_get_battery_voltage(info),
-              ma = battery_info_get_charger_max_input_current(info);
+              ma = battery_info_get_charger_max_input_current(info), mw = battery_info_get_battery_average_power(info), left = battery_info_get_battery_available_energy(info);
     const float degrees = battery_info_get_battery_temperature(info);
     memset(&now, 0, sizeof(now));
     now.present = battery_info_is_battery_present(info);
@@ -49,6 +52,12 @@ static void tell_battery(battery_info_t *info)
     now.status = charger == BATTERY_CHARGER_CHARGING ? 2 : charger == BATTERY_CHARGER_PLUGGED ? (now.level >= 100 ? 5 : 4) : now.present || charger == BATTERY_CHARGER_NONE ? 3 : 1;
     now.voltage_mv = mv > 2000 && mv < 6000 ? mv : 0;
     now.temperature = degrees > -60 && degrees < 120 ? (int)(degrees * 10) : INT_MIN;
+    /* (Below zero what the battery gives, here as there.) */
+    now.rate_known = mw != BATTERY_INVALID_VALUE && mw > -100000 && mw < 100000;
+    now.rate_mw = now.rate_known ? mw : 0;
+    now.remaining_mwh = left != BATTERY_INVALID_VALUE && left > 0 && left < 400000 ? left : 0;
+    now.full_mwh = cell_mwh(battery_info_get_battery_full_charge_capacity(info));
+    now.design_mwh = cell_mwh(battery_info_get_battery_design_capacity(info));
     megler_set_battery(&now);
     snprintf(line, sizeof(line), "%d %%, %s, %s", now.level,
              now.status == 2 ? "charging" : now.status == 3 ? "discharging" : now.status == 4 ? "not charging" : now.status == 5 ? "full" : "state unknown",
@@ -118,14 +127,19 @@ static void pps_json(const char *text, const char *attribute, const char *key, c
 
 static void tell_cellular(void)
 {
-    static const char card[] = "/pps/services/cellular/uicc/card0/", radio[] = "/pps/services/cellular/radioctrl/status_public";
-    char open_text[2048], own_text[2048], radio_text[2048], path[100], state[24], name[80], mcc[8], mnc[8], id[20], line[200];
+    static const char card[] = "/pps/services/cellular/uicc/card0/", radio[] = "/pps/services/cellular/radioctrl/status_public", modem[] = "/pps/services/radioctrl/modem0/status_public";
+    char open_text[2048], own_text[2048], radio_text[2048], modem_text[1024], firmware[96], path[100], state[24], name[80], mcc[8], mnc[8], id[20], line[200];
     megler_cellular now;
     snprintf(path, sizeof(path), "%sstatus_public", card);
     pps_read(path, open_text, sizeof(open_text));
     snprintf(path, sizeof(path), "%sstatus_private", card);
     pps_read(path, own_text, sizeof(own_text));
     pps_read(radio, radio_text, sizeof(radio_text));
+    /* The modem's firmware (by Alex Nguyen): "M8960A-AAAATCZM-6.1.02149  1  [Feb 04 2016 04:00:00]", of which its name is Android's baseband version, that of a phone of Google's having no spaces. */
+    pps_read(modem, modem_text, sizeof(modem_text));
+    pps_json(modem_text, "radio_device_info", "modem_fw_version", firmware, sizeof(firmware));
+    firmware[strcspn(firmware, " \t")] = 0;
+    megler_set_radio_version(firmware);
     pps_json(own_text, "uicc_state", "state", state, sizeof(state));
     pps_json(open_text, "home_carrier", "name_long", name, sizeof(name));
     if (!name[0]) pps_json(open_text, "home_carrier", "name_short", name, sizeof(name));
@@ -141,6 +155,20 @@ static void tell_cellular(void)
     if (now.sim_ready) snprintf(line, sizeof(line), "a SIM, %s%s%s, network type %d", name[0] ? name : "its operator not said", id[0] ? ", " : "", id, now.network_type);
     else snprintf(line, sizeof(line), "no SIM");
     if (news(g_sim_said, sizeof(g_sim_said), line)) player_log("phone: %s", line);
+    if (news(g_firmware_said, sizeof(g_firmware_said), firmware[0] ? firmware : "not said")) player_log("phone: the modem's firmware is %s", firmware[0] ? firmware : "not said");
+}
+
+/* megler_system_host.look_at_battery: an app asks what goes into the battery, once a second at the most. BPS is each thread's own. */
+void MEGLER_CB player_look_at_battery(void *user)
+{
+    battery_info_t *battery = NULL;
+    (void)user;
+    if (bps_initialize() != BPS_SUCCESS) return;
+    if (battery_get_info(&battery) == BPS_SUCCESS && battery) {
+        tell_battery(battery);
+        battery_free_info(&battery);
+    }
+    bps_shutdown();
 }
 
 static void *first_main(void *unused)

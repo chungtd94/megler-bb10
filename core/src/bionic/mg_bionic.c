@@ -294,6 +294,35 @@ void mg_gthreads_each(void (*fn)(mg_gthread *t, void *user), void *user)
     thread_unlock();
 }
 
+void mg_gthreads_doing_beside(u32 id)
+{
+    struct { u32 id; char name[32]; } of[24];
+    char part[32] = "", doing[300];
+    const char *end;
+    size_t len;
+    int i, n = 0;
+    thread_lock("mg_gthreads_doing_beside");
+    for (i = 1; i < (int)MG_COUNT(g_tid_thread) && !part[0]; i++) {
+        const mg_gthread *g = g_tid_thread[i];
+        if (g && g->sig_thread && mg_thread_number(g->sig_thread) == id) mg_strlcpy(part, g->name, sizeof(part));
+    }
+    end = strchr(part, ':');
+    len = end ? (size_t)(end - part) + 1 : strlen(part);
+    for (i = 1; i < (int)MG_COUNT(g_tid_thread) && len && n < (int)MG_COUNT(of); i++) {
+        const mg_gthread *g = g_tid_thread[i];
+        if (!g || !g->sig_thread || strncmp(g->name, part, len)) continue;
+        of[n].id = mg_thread_number(g->sig_thread);
+        mg_strlcpy(of[n++].name, g->name, sizeof(of[0].name));
+    }
+    thread_unlock();
+    for (i = 0; i < n; i++) {
+        u64 ran = 0, waited = 0;
+        if (!mg_thread_doing(of[i].id, doing, sizeof(doing))) continue;
+        mg_thread_spent(of[i].id, &ran, &waited);
+        mg_info("  %s (%u): %s; it has run %u ms and waited %u so far", of[i].name, (unsigned)of[i].id, doing, (unsigned)(ran / 1000000u), (unsigned)(waited / 1000000u));
+    }
+}
+
 /*
  * (Sent under the threads' lock, so that the thread cannot end and its record go meanwhile; mg_signal_send takes no lock of
  * the threads'. The caller's own thread is never sent to here: its handler would run under the lock.)
@@ -892,6 +921,18 @@ static MG_READS_STACKS void stacks_round(native_stack *stacks, int most, int *li
             last = w;
             found++;
         }
+        mg_info("%s", text);
+        ++*lines;
+        /* (What is further up of the app's own libraries: a wait of Megler's takes most of those fourteen, and who waits was not among them -- Unity's Swappy, for its next frame.) */
+        at = (size_t)snprintf(text, sizeof(text), "stacks: native thread %d further up, the app's libraries:", (int)s->tid);
+        for (found = 0; k < s->nwords && found < 24 && at + 64 < sizeof(text); k++) {
+            const mg_addr w = MG_CODE_ADDR(s->words[k]);
+            if (w < 0x10000 || w == last || !mg_ld_is_guest_code(w) || !code_at(w, where, sizeof(where))) continue;
+            at += mg_put(text + at, sizeof(text) - at, "%s %s", found ? "," : "", where);
+            last = w;
+            found++;
+        }
+        if (!found) continue;
         mg_info("%s", text);
         ++*lines;
     }
@@ -2211,10 +2252,32 @@ mg_gthread *mg_gthread_self(void)
 
 /* ------------------------------------------------------ system properties */
 
+/*
+ * Android's record of a property, laid out as its C library lays it out (bionic's struct prop_info), which is what __system_property_find gives. Libraries read one where
+ * it lies, past the functions: DexProtector's takes the value from 4 bytes into it, and was told of a device whose fingerprint is "uild.fingerprint" (WindTre 10.8) --
+ * what an app was given was the property's name alone.
+ *
+ * serial: the value's length in the top byte, below it a number two more at each change, odd while the value is being written. A value of 92 characters or more
+ * (Android has such ones for "ro." names only) lies `offset` bytes from the record, INFO_LONG says so, and the value's place has Android's words about it.
+ */
+typedef struct prop_info {
+    volatile u32 serial;
+    union {
+        char value[92];                /* PROP_VALUE_MAX */
+        struct {
+            char words[56];
+            u32 offset;
+        } at;
+    } u;
+    char name[4];                      /* the whole of it, however long */
+} prop_info;
+#define INFO_LONG 0x10000u
+static const char INFO_WORDS[] = "Must use __system_property_read_callback() to read";
+
 typedef struct prop {
-    char *name, *value;
+    prop_info *info;                   /* there for good; another one where a long value came to it or went */
+    char *value;
     char *before;                      /* the value it had before, for who has just been given it (mg_sysprop); it goes with the next */
-    u32 serial;
     struct prop *next;
 } prop;
 static prop *g_props;
@@ -2230,24 +2293,56 @@ int mg_bionic_fork_locks(mg_lock **out, int max)
     return n;
 }
 
+static prop *prop_of(const char *name)
+{
+    prop *p;
+    for (p = g_props; p && strcmp(p->info->name, name); p = p->next) {}
+    return p;
+}
+
+/* The value into the property's record: written over the one there as Android's C library does it, or into a new one (with g_prop_lock). */
+static void prop_write(prop *p, const char *name, const char *value)
+{
+    const size_t n = strlen(value), named = strlen(name) + 1;
+    const bool is_long = n >= sizeof(p->info->u.value);
+    prop_info *r = p->info;
+    if (r && !is_long && !(r->serial & INFO_LONG)) {
+        const u32 writing = r->serial | 1;
+        mg_atomic_xchg((volatile i32 *)&r->serial, (i32)writing);
+        memcpy(r->u.value, value, n + 1);
+        mg_atomic_xchg((volatile i32 *)&r->serial, (i32)((u32)n << 24 | ((writing + 1) & 0xFFFFFFu)));
+        return;
+    }
+    r = (prop_info *)mg_alloc(sizeof(*r) + named + (is_long ? n + 1 : 0));
+    memcpy(r->name, name, named);
+    if (is_long) {
+        memcpy(r->u.at.words, INFO_WORDS, sizeof(INFO_WORDS));
+        r->u.at.offset = (u32)(offsetof(prop_info, name) + named);
+        memcpy((char *)r + r->u.at.offset, value, n + 1);
+        r->serial = (u32)(sizeof(INFO_WORDS) - 1) << 24 | INFO_LONG;
+    } else {
+        memcpy(r->u.value, value, n + 1);
+        r->serial = (u32)n << 24;
+    }
+    /* (In the place of another one: a number that is not its, for who waits for a change by the property's name.) */
+    if (p->info) r->serial |= (p->info->serial + 2) & 0xFFFEu;
+    p->info = r;
+}
+
 void mg_sysprop_set(const char *name, const char *value)
 {
     prop *p;
     mg_lock_acquire(&g_prop_lock);
-    for (p = g_props; p; p = p->next) {
-        if (!strcmp(p->name, name)) {
-            free(p->before);
-            p->before = p->value;
-            p->value = mg_strdup(value);
-            p->serial++;
-            break;
-        }
-    }
-    if (!p) {
-        p = (prop *)mg_alloc(sizeof(*p));
-        p->name = mg_strdup(name);
+    p = prop_of(name);
+    if (p) {
+        free(p->before);
+        p->before = p->value;
         p->value = mg_strdup(value);
-        p->serial = 1;
+        prop_write(p, name, value);
+    } else {
+        p = (prop *)mg_alloc(sizeof(*p));
+        p->value = mg_strdup(value);
+        prop_write(p, name, value);
         p->next = g_props;
         g_props = p;
     }
@@ -2256,20 +2351,23 @@ void mg_sysprop_set(const char *name, const char *value)
     mg_futex_wake(&g_props_serial, true);
 }
 
-static prop *prop_of(const char *name)
-{
-    prop *p;
-    for (p = g_props; p && strcmp(p->name, name); p = p->next) {}
-    return p;
-}
-
-const char *mg_sysprop_info(const char *name)
+const void *mg_sysprop_info(const char *name)
 {
     prop *p;
     mg_lock_acquire(&g_prop_lock);
     p = prop_of(name);
     mg_lock_release(&g_prop_lock);
-    return p ? p->name : NULL;
+    return p ? p->info : NULL;
+}
+
+const char *mg_sysprop_info_name(const void *info) { return ((const prop_info *)info)->name; }
+
+int mg_sysprop_read(const char *name, char value[92])
+{
+    const char *v = mg_sysprop(name);
+    if (v && strlen(v) >= 92) v = INFO_WORDS;
+    mg_strlcpy(value, v ? v : "", 92);
+    return (int)strlen(value);
 }
 
 u32 mg_sysprop_serial(const char *name)
@@ -2279,7 +2377,7 @@ u32 mg_sysprop_serial(const char *name)
     if (!name) return (u32)g_props_serial;
     mg_lock_acquire(&g_prop_lock);
     p = prop_of(name);
-    s = p ? p->serial : 0;
+    s = p ? p->info->serial : 0;
     mg_lock_release(&g_prop_lock);
     return s;
 }
@@ -2291,17 +2389,13 @@ const char *mg_sysprop(const char *name)
     prop *p;
     const char *v = NULL;
     mg_lock_acquire(&g_prop_lock);
-    for (p = g_props; p; p = p->next) {
-        if (!strcmp(p->name, name)) {
-            v = p->value;
-            break;
-        }
-    }
+    p = prop_of(name);
+    if (p) v = p->value;
     mg_lock_release(&g_prop_lock);
     return v;
 }
 
-/* Names are immutable and entries are never removed. Capture the head under
+/* Records are never removed, nor their names changed. Capture the head under
  * the lock, then call guest code without the lock: callbacks may read or set
  * properties themselves. Properties added during traversal belong to the next call. */
 int mg_sysprop_foreach(void (*visit)(const void *, void *), void *cookie)
@@ -2311,7 +2405,7 @@ int mg_sysprop_foreach(void (*visit)(const void *, void *), void *cookie)
     mg_lock_acquire(&g_prop_lock);
     p = g_props;
     mg_lock_release(&g_prop_lock);
-    for (; p; p = p->next) visit(p->name, cookie);
+    for (; p; p = p->next) visit(p->info, cookie);
     return 0;
 }
 
@@ -2321,7 +2415,7 @@ const void *mg_sysprop_find_nth(unsigned index)
     mg_lock_acquire(&g_prop_lock);
     for (p = g_props; p && index; p = p->next) index--;
     mg_lock_release(&g_prop_lock);
-    return p ? p->name : NULL;
+    return p ? p->info : NULL;
 }
 
 /* The phone's time zone (mg_bionic.h). Kept here as well as in the property, because the properties' defaults are set later than a shell may speak. */
@@ -2331,6 +2425,7 @@ void mg_timezone_set(const char *id)
 {
     mg_strlcpy(g_timezone, id ? id : "", sizeof(g_timezone));
     mg_sysprop_set("persist.sys.timezone", g_timezone[0] ? g_timezone : "UTC");
+    mg_tz_changed();
 }
 
 const char *mg_timezone_id(void) { return g_timezone; }
@@ -2485,6 +2580,7 @@ void mg_bionic_init(void)
     if (g_inited) return;
     g_inited = true;
     default_props();
+    mg_stdio_init();
     mg_bionic_register(mg_tab_mem);
     mg_bionic_register(mg_tab_str);
     mg_bionic_register(mg_tab_wchar);

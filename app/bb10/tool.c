@@ -23,6 +23,7 @@
  *                                         screen"), whose program is the player with these arguments
  *   root <script>                         runs a shell script as root (see root_run) and prints what it printed
  *   same <file> <file>                    whether they have the same bytes: 0; 1 they have not, 2 they are one file by two names
+ *   pack <new ZIP> <folder> <name>...     these files and folders of that folder in one ZIP: all of Megler's logs, for a report
  *   root-check                            whether root is to be had, and how
  *   install <bar>                         installs a BAR through the Application Installer, as root
  *   uninstall <id>                        takes away the installed apps whose id starts <id>. (megler.<package>.)
@@ -37,8 +38,10 @@
  */
 #include "fetch.h"
 #include "untar.h"
+#include "zipout.h"
 #include "update.h"
 #include "player.h"
+#include "root.h"
 
 #include <bps/bps.h>
 #include <bps/mediacontroller.h>
@@ -193,96 +196,6 @@ static void base64(const uint8_t *p, size_t n, char *out, bool url)
         out[o++] = abc[v >> 18]; out[o++] = abc[(v >> 12) & 63]; out[o++] = abc[(v >> 6) & 63];
     }
     out[o] = 0;
-}
-
-/* -------------------------------------------------------------------------------------------------------------- ZIP */
-
-typedef struct zip_entry {
-    char name[256];
-    uint32_t crc, csize, size, offset;
-    uint16_t method;
-} zip_entry;
-
-typedef struct zip_out {
-    FILE *f;
-    zip_entry e[16];
-    int n;
-    bool failed;
-} zip_out;
-
-static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
-
-/* One file, deflated (as the packager does: method 8), its sizes known before its header. */
-static void zip_add(zip_out *z, const char *name, const uint8_t *data, size_t size)
-{
-    zip_entry *e;
-    uint8_t h[30];
-    uLongf cap = compressBound((uLong)size) + 64;
-    uint8_t *packed = (uint8_t *)malloc(cap);
-    z_stream st;
-    size_t nl = strlen(name);
-    if (z->failed || z->n >= 16 || !packed) { z->failed = true; free(packed); return; }
-    memset(&st, 0, sizeof(st));
-    /* (The player, 8 MB, quickly: at 9 it took the Leap 5 s for each app, for a package that is there for a moment.) */
-    if (deflateInit2(&st, size > 1u << 20 ? 1 : 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) { z->failed = true; free(packed); return; }
-    st.next_in = (Bytef *)data;
-    st.avail_in = (uInt)size;
-    st.next_out = packed;
-    st.avail_out = (uInt)cap;
-    if (deflate(&st, Z_FINISH) != Z_STREAM_END) { deflateEnd(&st); z->failed = true; free(packed); return; }
-    e = &z->e[z->n++];
-    snprintf(e->name, sizeof(e->name), "%s", name);
-    e->crc = (uint32_t)crc32(0, data, (uInt)size);
-    e->csize = (uint32_t)st.total_out;
-    e->size = (uint32_t)size;
-    e->method = 8;
-    e->offset = (uint32_t)ftell(z->f);
-    deflateEnd(&st);
-    memset(h, 0, sizeof(h));
-    put32(h, 0x04034b50);
-    put16(h + 4, 20);
-    put16(h + 8, e->method);
-    put16(h + 10, 0);
-    put16(h + 12, 0x21);
-    put32(h + 14, e->crc);
-    put32(h + 18, e->csize);
-    put32(h + 22, e->size);
-    put16(h + 26, (unsigned)nl);
-    if (fwrite(h, 1, 30, z->f) != 30 || fwrite(name, 1, nl, z->f) != nl || fwrite(packed, 1, e->csize, z->f) != e->csize) z->failed = true;
-    free(packed);
-}
-
-static bool zip_finish(zip_out *z)
-{
-    uint32_t start = (uint32_t)ftell(z->f), size = 0;
-    uint8_t h[46], end[22];
-    int i;
-    for (i = 0; i < z->n; i++) {
-        zip_entry *e = &z->e[i];
-        size_t nl = strlen(e->name);
-        memset(h, 0, sizeof(h));
-        put32(h, 0x02014b50);
-        put16(h + 4, 20);
-        put16(h + 6, 20);
-        put16(h + 10, e->method);
-        put16(h + 14, 0x21);
-        put32(h + 16, e->crc);
-        put32(h + 20, e->csize);
-        put32(h + 24, e->size);
-        put16(h + 28, (unsigned)nl);
-        put32(h + 42, e->offset);
-        if (fwrite(h, 1, 46, z->f) != 46 || fwrite(e->name, 1, nl, z->f) != nl) z->failed = true;
-        size += 46 + (uint32_t)nl;
-    }
-    memset(end, 0, sizeof(end));
-    put32(end, 0x06054b50);
-    put16(end + 8, (unsigned)z->n);
-    put16(end + 10, (unsigned)z->n);
-    put32(end + 12, size);
-    put32(end + 16, start);
-    if (fwrite(end, 1, 22, z->f) != 22) z->failed = true;
-    return !z->failed;
 }
 
 /* -------------------------------------------------------------------------------------------------------------- BAR */
@@ -488,99 +401,6 @@ static int tool_bar(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------------------------------------------------- root */
-
-/*
- * A shell script run as root. The rooted phone (AutoRoot, docs/ROOT-LEAP.md, /var/rootdata/use.root) has BB10's own
- * helpers that read commands from their input and run them as another user -- __root for root among them -- of which an
- * app may run some; which are there and which work from an app's sandbox is the phone's to say, so each is tried in turn,
- * a script's answer known by the marker it prints last. A process that is root already (over SSH) runs the script itself.
- */
-static const char *const ROOT_HELPERS[] = { "/base/bin/__root", "/usr/bin/__root", "/bin/__root", "/var/rootdata/__root",
-                                           "/base/bin/u_root", "/usr/bin/u_root", "/bin/u_root", "/var/rootdata/u_root", NULL };
-
-static int run_with_input(const char *program, char *const argv[], const char *input, char *out, size_t cap)
-{
-    int in[2], outp[2], status = -1;
-    pid_t pid;
-    posix_spawn_file_actions_t fa;
-    size_t got = 0;
-    if (pipe(in) != 0) return -1;
-    if (pipe(outp) != 0) { close(in[0]); close(in[1]); return -1; }
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, in[0], 0);
-    posix_spawn_file_actions_adddup2(&fa, outp[1], 1);
-    posix_spawn_file_actions_adddup2(&fa, outp[1], 2);
-    posix_spawn_file_actions_addclose(&fa, in[1]);
-    posix_spawn_file_actions_addclose(&fa, outp[0]);
-    if (posix_spawn(&pid, program, &fa, NULL, argv, environ) != 0) {
-        posix_spawn_file_actions_destroy(&fa);
-        close(in[0]); close(in[1]); close(outp[0]); close(outp[1]);
-        return -1;
-    }
-    posix_spawn_file_actions_destroy(&fa);
-    close(in[0]);
-    close(outp[1]);
-    if (input) {
-        size_t n = strlen(input);
-        if (write(in[1], input, n) != (ssize_t)n) { /* the helper ended early: what it said tells */ }
-    }
-    close(in[1]);
-    for (;;) {
-        char tmp[1024];
-        ssize_t n = read(outp[0], tmp, sizeof(tmp));
-        if (n <= 0) break;
-        if (out && got + 1 < cap) {
-            size_t take = (size_t)n < cap - 1 - got ? (size_t)n : cap - 1 - got;
-            memcpy(out + got, tmp, take);
-            got += take;
-        }
-    }
-    if (out) out[got] = 0;
-    close(outp[0]);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return status;
-}
-
-#define ROOT_MARK "MEGLER-ROOT-DONE"
-
-/* Runs `script` as root; its output (marker taken away) in `out`. Which way worked in *how ("self", a helper's path). */
-static bool root_run(const char *script, char *out, size_t cap, const char **how)
-{
-    static char text[8192];
-    char *full;
-    int i;
-    size_t n = strlen(script) + 128;
-    full = (char *)malloc(n);
-    snprintf(full, n, "%s\necho %s\nexit\n", script, ROOT_MARK);
-    if (geteuid() == 0) {
-        char *const argv[] = { "sh", NULL };
-        run_with_input("/bin/sh", argv, full, text, sizeof(text));
-        if (strstr(text, ROOT_MARK)) {
-            *strstr(text, ROOT_MARK) = 0;
-            if (out) snprintf(out, cap, "%s", text);
-            if (how) *how = "self";
-            free(full);
-            return true;
-        }
-    }
-    for (i = 0; ROOT_HELPERS[i]; i++) {
-        char *const argv[] = { (char *)ROOT_HELPERS[i], NULL };
-        if (access(ROOT_HELPERS[i], X_OK) != 0) continue;
-        run_with_input(ROOT_HELPERS[i], argv, full, text, sizeof(text));
-        if (strstr(text, ROOT_MARK)) {
-            *strstr(text, ROOT_MARK) = 0;
-            if (out) snprintf(out, cap, "%s", text);
-            if (how) *how = ROOT_HELPERS[i];
-            free(full);
-            return true;
-        }
-        player_log("root: %s did not run the script: %.300s", ROOT_HELPERS[i], text);
-    }
-    free(full);
-    if (out) snprintf(out, cap, "no way to root: none of BB10's root helpers ran a script for this process (uid %d)", (int)getuid());
-    if (how) *how = NULL;
-    return false;
-}
 
 static int tool_root(const char *script)
 {
@@ -1367,6 +1187,7 @@ int player_tool(int argc, char **argv)
     if (!strcmp(t, "root") && argc >= 3) return tool_root(argv[2]);
     if (!strcmp(t, "root-check")) return tool_root_check();
     if (!strcmp(t, "same") && argc >= 4) return tool_same(argv[2], argv[3]);
+    if (!strcmp(t, "pack") && argc >= 5) return player_pack(argv[2], argv[3], argv + 4, argc - 4);
     if (!strcmp(t, "install") && argc >= 3) return tool_install(argv[2]);
     if (!strcmp(t, "player-put") && argc >= 4) return tool_player_put(argv[2], argv[3]);
     if (!strcmp(t, "uninstall") && argc >= 3) return tool_uninstall(argv[2]);

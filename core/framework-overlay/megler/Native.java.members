@@ -8,8 +8,14 @@
     // The battery, asked of the core (mg_battery_read, core/src/run/mg_run.h), which is the one place that knows it: the
     // original's framework had a full battery written into the two classes that answer an app (megler.Broadcasts and
     // android.os.BatteryManager, both overlaid here to ask this instead).
-    /** level, scale, status, plugged, health, millivolts, tenths of a degree Celsius, present (1 or 0): the numbers of Android's ACTION_BATTERY_CHANGED. */
+    /**
+     * level, scale, status, plugged, health, millivolts, tenths of a degree Celsius, present (1 or 0): the numbers of Android's ACTION_BATTERY_CHANGED. Then what the
+     * phone measures: whether it does the current (1 or 0), the current into it in microamperes (below zero: out of it), and in microampere-hours what is in it, what it
+     * holds fully charged today and what it held when it was new, and what is in it in milliwatt-hours; 0: the phone does not say.
+     */
     public static native int[] battery();
+    /** The phone is asked anew what goes into the battery and what is in it, once a second at the most: before an app is told one of those. */
+    public static native void lookAtBattery();
     // Where the phone's sound goes, as the shell said it to the core (megler_set_audio_output, mg_audio_output_read): Android's
     // AudioDeviceInfo type of the output and its id; its name, "" for the phone's own (megler.AudioOutput).
     public static native int[] audioOutput();
@@ -32,6 +38,8 @@
     public static native int[] network();
     /** The microphone (megler_microphone_host): asked for at `rate` Hz in 1 or 2 channels, true when it hears; stopped;
      *  and what it heard, 16-bit samples, into `b` (blocking: until `n` are there) -- how many (core/src/drivers/mg_java.c). */
+    /** The microphone hears nothing for this app, whichever way it records, or hears again. */
+    public static native void micMute(boolean muted);
     public static native boolean micStart(int rate, int channels);
     public static native void micStop();
     public static native int micRead(short[] b, int off, int n, boolean blocking);
@@ -229,6 +237,14 @@
      * start the app again, a new process, for them (megler_restart_asked). `activity` is the first of them, for the log.
      */
     public static native void restartAsked(String activity);
+    /** How the app ended when it last ran: megler.h's MEGLER_ENDED_* (megler_run_config.ended_unseen; megler.KeptTask). */
+    public static native int howItEnded();
+    /** Whether the shell says such a thing at all: where it does not, no task is kept. */
+    public static native boolean keepsTasks();
+    /** The app is being brought back so (true): a fault of its native code from here on has it started again from its first page, until false. */
+    public static native void comesBack(boolean on);
+    /** Which Megler this is, by its package's number. */
+    public static native String meglerIs();
     /** The app's process is about to be killed (android.os.Process.killProcess, which then halts): it ends with the exit handlers
      *  of its native code not run, as SIGKILL ends it on Android (mg_guest_exit_now). */
     public static native void killing();
@@ -244,6 +260,12 @@
     public static native void processEnded(int scope);
     /** Descriptor `fd` is the process of class scope `scope`'s own from now on (0: the app's own), as one handed to it is: its end closes it. */
     public static native void fdProcess(int fd, int scope);
+    /** Whether the class loader made next goes without the app's compiled code (1; 2: where addresses are few; 0: over). */
+    public static native void shareCode(int how);
+    /** From now on, or no more: another thread may have the calling one leave a wait of its (Object.wait, Thread.sleep, and what is made of them) by leaveWait. One thread at a time. */
+    public static native void mayLeave(boolean on);
+    /** The thread that said so leaves the wait it is in now with `t` thrown out of it; false where it is in none. */
+    public static native boolean leaveWait(Throwable t);
     /**
      * The apps the phone has (megler_run_config.apps_dir), a line for each: package, launcher activity, label, version name,
      * version code, separated by tabs; null when the shell told none. megler.PhoneApps reads it.

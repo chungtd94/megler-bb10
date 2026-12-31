@@ -234,6 +234,9 @@ typedef struct decoder {
     int width, height;
     uint8_t *sets;
     size_t sets_size;
+    void *asked;                       /* the phone's decoder that was asked for and is not there yet (player_omx_ask), and those sets as they were then */
+    uint8_t *asked_sets;
+    size_t asked_size;
     /* What came since the last key frame of which the app has had a picture, that one first: another decoder goes on from there (take_over). */
     struct unit { uint8_t *data; size_t size; int64_t time_us; bool key; } *kept;
     int nkept, kept_cap, keys;
@@ -376,6 +379,25 @@ static void keep_unit(decoder *d, const uint8_t *data, size_t size, int64_t time
 
 static bool ffmpeg_open(decoder *d, const megler_codec_format *fmt);
 
+static void format_of(const decoder *d, megler_codec_format *fmt)
+{
+    memset(fmt, 0, sizeof(*fmt));
+    fmt->width = d->width;
+    fmt->height = d->height;
+    fmt->config = d->sets;
+    fmt->config_size = d->sets_size;
+}
+
+/* The phone's decoder asked for, for the stream as it is described by now. */
+static void ask_phone(decoder *d, const megler_codec_format *fmt, bool first)
+{
+    d->asked = player_omx_ask(fmt, first);
+    d->asked_size = 0;
+    free(d->asked_sets);
+    d->asked_sets = d->asked && d->sets_size ? (uint8_t *)malloc(d->sets_size) : NULL;
+    if (d->asked_sets) memcpy(d->asked_sets, d->sets, d->asked_size = d->sets_size);
+}
+
 static void *codec_open(void *user, int kind, const megler_codec_format *fmt)
 {
     decoder *d = (decoder *)calloc(1, sizeof(*d));
@@ -389,23 +411,18 @@ static void *codec_open(void *user, int kind, const megler_codec_format *fmt)
     if (kind == MEGLER_CODEC_H264 && player_omx_available()) {
         d->phone = true;
         if (fmt->config && fmt->config_size) unit_begins(d, fmt->config, fmt->config_size);
-        d->omx = player_omx_open(fmt);
+        ask_phone(d, fmt, true);
+        /* (One that is not there in a moment is taken at a key frame: phone_again.) */
+        if (d->asked && player_omx_answered(d->asked, true, &d->omx)) d->asked = NULL;
     }
     if (!d->omx && !ffmpeg_open(d, fmt)) {
+        if (d->asked) player_omx_unask(d->asked);
+        free(d->asked_sets);
         free(d->sets);
         free(d);
         return NULL;
     }
     return d;
-}
-
-static void format_of(const decoder *d, megler_codec_format *fmt)
-{
-    memset(fmt, 0, sizeof(*fmt));
-    fmt->width = d->width;
-    fmt->height = d->height;
-    fmt->config = d->sets;
-    fmt->config_size = d->sets_size;
 }
 
 static void queue_picture(decoder *d, picture *p)
@@ -460,10 +477,28 @@ static bool take_over(decoder *d)
     return true;
 }
 
-/* A key frame comes, and the phone's decoder is not being used, though it could: opened again, once what FFmpeg has is out. Where it is not had, FFmpeg's. */
+/*
+ * A key frame comes, and the phone's decoder is not being used, though it could. It is asked for, and FFmpeg goes on: the phone's comes in its own time (omx.c), and takes over at a key frame after that, once
+ * what FFmpeg has is out. Where there is neither, it is waited for a moment.
+ */
 static void phone_again(decoder *d)
 {
     megler_codec_format fmt;
+    void *omx = NULL;
+    bool there;
+    format_of(d, &fmt);
+    if (!d->asked) ask_phone(d, &fmt, false);
+    there = d->asked && player_omx_answered(d->asked, d->waits, &omx);
+    if (there) d->asked = NULL;
+    /* (One can fail as it waits here, with nothing but the configuration: 7 of 9 of the Passports' failures came within 0.13 s. FFmpeg goes on as if none had come.) */
+    if (omx && player_omx_failed(omx)) {
+        player_omx_abandon(omx);
+        omx = NULL;
+    }
+    if (!omx) {
+        if (d->waits) d->waits = !ffmpeg_open(d, &fmt);
+        return;
+    }
     if (d->ctx) {
         avcodec_send_packet(d->ctx, NULL);
         take_out(d);
@@ -472,10 +507,11 @@ static void phone_again(decoder *d)
         player_video_pool_done(&d->pool);          /* (the next one's pictures are of the same size: it takes these) */
     }
     d->drained = false;
-    format_of(d, &fmt);
-    d->omx = player_omx_open(&fmt);
-    if (d->omx) player_log("codec: the phone's decoder again, from a key frame on");
-    d->waits = !d->omx && !ffmpeg_open(d, &fmt);
+    d->waits = false;
+    d->omx = omx;
+    /* (Described anew since it was asked for: another size's pictures.) */
+    if (d->sets_size && (d->sets_size != d->asked_size || memcmp(d->sets, d->asked_sets, d->sets_size) != 0)) player_omx_push(omx, d->sets, d->sets_size, 0, true);
+    player_log("codec: the phone's decoder again, from a key frame on");
 }
 
 static bool ffmpeg_open(decoder *d, const megler_codec_format *fmt)
@@ -550,7 +586,7 @@ static bool MEGLER_CB c_push(void *user, void *dec, const uint8_t *data, size_t 
     (void)user;
     if (d->phone) {
         const int slice = unit_begins(d, data, size);
-        if (slice == 5 && !d->omx && (d->waits || player_omx_well())) phone_again(d);
+        if (slice == 5 && !d->omx && (d->waits || d->asked || player_omx_well())) phone_again(d);
         keep_unit(d, data, size, time_us, slice);
         if (d->waits) return true;
     }
@@ -739,7 +775,9 @@ static void codec_close(void *user, void *dec)
     decoder *d = (decoder *)dec;
     if (d->omx) player_omx_close(d->omx);
     d->omx = NULL;
+    if (d->asked) player_omx_unask(d->asked);
     c_flush(user, dec);
+    free(d->asked_sets);
     free(d->sets);
     free(d->kept);
     player_video_pool_done(&d->pool);

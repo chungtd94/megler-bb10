@@ -46,8 +46,8 @@ function IniSet([string]$name, [string]$value) {
 $keySrc = ''
 foreach ($k in @($Key, (Join-Path $here 'id_rsa4x'), (Ini 'Key'))) { if ($k -and (Test-Path $k -PathType Leaf)) { $keySrc = $k; break } }
 if (-not $keySrc) {
-    Write-Host (T 'Where is the root key of your phone (AutoRoot''s file id_rsa4x)? Drag the file here and press Enter:' `
-                  'Где ключ root вашего телефона (файл id_rsa4x из AutoRoot)? Перетащите файл сюда и нажмите Enter:')
+    Write-Host (T 'Where is the root key of your phone (AutoRoot''s file id_rsa4x; it is at https://bb10.root.sx/downloads/id_rsa4x)? Drag the file here and press Enter:' `
+                  'Где ключ root вашего телефона (файл id_rsa4x из AutoRoot; он есть на https://bb10.root.sx/downloads/id_rsa4x)? Перетащите файл сюда и нажмите Enter:')
     $keySrc = (Read-Host).Trim().Trim('"')
     if (-not $keySrc -or -not (Test-Path $keySrc -PathType Leaf)) { Fail (T 'No such file.' 'Такого файла нет.') }
     IniSet 'Key' $keySrc
@@ -132,6 +132,16 @@ echo "== Megler"; [ -n "$L" ] && cat $L/native/version.txt 2>/dev/null || echo "
 cat /pps/system/installer/registeredapps/applications 2>/dev/null | grep '^megler\.' | sed 's/::.*//; s/\.testDev.*//'
 '@ + "`n"
 
+# (The home screen lists unsigned apps with Development Mode on alone, and every app of Megler's is one.)
+function DevelopmentMode($lines) {
+    if (($lines -join ' ') -match 'dev_mode_enabled:b:false') {
+        Say ''
+        Say (T 'DEVELOPMENT MODE IS OFF on this phone: its home screen will show neither Megler nor the apps it makes. Turn it on: Settings > Security and Privacy > Development Mode.' `
+               'НА ТЕЛЕФОНЕ ВЫКЛЮЧЕН РЕЖИМ РАЗРАБОТЧИКА: на домашнем экране не будет ни Megler, ни его приложений. Включите его: «Настройки» > «Безопасность и конфиденциальность» > «Режим разработки».')
+        Say ''
+    }
+}
+
 switch ($Step) {
     'check' {
         $r = OnPhone ($common + $whatPhone + @'
@@ -145,6 +155,7 @@ echo "== instructions of its processor"; [ -x "$P" ] && { "$P" --tool version 2>
                    'У root этого телефона нет use.root: Megler откроется, но не сможет ставить приложения на домашний экран. Включается это в AutoRoot пустым файлом /var/rootdata/use.root и перезагрузкой; root тогда сможет попросить любое приложение телефона.')
             Say ''
         }
+        DevelopmentMode $r
         Say (T 'If you see the phone above, go on with 2-install.cmd.' 'Если телефон выше виден, продолжайте: 2-install.cmd.')
     }
     'install' {
@@ -193,6 +204,7 @@ rm -f /var/rootdata/megler-library.bar
         Say (T 'Done. Open Megler on the phone: it unpacks Android''s files at its first start (some minutes), then takes in what is in its inbox.' `
                'Готово. Откройте Megler на телефоне: при первом запуске он несколько минут распаковывает файлы Android, затем берёт приложения из входящих.')
         Say (T 'It asks once whether you want Google Play.' 'Один раз он спросит, нужен ли Google Play.')
+        DevelopmentMode (OnPhone 'grep -i dev_mode /pps/system/development/devmode 2>/dev/null' -Quiet)
     }
     'logs' {
         $dir = Join-Path $env:TEMP ('megler-bb10-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))

@@ -1,6 +1,6 @@
 core/ is Megler's shared core, taken whole from the megler-w10m repository, branch
-bb10-1226, commit 4ae0935f4 (2026-12-29): what Megler for Windows 10 Mobile is to have after
-0.1.0.1034 (its branch after-1031, 77ad24f96), merged with this port's own. With it came tools/build-tests.sh,
+bb10-next, commit 61d2c9869 (2026-12-31): what Megler for Windows 10 Mobile is to have after
+0.1.0.1046 (its branch after-1046, 72a063166), merged with this port's own. With it came tools/build-tests.sh,
 tools/build-framework.sh, tools/build-libcore-overlay.sh, tools/build-test-app.sh,
 tools/build-guest.sh, tools/build-pdfium.sh with tools/pdfium, tools/framework-access.py, tools/framework-sources.py,
 tools/framework-stub-bits.py, tools/framework-supertypes.py and

@@ -71,19 +71,30 @@ Page {
                 multiline: true
                 textStyle.base: SystemDefaults.TextStyles.SubtitleText
             }
+            // An app that Megler brings and the library has not (Android's Settings): there is nothing to do with it but this.
             Button {
+                visible: a.brought == true
+                text: megler.t("install.button")
+                horizontalAlignment: HorizontalAlignment.Fill
+                enabled: !megler.busy
+                onClicked: megler.installBrought(pkg)
+            }
+            Button {
+                visible: !a.brought
                 text: megler.t("bb10.open")
                 horizontalAlignment: HorizontalAlignment.Fill
                 enabled: a.runnable == true
                 onClicked: megler.open(pkg)
             }
             Button {
+                visible: !a.brought
                 text: a.home ? megler.t("bb10.home.again") : megler.t("bb10.home")
                 horizontalAlignment: HorizontalAlignment.Fill
                 enabled: a.runnable == true
                 onClicked: megler.installHome(pkg)
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.settings")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -103,6 +114,7 @@ Page {
                 textStyle.base: SystemDefaults.TextStyles.SubtitleText
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.clearCache")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -113,6 +125,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.clearData")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -134,6 +147,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.removeFromLibrary")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -145,6 +159,7 @@ Page {
             }
             // Data from a ZIP (the W10M shell's installDataZip): a game's OBB and Android/data, or a ZIP into /sdcard.
             Button {
+                visible: !a.brought
                 text: megler.t("app.dataZip")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -155,6 +170,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.sdcardZip")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -163,6 +179,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("app.sdcardRemove")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -173,6 +190,7 @@ Page {
                 }
             }
             Button {
+                visible: !a.brought
                 text: megler.t("bb10.log")
                 horizontalAlignment: HorizontalAlignment.Fill
                 onClicked: {
@@ -182,9 +200,11 @@ Page {
                 }
             }
             Header {
+                visible: !a.brought
                 title: megler.t("app.about")
             }
             Label {
+                visible: !a.brought
                 multiline: true
                 text: megler.t("app.about.version") + ": " + (a.version || "") + " (" + (a.versionCode || "") + ")\n"
                     + megler.t("app.about.abi") + ": " + (a.abi || megler.t("app.about.noAbi")) + "\n"
@@ -195,6 +215,7 @@ Page {
                     + (a.splits ? megler.t("app.about.splits") + ": " + megler.t("bb10.yes") + "\n" : "")
             }
             Label {
+                visible: !a.brought
                 multiline: true
                 text: megler.t("bb10.home.footer")
                 textStyle.base: SystemDefaults.TextStyles.SubtitleText

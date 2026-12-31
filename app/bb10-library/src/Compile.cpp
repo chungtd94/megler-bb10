@@ -10,6 +10,9 @@
  * library has nothing else to do, and with it in the background too. An app that is open is compiled too, and has its new code from its next start on (app/bb10/aot.c); while one is in front of
  * its user no compile begins (inFront below), and one that has begun stands still, or ends where the phone has not the memory for both, to be gone on with after it.
  *
+ * An app that has no code at all, just installed as a rule or updated, has it made twice: light first, quickened and verified alone, which is there in half the time and is what its start gains most
+ * by (its DEX files need not be inflated into memory each time), and then the whole, for which the first is no lost work: what the verifier found is taken.
+ *
  * Two at a time, where the phone has the memory: one thread does much of what a compile is once it takes the code of the last one (docs/ART-PLAN.md), and waits for the flash.
  */
 #include "Library.hpp"
@@ -56,6 +59,8 @@ QString Library::codeOf(const QString &package) const
 }
 
 static QString made(const QString &package) { return text(sharedPath("aot/" + package + "/made")); }
+/* What its light code is of, or was tried for (above). */
+static QString lightFile(const QString &package) { return sharedPath("aot/" + package + ".light"); }
 
 /* The data folder of a compile's process, which goes with it: a name of its own for each, as the last one's is still being taken away while the next begins. */
 static QString compileFolder(int which) { return sharedPath(QString("aot/work%1-%2").arg(which).arg(QDateTime::currentMSecsSinceEpoch(), 0, 36)); }
@@ -156,19 +161,30 @@ bool Library::roomForAnother(const QString &package) const
     return stat64("/proc", &memory) == 0 && qint64(memory.st_size) >= more;
 }
 
+/*
+ * Whether an app's first code is to be made before the whole: it has none for this very APK, the framework aside -- a compile after an update of Megler's takes what it can of the code there is, in a third of
+ * the time, and that is not to be put away for less.
+ */
+bool Library::lightFirst(const QString &package) const
+{
+    const QString code = codeOf(package), was = made(package);
+    if (text(lightFile(package)) == code) return false;
+    return was.isEmpty() || was.section(' ', -2) != code.section(' ', -2);
+}
+
 /* The apps of the home screen without it, put in the queue: at the library's start, and as it has nothing else to do. */
 void Library::compileMissing()
 {
-    QMultiMap<qint64, QString> none, other;
+    QMultiMap<qint64, QString> first, none, other;
     foreach (const QVariant &v, m_apps) {
         const QVariantMap a = v.toMap();
         const QString pkg = a.value("package").toString();
         if (!a.value("home").toBool() || compiling(pkg) || m_notCompiled.contains(pkg)) continue;
-        if (made(pkg) != codeOf(pkg)) none.insert(-usedLast(pkg), pkg);
+        if (made(pkg) != codeOf(pkg)) (lightFirst(pkg) ? first : none).insert(-usedLast(pkg), pkg);
         else if (wanted(pkg)) other.insert(-usedLast(pkg), pkg);
     }
-    /* (Those that have code and would start sooner with other after the ones that have none.) */
-    m_toCompile = QStringList(none.values()) + QStringList(other.values());
+    /* (Those that have code and would start sooner with other after the ones that have none; and before all of them those that have none of any kind.) */
+    m_toCompile = QStringList(first.values()) + QStringList(none.values()) + QStringList(other.values());
     if (m_toCompile.isEmpty() && !compilesNow() && recordsOf() != version()) {
         foreach (const QVariant &v, m_apps) {
             const QVariantMap a = v.toMap();
@@ -290,6 +306,8 @@ void Library::compileNext()
     if (!front.isEmpty()) args << "--beside" << front;
     if (!m_toCompile.isEmpty() || now) args << "--more";
     if (now) args << "--second";
+    c.light = lightFirst(pkg);
+    if (c.light) args << "--light";
     if (inPlace(pkg)) args << "--in-place";
     c.package = pkg;
     c.percent = -1;
@@ -299,7 +317,7 @@ void Library::compileNext()
     c.process->setProcessChannelMode(QProcess::MergedChannels);
     connect(c.process, SIGNAL(readyRead()), this, SLOT(onCompileOutput()));
     connect(c.process, SIGNAL(finished(int, QProcess::ExitStatus)), this, SLOT(onCompiled(int, QProcess::ExitStatus)));
-    log(QString("library: compile %1 (%2 more after it%3)").arg(pkg).arg(m_toCompile.size()).arg(now ? QString("; beside %1").arg(m_compiles[1 - which].package) : QString()));
+    log(QString("library: compile %1%2 (%3 more after it%4)").arg(pkg).arg(c.light ? ", its first code" : "").arg(m_toCompile.size()).arg(now ? QString("; beside %1").arg(m_compiles[1 - which].package) : QString()));
     nothingOfOurs();
     c.process->start(player(), args);
     emit statusChanged();
@@ -335,7 +353,14 @@ void Library::onCompiled(int code, QProcess::ExitStatus status)
     /* (The code an app had until now: aot.c's player_code_put.) */
     foreach (const QString &old, QDir(sharedPath("aot")).entryList(QStringList() << "work-*", QDir::Dirs)) takeAway(sharedPath("aot/" + old));
     if (status == QProcess::NormalExit && code == 1) log(QString("library: compile %1: failed, %2 MB free on the flash").arg(pkg).arg(freeSpace() >> 20));
-    if (status == QProcess::NormalExit && (code == 0 || code == 4 || (code == 1 && failed(pkg, true) >= FAILS_MOST))) {
+    if (status == QProcess::NormalExit && m_compiles[which].light && (code == 0 || code == 1)) {
+        /* (Its first code is there, or cannot be made: the whole is next, behind the other apps' first.) */
+        textTo(lightFile(pkg), codeOf(pkg));
+        int at = 0;
+        while (at < m_toCompile.size() && lightFirst(m_toCompile.at(at))) at++;
+        if (!m_toCompile.contains(pkg)) m_toCompile.insert(at, pkg);
+        m_askedBy.remove(pkg);
+    } else if (status == QProcess::NormalExit && (code == 0 || code == 4 || (code == 1 && failed(pkg, true) >= FAILS_MOST))) {
         /* (Compiled; or it cannot be: not tried again until the app or Megler is another.) */
         if (code != 1) QFile::remove(failsFile(pkg));
         /* (An app without code of its own has no such folder, and was asked for at every look.) */
@@ -372,6 +397,7 @@ void Library::onFront()
         m_compileWait->stop();
         compileNext();
     }
+    pushLook();
 }
 
 void Library::onBehind() { m_front = false; }

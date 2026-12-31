@@ -56,6 +56,12 @@ else echo "(no build/espeak/espeak-ng-data: the root goes without speech synthes
 # (PDFium, for the PDF files that apps show with Android's PdfRenderer: BlackBerry 10 has no reader of them for an app. tools/build-pdfium.sh.)
 if [ -f "$ROOT/build/pdfium/libmegler_pdf.so" ]; then cp "$ROOT/build/pdfium/libmegler_pdf.so" "$STAGE/lib/"
 else echo "(no build/pdfium/libmegler_pdf.so: PdfRenderer shows no PDF files -- tools/build-pdfium.sh)"; fi
+# (The time zones, of now and not Android 9's of 2018, whatever FROM has: core/timezones, as libcore and the C library read them, and ICU's own put into its data.)
+rm -f "$STAGE/usr/share/zoneinfo/tzdata" "$STAGE/usr/share/zoneinfo/tzlookup.xml"
+cp "$ROOT/core/timezones/tzdata" "$ROOT/core/timezones/tzlookup.xml" "$STAGE/usr/share/zoneinfo/"
+mv "$STAGE/usr/icu/icudt60l.dat" "$STAGE/usr/icu/icudt60l.dat.was"
+(cd "$ROOT" && python tools/make-timezones.py icu build/android-root/usr/icu/icudt60l.dat.was core/timezones build/android-root/usr/icu/icudt60l.dat)
+rm "$STAGE/usr/icu/icudt60l.dat.was"
 # (Android's colour emoji, Android 10's NotoColorEmoji.ttf -- under the SIL Open Font License, as the root's other fonts -- out of the SDK's
 # platforms/android-29: the phone's own font of them is of 2013 and has no flags. Windows 10 Mobile has one of its own.)
 EMOJI="${MEGLER_EMOJI_FONT:-$(cygpath -u "${USERPROFILE:-$HOME}" 2>/dev/null || echo "$HOME")/Documents/platforms/android-29/data/fonts/NotoColorEmoji.ttf}"

@@ -150,7 +150,7 @@ as its file has it, and Linux's system calls in it.
 `omxdec` the phone's H.264 decoder; `videounder`, `turnprobe` windows under windows, and turned ones; `shape` what its fonts can do.
 
 **Looking at a running app from outside.** `threadprof` where a thread is, every 2 ms; `stackof` its stack; `whocpu`, `whoruns` who has
-the processors; `vmtime` the kernel's page faults in time.
+the processors; `busyof` an app's busiest threads and their stacks at once, `spinwatch` the same at the moment two of them keep both processors; `vmtime` the kernel's page faults in time.
 
 **A stream of sound** (`qsastart`, `qsadelay`; the preferred device, block mode, fragments of 21 ms of the hardware's). It goes one of two ways: evenly,
 with nothing for the writer to wait for but its turn; or with the queue running empty every 128 ms, the writer standing still for all of it. Begun at the first data (SND_PCM_START_DATA)

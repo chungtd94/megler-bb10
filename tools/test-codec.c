@@ -16,9 +16,11 @@ static int g_checks, g_failed, g_quiet = 1;
 
 /* ----------------------------------------------------------------------------------------------- what codec.c asks of the player */
 
+static int g_went_on;                        /* how often FFmpeg took over from one of the phone's */
 void player_log(const char *fmt, ...)
 {
     va_list ap;
+    if (strstr(fmt, "FFmpeg goes on where")) g_went_on++;
     if (g_quiet) return;
     va_start(ap, fmt);
     printf("    ");
@@ -89,6 +91,10 @@ void player_omxenc_bits(void *e, int bits) { (void)e; (void)bits; }
 enum { NOT_ASKED = -2, WELL = -1 };
 static int g_plan[8], g_plans, g_opened, g_abandoned, g_open_now;
 static bool g_there = true, g_well, g_stops, g_no_end;
+/* How often one that was asked for is said to be still to come (STANDS: always); those asked for and neither had nor let go of. */
+enum { STANDS = 1 << 30 };
+static int g_late, g_asked_now, g_left;
+static bool g_dead;                          /* they have failed by the time they come */
 
 typedef struct phone {
     decoder d;                               /* FFmpeg's, for its pictures */
@@ -99,7 +105,7 @@ typedef struct phone {
 bool player_omx_available(void) { return g_there; }
 bool player_omx_well(void) { return g_well; }
 
-void *player_omx_open(const megler_codec_format *fmt)
+static void *phone_open(const megler_codec_format *fmt)
 {
     const int plan = g_opened < g_plans ? g_plan[g_opened] : WELL;
     phone *p;
@@ -114,12 +120,47 @@ void *player_omx_open(const megler_codec_format *fmt)
     return p;
 }
 
+typedef struct ask { phone *p; int late; } ask;
+void *player_omx_ask(const megler_codec_format *fmt, bool first)
+{
+    ask *a = (ask *)calloc(1, sizeof(*a));
+    (void)first;
+    a->p = (phone *)phone_open(fmt);
+    if (a->p) a->p->failed = g_dead;
+    a->late = g_late;
+    g_asked_now++;
+    return a;
+}
+bool player_omx_answered(void *what, bool wait, void **dec)
+{
+    ask *a = (ask *)what;
+    (void)wait;
+    if (a->late > 0) {
+        if (a->late != STANDS) a->late--;
+        return false;
+    }
+    *dec = a->p;
+    free(a);
+    g_asked_now--;
+    return true;
+}
+void player_omx_close(void *dec);
+void player_omx_unask(void *what)
+{
+    ask *a = (ask *)what;
+    if (a->p) player_omx_close(a->p);
+    free(a);
+    g_asked_now--;
+    g_left++;
+}
+
 bool player_omx_failed(void *dec) { return ((phone *)dec)->failed; }
 
 bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_us, bool config)
 {
     phone *p = (phone *)dec;
     (void)config;
+    if (p->failed) return false;
     if (p->fails_at >= 0 && p->fed >= p->fails_at) {
         p->failed = !g_stops;
         return false;
@@ -330,6 +371,57 @@ static void film_test(const char *path)
     got = ends(d, g_got, play(f, d, 0, f->n, 99, 0, g_got, 0));
     c_close(NULL, d);
     CHECK(same(g_got, got, g_want, want, "had later", 0) && g_opened == 2, "opened %d", g_opened);
+    /* One that was asked for comes later: at the first unit, at a key frame after the one it was asked at, or never (0.1.0.83 on a Passport: the app's thread stood in it, and the video with it). */
+    for (k = 0; k < f->n; k += 7) {
+        int late;
+        for (late = 0; late < 4; late++) {
+            const int had = g_left;
+            g_well = true;
+            g_late = 0;
+            plan(k, WELL, WELL);
+            if (late == 3) g_late = STANDS;
+            d = open_for(f);                       /* (late: FFmpeg from the beginning, the phone's asked for once) */
+            g_late = late == 0 ? 1 : late == 1 ? 2 : STANDS;
+            got = ends(d, g_got, play(f, d, 0, f->n, 99, 0, g_got, 0));
+            c_close(NULL, d);
+            CHECK(same(g_got, got, g_want, want, "it comes late", k * 10 + late) && !g_asked_now && g_left - had <= 1 && g_opened <= 1 + keys, "late %d, at %d: opened %d, asked for %d, left %d", late, k,
+                  g_opened, g_asked_now, g_left - had);
+            if (late == 3) CHECK(g_opened == 1 && !g_abandoned && g_left == had + 1, "one that stands: opened %d, left %d", g_opened, g_left - had);
+            if (late == 2 && k < second) CHECK(g_opened == 2 && g_abandoned == 1 && g_left == had + 1, "the next one stands: opened %d, given up %d, left %d", g_opened, g_abandoned, g_left - had);
+            if (late == 0 && k < second && keys > 2) CHECK(g_opened == 2 && g_abandoned == 1 && g_left == had, "it is there at the third key frame: opened %d, given up %d, left %d", g_opened, g_abandoned, g_left - had);
+        }
+    }
+    /* ... or comes, and has failed as it waited, with its configuration alone: FFmpeg goes on undisturbed, nothing is decoded anew, and the next one is asked for at a later key frame. */
+    for (k = 1; k < 4; k++) {
+        g_well = true;
+        g_late = k;
+        g_dead = true;
+        g_went_on = 0;
+        plan(WELL, WELL, WELL);
+        d = open_for(f);
+        got = ends(d, g_got, play(f, d, 0, f->n, 99, 0, g_got, 0));
+        c_close(NULL, d);
+        CHECK(same(g_got, got, g_want, want, "it failed as it waited", k) && !g_asked_now && !g_went_on && g_abandoned == (1 + keys) / (k + 1), "late %d: FFmpeg took over %d times, given up %d", k, g_went_on, g_abandoned);
+    }
+    g_dead = false;
+    /* ... with a flush meanwhile, and the app closing the decoder while it is still to come. */
+    for (k = 0; k < 20; k += 3) {
+        int from = 0;
+        while (from < want && g_want[from].time_us != f->u[second].time_us) from++;
+        g_late = k & 1 ? 1 : STANDS;
+        plan(WELL, WELL, WELL);
+        d = open_for(f);
+        play(f, d, 0, k, 99, 0, g_got, 0);
+        c_flush(NULL, d);
+        got = ends(d, g_got, play(f, d, second, f->n, 99, 0, g_got, 0));
+        c_close(NULL, d);
+        CHECK(same(g_got, got, g_want + from, want - from, "a flush while it comes", k) && !g_asked_now, "at %d", k);
+        d = open_for(f);
+        play(f, d, 0, k, 0, 0, g_got, 0);
+        c_close(NULL, d);
+        CHECK(!g_asked_now, "closed at %d: %d asked for", k, g_asked_now);
+    }
+    g_late = 0;
     /* Its end does not come out. */
     g_well = false;
     g_no_end = true;

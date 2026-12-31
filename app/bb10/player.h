@@ -55,6 +55,7 @@ void *mg_java_webview_fence(int id);
 bool player_window_gl(int width, int height);
 /* The GPU's window covers the app's own from its first frame on: what the player keeps for that one goes (window.c). */
 void player_window_covered(void);
+void player_window_again(void);
 /* A window's buffers of `size`, shown over all of it, and its own size as the app is held (window.c). */
 bool player_window_shape(screen_window_t win, const int size[2]);
 
@@ -84,7 +85,7 @@ megler_audio_host player_audio_host(void);
 void player_audio_path(const char *path);                                   /* the device the phone's sound goes to, by its path (devices.c) */
 void player_volume_apply(void);
 
-/* devices.c: sensors, location and microphone; the main loop applies what is wanted and hands over the events. */
+/* devices.c: sensors and location, mic.c: the microphone; the main loop applies what is wanted and hands over the events. */
 #include <bps/bps.h>
 bool player_turn_event(bps_event_t *ev);
 megler_sensor_host player_sensor_host(void);
@@ -117,12 +118,22 @@ typedef struct player_bitmap_shader {
     int w, h, tile;
 } player_bitmap_shader;
 bool player_shader_bitmap(const void *shader, player_bitmap_shader *out);
+/* A program of the app's own (megler_gfx_host.shader_program), for gpu.c: which of gpu.c's it is, the drawing's coordinates to its own, and its uniforms' values, one after another. */
+typedef struct player_program {
+    int number;
+    double inv[6];
+    const float *values;
+} player_program;
+void *player_shader_program_new(const megler_gfx_program *p, int number);
+bool player_shader_program(const void *shader, player_program *out);
 bool player_shader_image(const void *shader, megler_gfx_image *out);
 /* drawbench.c: --tool drawbench, the stand-in's costliest calls in TikTok's feed timed. */
 int player_drawbench(void);
-/* omx.c: H.264 by the phone's own decoder (BB10's OpenMAX IL), codec.c's before FFmpeg; NULL from open where not had. */
+/* omx.c: H.264 by the phone's own decoder (BB10's OpenMAX IL), codec.c's before FFmpeg. It is asked for, and comes in its own time, or not at all: whoever asks waits for a moment at the most. */
 bool player_omx_available(void);
-void *player_omx_open(const megler_codec_format *fmt);
+void *player_omx_ask(const megler_codec_format *fmt, bool first);
+bool player_omx_answered(void *ask, bool wait, void **dec);   /* false: still to come. Else *dec, NULL where it was not had; and `ask` is no more */
+void player_omx_unask(void *ask);
 bool player_omx_push(void *dec, const uint8_t *data, size_t size, int64_t time_us, bool config);
 bool player_omx_drain(void *dec);        /* the end of the stream: every picture is there. False: they did not come */
 void *player_omx_pull(void *dec, megler_codec_picture *out);
@@ -132,6 +143,8 @@ bool player_omx_failed(void *dec);       /* it takes nothing more: another is to
 void player_omx_abandon(void *dec);      /* and that one is let go of, by a thread of its own: it may take seconds */
 bool player_omx_well(void);              /* the phone's decoder is worth another try: it has not failed just now */
 void player_omx_end(void);               /* the process ends: the decoders still open are the phone's again */
+bool player_omx_stands(void);            /* a thread of ours stands in the phone's video service */
+void player_omx_leave(void);             /* the last thing before its _exit: the app's memory given back, where the phone's video service keeps the process from ending */
 void player_omx_close(void *dec);
 bool player_own_flag(const char *name);  /* a flag in the app's own folder: <data>/flags/<name> */
 /* omxenc.c: the phone's own H.264 encoder, as megler_codec_host has an encoder. */
@@ -151,9 +164,23 @@ megler_wifi_host player_wifi_host(void);
 megler_bluetooth_host player_bluetooth_host(void);
 void player_devices_apply(void);
 bool player_devices_event(bps_event_t *ev);
+/* pushed.c: the messages Google sent this app, where megler-push takes them in. */
+void player_push_begin(const char *package, const char *storage);
+void player_push_look(void);
+bool player_push_asked(void);
+void player_push_alone(void);
+bool player_push_give_way(pid_t other, pid_t (*holder)(void));
+bool player_hub_show(const char *key, const char *title, const char *text, int how);
+void player_hub_read(const char *key);
+bool player_hub_pressed(char *key, size_t cap);
+void player_notice_pressed(const char *key);     /* notices.c */
+/* location.c: the phone's location (LocationManager), of which devices.c's two are asked. */
+void player_location_apply(void);
+bool player_location_event(bps_event_t *ev);
 bool player_volume_event(bps_event_t *ev);
 /* The phone's battery, network and SIM, told the core before the app starts (begin, told) and as they change (phone.c). */
 void player_phone_begin(void);
+void MEGLER_CB player_look_at_battery(void *user);
 void player_phone_told(void);
 void player_phone_apply(void);
 bool player_phone_event(bps_event_t *ev);
@@ -233,9 +260,16 @@ void player_keys_try(float x1, float y1, float x2, float y2, int ms);
 /* input.c: a mouse, a game controller, a keyboard of keys. */
 void player_input_begin(void);
 bool player_input_screen(screen_event_t sev, int type);
-bool player_input_key(screen_event_t sev);
+bool player_input_key(screen_event_t sev, int extra);   /* `extra`: more of Android's meta than the phone's modifiers say */
+bool player_input_android_key(int key, bool down, int mods, int extra);
+int player_android_key(unsigned c, int *extra);         /* a character's; 0: none */
 int player_key_norm(int sym, int cap);
 bool player_has_keys(void);                 /* the phone has keys of its own */
+/* capsule.c: what the phone's own Shift and Alt have the next key be, shown in the picture's corner (keyboard.c says it, gpu.c draws it). */
+enum { PLAYER_CAPSULE_NONE, PLAYER_CAPSULE_SHIFT, PLAYER_CAPSULE_SHIFT_LOCKED, PLAYER_CAPSULE_ALT, PLAYER_CAPSULE_ALT_LOCKED, PLAYER_CAPSULE_SIDE = 72 };
+void player_capsule_state(int state);
+int player_capsule_wanted(void);
+bool player_capsule_picture(int state, uint32_t *px);   /* PLAYER_CAPSULE_SIDE pixels each way, 0xAARRGGBB, the colours times alpha */
 /* keyboard.c: the screen kept on while the app asks (megler_display_host), or under the flag keep-awake. */
 megler_display_host player_display_host(void);
 void player_awake_apply(void);

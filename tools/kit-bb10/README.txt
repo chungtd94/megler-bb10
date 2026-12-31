@@ -8,8 +8,11 @@ What it needs
   - A BlackBerry 10 phone ROOTED with AutoRoot (10.3.3.3216 is what this was tried on), its options use.root and use.sshd on;
     use.berrycore is not needed. Without root the phone refuses this package: it is not signed, for BlackBerry's signing servers are gone. By USB it needs BlackBerry's driver on the PC (BlackBerry Link has it);
     by Wi-Fi nothing.
+  - DEVELOPMENT MODE ON, before you install: on the phone, Settings > Security and Privacy > Development Mode. Without it the home screen
+    shows neither Megler nor the apps it makes.
   - 2.5 GB of free space. 2 GB of memory; on a phone with less, big apps will not run.
-  - A Windows 10 or 11 PC with OpenSSH, and your phone's root key (AutoRoot's file id_rsa4x). The key is not in this kit.
+  - A Windows 10 or 11 PC with OpenSSH, and your phone's root key: AutoRoot's file id_rsa4x. It is not in this kit. It is among the
+    downloads of AutoRoot's own site, https://bb10.root.sx (https://bb10.root.sx/downloads/id_rsa4x), unless you gave your phone another.
     The scripts keep a copy of it in %LOCALAPPDATA%\megler-bb10, which only you can read, for Windows' ssh takes no other.
 Made on a Leap (STR100-2). From any other model your 3-logs.cmd is what helps most.
 You do this at your own risk. The kit writes to Megler's own folders and installs one app; it changes no setting of the phone.
@@ -41,8 +44,11 @@ Megler запускает приложения Android на BlackBerry 10 без
   - Телефон BlackBerry 10 с ROOT от AutoRoot (проверено на 10.3.3.3216) с включёнными use.root и use.sshd; use.berrycore не нужен.
     Без root телефон откажется: пакет не подписан, серверов
     подписи BlackBerry больше нет. По USB нужен драйвер BlackBerry на ПК (он есть в BlackBerry Link), по Wi-Fi ничего не нужно.
+  - ВКЛЮЧЁННЫЙ РЕЖИМ РАЗРАБОТЧИКА, до установки: на телефоне «Настройки» > «Безопасность и конфиденциальность» > «Режим разработки».
+    Без него на домашнем экране не будет ни Megler, ни его приложений.
   - 2,5 ГБ свободного места. 2 ГБ памяти; если меньше, большие приложения не пойдут.
-  - ПК с Windows 10 или 11 и OpenSSH и ключ root вашего телефона (файл id_rsa4x из AutoRoot). В наборе ключа нет.
+  - ПК с Windows 10 или 11 и OpenSSH и ключ root вашего телефона: файл id_rsa4x из AutoRoot. В наборе его нет. Он лежит среди загрузок
+    на сайте самого AutoRoot, https://bb10.root.sx (https://bb10.root.sx/downloads/id_rsa4x), если вы не дали телефону другой.
     Скрипты держат его копию в %LOCALAPPDATA%\megler-bb10, читать её можете только вы: иначе ssh в Windows ключ не примет.
 Сделано на Leap (STR100-2). С любой другой модели больше всего поможет ваш 3-logs.cmd. Всё это на ваш риск. Набор пишет в папки Megler и ставит одно приложение; настройки телефона он не меняет.
 

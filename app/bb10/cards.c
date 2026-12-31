@@ -1354,6 +1354,14 @@ bool player_cards_event(bps_event_t *ev)
             }
             return true;
         }
+        if (id && !strcmp(id, "megler.map")) {
+            if (err) {
+                char *more = NULL;
+                player_log("open: the phone's maps did not take it (%s): opened as they are (%s)", err, navigator_invoke("maps://", &more) == BPS_SUCCESS ? "asked" : more ? more : "refused");
+                bps_free(more);
+            }
+            return true;
+        }
         if (!id || (strcmp(id, "megler.card") && strcmp(id, "megler.share") && strcmp(id, "megler.open") && strcmp(id, "megler.uninstall"))) return false;
         if (err && strcmp(id, "megler.card")) {
             player_log("%s: the phone said %s", id + 7, err);

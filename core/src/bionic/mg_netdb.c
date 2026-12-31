@@ -131,16 +131,16 @@ static int hexval(char c)
     return -1;
 }
 
-/* inet_pton's IPv4: exactly four decimal parts, none with a leading zero (as bionic's). */
+/* inet_pton's IPv4: exactly four decimal parts, zeros before them or not (as bionic's: "010" is ten). */
 static bool parse_v4(const char *s, u8 out[4])
 {
     int part = 0, digits = 0;
     u32 v = 0;
     for (;; s++) {
         if (*s >= '0' && *s <= '9') {
-            if (digits && !v) return false;
             v = v * 10 + (u32)(*s - '0');
-            if (v > 255 || ++digits > 3) return false;
+            digits = 1;
+            if (v > 255) return false;
         } else if (*s == '.' || !*s) {
             if (!digits || part > 3) return false;
             out[part++] = (u8)v;
@@ -327,7 +327,7 @@ static int g_inet_aton(const char *s, u32 *out)
             s++;
             continue;
         }
-        if (*s && *s != ' ' && *s != '\t' && *s != '\n') return 0;
+        if (*s) return 0;       /* (a space after it too, in bionic) */
         break;
     }
     switch (n) {
@@ -1369,8 +1369,8 @@ static const char *eai_text(int code)
     static const char *const text[] = {
         "Success", "Address family for hostname not supported", "Temporary failure in name resolution", "Invalid value for ai_flags",
         "Non-recoverable failure in name resolution", "ai_family not supported", "Memory allocation failure", "No address associated with hostname",
-        "Name or service not known", "Servname not supported for ai_socktype", "ai_socktype not supported", "System error",
-        "Invalid value for hints", "Resolved protocol is unknown", "Argument buffer overflow",
+        "hostname nor servname provided, or not known", "servname not supported for ai_socktype", "ai_socktype not supported",
+        "System error returned in errno", "Invalid value for hints", "Resolved protocol is unknown", "Argument buffer overflow",
     };
     return code >= 0 && code < (int)MG_COUNT(text) ? text[code] : "Unknown error";
 }
@@ -1404,6 +1404,25 @@ static void said_location_server(const char *name, int e, int count)
 }
 
 /*
+ * Google's servers for cloud messages, where another process has this phone's connection to them (megler_set_push_elsewhere): Google lets a phone have one, and ends the
+ * one before as another is made. Google Play services in the app hear that there is no such name, and ask less and less often.
+ */
+static volatile i32 g_push_elsewhere;
+
+void mg_net_push_elsewhere(bool on)
+{
+    if (mg_atomic_xchg(&g_push_elsewhere, on) != (i32)on)
+        mg_info("network: %s", on ? "the phone's connection for cloud messages is another process's: Google Play services make none here" : "Google Play services may have the connection for cloud messages here");
+}
+
+static bool push_server(const char *name)
+{
+    const char *at = g_push_elsewhere ? strstr(name, "mtalk") : NULL;
+    const size_t n = strlen(name);
+    return at && n > 11 && !strcmp(name + n - 11, ".google.com");
+}
+
+/*
  * The addresses of a name for getaddrinfo and gethostbyname: a number, one of
  * the names Android knows without asking, or the host's resolver's answer.
  * `numeric_only`: AI_NUMERICHOST. 0 and a malloc'd array, or an EAI_* code.
@@ -1418,7 +1437,7 @@ static int addresses_of(const char *node, int family, bool numeric_only, bool ad
     if (numeric_host(node, &known[0])) {
         if ((family == G_AF_INET && known[0].family != MG_AF_INET) || (family == G_AF_INET6 && known[0].family != MG_AF_INET6)) return G_EAI_NONAME;
         n = 1;
-    } else if (numeric_only) {
+    } else if (numeric_only || push_server(node)) {
         return G_EAI_NONAME;
     } else if ((n = known_name(node, family, known)) != 0) {
         if (n < 0) return G_EAI_NODATA;
@@ -1803,7 +1822,8 @@ static int g_gethostbyaddr_r(const void *addr, u32 len, int af, g_hostent *ent, 
 static const char *g_hstrerror(int code)
 {
     switch (code) {
-    case 0: return "No error";
+    case -1: return "Resolver internal error";
+    case 0: return "Resolver Error 0 (no error)";
     case G_HOST_NOT_FOUND: return "Unknown host";
     case G_TRY_AGAIN: return "Host name lookup failure";
     case G_NO_RECOVERY: return "Unknown server error";

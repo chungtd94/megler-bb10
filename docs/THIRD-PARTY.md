@@ -15,6 +15,7 @@ own licence; the texts are in `licenses/`. Where a licence asks for the source, 
 | libjpeg-turbo 1.5.3: JPEG | IJG, BSD-3, zlib. This software is based in part on the work of the Independent JPEG Group | `app/bb10/libjpeg-turbo` |
 | libwebp | BSD-3 | https://chromium.googlesource.com/webm/libwebp |
 | libxaac: AAC, xHE-AAC | Apache-2.0 | `core/third_party/libxaac` |
+| libopus 1.5.2, its decoder: Opus | BSD-3 | `core/third_party/opus`, from https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz |
 | VisualOn's AAC encoder, as Android 8.1 had it: apps' recordings | Apache-2.0 | `core/third_party/vo-aacenc` |
 | stb_vorbis 1.22 | public domain or MIT | `core/third_party/stb_vorbis` |
 | zlib 1.3.2 | zlib | `core/third_party/zlib` |
@@ -27,6 +28,7 @@ own licence; the texts are in `licenses/`. Where a licence asks for the source, 
 | What | Licence | Source |
 | --- | --- | --- |
 | Android 9: framework, resources, ART, native libraries, Settings | Apache-2.0 | https://android.googlesource.com, tag `android-9.0.0_r47`; ART and libcore changed by the W10M repository's `tools/android9-art.sh` |
+| libphonenumber, as Android 14 has it: phone numbers and what each country's are like | Apache-2.0 | https://android.googlesource.com/platform/external/libphonenumber, `core/framework-overlay/com/android/i18n/phonenumbers` |
 | Android's core Java classes, of OpenJDK 8 | GPL-2.0 with the Classpath exception (below) | https://android.googlesource.com/platform/libcore |
 | Android System WebView: Chromium | BSD-3 and others | https://chromium.googlesource.com/chromium/src |
 | BoringSSL | OpenSSL and ISC | https://boringssl.googlesource.com/boringssl |

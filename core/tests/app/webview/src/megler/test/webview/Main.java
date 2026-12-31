@@ -606,6 +606,14 @@ public class Main extends Activity {
             }
             return true;
         }
+        if (besideIn != null && e.getKeyCode() == android.view.KeyEvent.KEYCODE_F10) {
+            if (e.getAction() == android.view.KeyEvent.ACTION_UP) besideOver();
+            return true;
+        }
+        if (rowIn != null && e.getKeyCode() == android.view.KeyEvent.KEYCODE_F10) {
+            if (e.getAction() == android.view.KeyEvent.ACTION_UP) rowOver();
+            return true;
+        }
         // (The mouse's steps: F10 the wheel over the list, F9 the page taller than its WebView.)
         if (mouseWeb != null && (e.getKeyCode() == android.view.KeyEvent.KEYCODE_F10 || e.getKeyCode() == android.view.KeyEvent.KEYCODE_F9)) {
             if (e.getAction() == android.view.KeyEvent.ACTION_UP) {
@@ -865,7 +873,9 @@ public class Main extends Activity {
 
     /**
      * Run a moment after the page's first picture. Chromium takes no touch of a page before that (DropInputEventsBeforeFirstPaint), and on a busy
-     * machine it comes well after onPageFinished: the test's tap on the file input was lost there, one run in some.
+     * machine it comes well after onPageFinished: the test's tap on the file input was lost there, one run in some. (The renderer lets touches in once it is
+     * told that the picture was shown, later than the visual state's word that it is ready to be, and nothing says when: the page's own first-contentful-paint
+     * has its time only with a later picture, a minute on for a page that stands still. So the test taps again where nothing came of a tap: tap_until.)
      */
     private void painted(WebView view, Runnable then) {
         view.postVisualStateCallback(1, new WebView.VisualStateCallback() { @Override public void onComplete(long id) { main.postDelayed(then, 800); } });
@@ -945,8 +955,15 @@ public class Main extends Activity {
     }
 
     /** Called by the test's key F9 (after the wheel): what the list did, and a WebView whose page is taller than it. */
-    private void mouseScroll() {
-        Log.i(T, "mouse-wheel-list y=" + mouseList.getScrollY() + " web-y=" + mouseWeb.getScrollY());
+    private void mouseScroll() { mouseScroll(0); }
+    /** The three turns of the wheel over the page as tall as its WebView: the page has no use for them, and the list it is in moves by them (issue #97). */
+    private void mouseScroll(final int tries) {
+        final int want = 3 * Math.round(android.view.ViewConfiguration.get(this).getScaledVerticalScrollFactor()), y = mouseList.getScrollY();
+        if (y != want && tries < 100) {
+            main.postDelayed(() -> mouseScroll(tries + 1), 100);
+            return;
+        }
+        Log.i(T, "mouse-wheel-list " + (y == want ? "ok" : "FAILED") + " y=" + y + " of " + want + " web-y=" + mouseWeb.getScrollY());
         final android.view.ViewGroup root = (android.view.ViewGroup) mouseList.getParent();
         root.removeView(mouseList);
         mouseWeb.destroy();
@@ -979,10 +996,117 @@ public class Main extends Activity {
             for (android.view.View v : mouseHidden) v.setVisibility(android.view.View.VISIBLE);
             mouseHidden.clear();
             mouseWeb = null;
-            main.post(Main.this::renderer);
+            main.post(Main.this::beside);
             return;
         }
         main.postDelayed(() -> watchScroll(page, tries + 1), 300);
+    }
+
+    /** A WebView that keeps to itself, while `mute`, that its page has changed. */
+    private final class Mute extends WebView {
+        boolean mute;
+        Mute() { super(Main.this); }
+        @Override public void invalidate() { if (!mute) super.invalidate(); }
+        @Override public void invalidate(android.graphics.Rect r) { if (!mute) super.invalidate(r); }
+        @Override public void invalidate(int l, int t, int r, int b) { if (!mute) super.invalidate(l, t, r, b); }
+    }
+    /**
+     * A page with a view beside it, as a browser's bar of the page's progress is: one list draws both, and whatever has that list
+     * recorded again has Chromium give the page's newest picture, which it takes for shown. The page changes its colour here and
+     * its WebView says nothing of it, as where a page has come in the moment the bar grows; then the view beside it moves, and the
+     * page is to be seen as it is now (beside-at). It was drawn anew and not shown: the frame drew the bar's strip of the screen.
+     * F10 takes both away, and the renderer's step follows.
+     */
+    private android.widget.FrameLayout besideIn;
+    private void beside() {
+        besideIn = new android.widget.FrameLayout(this);
+        final Mute page = new Mute();
+        page.getSettings().setJavaScriptEnabled(true);
+        final android.view.View bar = new android.view.View(this);
+        bar.setBackgroundColor(0xFFE02040);
+        besideIn.addView(page, new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        besideIn.addView(bar, new android.widget.FrameLayout.LayoutParams(60, 6));
+        ((android.view.ViewGroup) web.getParent()).addView(besideIn, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+        page.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                painted(page, () -> {
+                    page.mute = true;
+                    page.evaluateJavascript("document.body.style.background = '#20A040'", null);
+                    // (A page that looks whether it may read bar codes asks Google Play services through the library built into the WebView, which looks at the app's manifest for its version, and ended the app.)
+                    page.evaluateJavascript("'BarcodeDetector' in self ? (BarcodeDetector.getSupportedFormats().then(f => self.codes = 'answered ' + f.length, e => self.codes = 'refused ' + e), 'there') : 'none'",
+                            there -> main.postDelayed(() -> page.evaluateJavascript("'' + self.codes", codes -> Log.i(T, "barcode: " + there + ", " + codes)), 2000));
+                    main.postDelayed(() -> {
+                        bar.setTranslationX(30);
+                        main.postDelayed(() -> {
+                            int[] on = new int[2];
+                            page.getLocationOnScreen(on);
+                            // (Its lower left corner: the popup's window of a step before lies over its middle.)
+                            Log.i(T, "beside-at " + (on[0] + 10) + "," + (on[1] + page.getHeight() - 20));
+                        }, 1000);
+                    }, 1500);
+                });
+            }
+        });
+        page.loadDataWithBaseURL("https://beside.test/", "<html><body style='margin:0;background:#2040A0'></body></html>", "text/html", "utf-8", null);
+    }
+    private void besideOver() {
+        ((android.view.ViewGroup) besideIn.getParent()).removeView(besideIn);
+        ((WebView) besideIn.getChildAt(0)).destroy();
+        besideIn = null;
+        row();
+    }
+
+    /**
+     * A page as tall as two windows in a row of a list that moves its rows, as RecyclerView does (offsetTopAndBottom): blue above, green below. The row's own list draws the page and stays as it is
+     * while the row moves, and the page was not asked to draw what came into the window: blank (GitHub's README, issue #184). The row goes up by a window, and the green half is to be seen (row-at).
+     * F10 takes it away, and the same page comes in a column of a ScrollView, as an article with a heading above it, which scrolls to it (scrolled-at); F10 again, and the renderer's step follows.
+     */
+    private android.widget.FrameLayout rowIn;
+    private boolean rowScrolls;
+    private void row() {
+        final android.widget.ScrollView scroll = rowScrolls ? new android.widget.ScrollView(this) : null;
+        rowIn = scroll != null ? scroll : new android.widget.FrameLayout(this);
+        final android.widget.LinearLayout row = new android.widget.LinearLayout(this);
+        row.setOrientation(android.widget.LinearLayout.VERTICAL);
+        final WebView page = new WebView(this);
+        final int tall = web.getHeight();
+        row.addView(page, new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 2 * tall));
+        rowIn.addView(row, new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 2 * tall));
+        ((android.view.ViewGroup) web.getParent()).addView(rowIn, new android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, tall));
+        page.setWebViewClient(new WebViewClient() {
+            boolean once;
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (once) return;
+                once = true;
+                painted(page, () -> main.postDelayed(() -> {
+                    if (scroll != null) scroll.scrollTo(0, tall);
+                    else row.offsetTopAndBottom(-tall);
+                    main.postDelayed(() -> {
+                        int[] on = new int[2];
+                        rowIn.getLocationOnScreen(on);
+                        Log.i(T, (scroll != null ? "scrolled-at " : "row-at ") + (on[0] + 10) + "," + (on[1] + 40) + "," + (on[1] + rowIn.getHeight() - 20) + " top " + row.getTop() + " by " + rowIn.getScrollY());
+                    }, 1000);
+                }, 1000));
+            }
+        });
+        page.loadDataWithBaseURL("https://row.test/", "<html style='height:100%'><body style='margin:0;height:100%'><div style='height:50%;background:#2040A0'></div>"
+                + "<div style='height:50%;background:#20A040'></div></body></html>", "text/html", "utf-8", null);
+    }
+    private void rowOver() {
+        ((android.view.ViewGroup) rowIn.getParent()).removeView(rowIn);
+        ((WebView) ((android.view.ViewGroup) rowIn.getChildAt(0)).getChildAt(0)).destroy();
+        rowIn = null;
+        rowScrolls = !rowScrolls;
+        if (rowScrolls) row();
+        else renderer();
     }
 
     private WebView popupWeb;

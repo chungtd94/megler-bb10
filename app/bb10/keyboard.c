@@ -10,6 +10,8 @@
  */
 #include "player.h"
 #include "keytext.h"
+#include "phonelinks.h"
+#include "telex.h"
 
 #include <bps/locale.h>
 #include <bps/navigator.h>
@@ -84,6 +86,7 @@ static void MEGLER_CB k_hide(void *user)
     g_field = false;
     g_new_field = true;
     pthread_mutex_unlock(&g_lock);
+    player_capsule_state(PLAYER_CAPSULE_NONE);
     player_wake();
 }
 
@@ -167,29 +170,39 @@ megler_keyboard_host player_keyboard_host(void)
 
 /* ------------------------------------------------------------------------------------------------- the phone's asks */
 
-/*
- * The phone's own screens, which the framework opens by Windows' names of them (megler.AppRunner: Android's location, notification, screen lock and wallpaper settings; the mail and the messages app), as BlackBerry
- * 10 has them: a page of its Settings by settings://<page>, the letters and messages all in the Hub.
- */
-static const char *phone_screen(const char *uri)
-{
-    static const char *const k[][2] = {
-        { "ms-settings:privacy-location", "settings://location" }, { "ms-settings:notifications", "settings://notification" }, { "ms-settings:signinoptions", "settings://password" },
-        { "ms-settings:personalization", "settings://display" }, { "ms-settings:speech", "settings://language" }, { "ms-settings:", "settings://" },
-        { "mailto:", "pim:application/vnd.blackberry.hub" }, { "sms:", "pim:application/vnd.blackberry.hub" },
-    };
-    size_t i;
-    for (i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (!strcmp(uri, k[i][0])) return k[i][1];
-    return strncmp(uri, "ms-settings:", 12) ? uri : "settings://";
-}
-
 static void MEGLER_CB s_open_url(void *user, const char *uri)
 {
+    const char *link = phone_link(uri);
     (void)user;
     pthread_mutex_lock(&g_lock);
-    snprintf(g_url, sizeof(g_url), "%s", uri ? phone_screen(uri) : "");
+    snprintf(g_url, sizeof(g_url), "%s", link ? link : uri ? uri : "");
     pthread_mutex_unlock(&g_lock);
     player_wake();
+}
+
+/*
+ * Whether the phone opens a link: asked before an app is told that something takes it. What it has is known by name (phonelinks.h), and all else is "no": an app that hears so goes its own way, from "tg:" and "fb:" to the
+ * page in the web. Until 0.1.0.82 each was handed to BlackBerry 10, which refused it, and the app believed it open.
+ */
+static bool MEGLER_CB s_can_open(void *user, const char *uri)
+{
+    (void)user;
+    return phone_link(uri) != NULL;
+}
+
+/* BlackBerry 10's maps asked for a place, a way or what is looked for (phonelinks.h, phone_map). */
+static bool open_map(const char *json)
+{
+    navigator_invoke_invocation_t *inv = NULL;
+    bool ok;
+    if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS) return false;
+    navigator_invoke_invocation_set_id(inv, "megler.map");
+    navigator_invoke_invocation_set_action(inv, "bb.action.OPEN");
+    navigator_invoke_invocation_set_type(inv, PHONE_MAP_TYPE);
+    navigator_invoke_invocation_set_data(inv, json, (int)strlen(json) + 1);        /* (its end is sent too, by BlackBerry's own library) */
+    ok = navigator_invoke_invocation_send(inv) == BPS_SUCCESS;
+    navigator_invoke_invocation_destroy(inv);
+    return ok;
 }
 
 /* Another app of Megler's, started as its home-screen icon would be: its invoke target, which every BAR Megler makes has. */
@@ -256,6 +269,8 @@ megler_system_host player_system_host(void)
     megler_system_host h;
     memset(&h, 0, sizeof(h));
     h.open_url = s_open_url;
+    h.can_open = s_can_open;
+    h.look_at_battery = player_look_at_battery;
     h.to_back = s_to_back;
     h.web_tabs = true;                     /* (BlackBerry 10's browser is of 2015, and knows no scheme of an app's here) */
     h.launch_app = s_launch;
@@ -347,9 +362,16 @@ void player_keyboard_apply(void)
         /* (Android's Settings, "App permissions": the library's list, or the app's settings there.) */
         invoke_library_storage(NULL, url[18] ? url + 19 : "");
     } else if (url[0]) {
-        char *err = NULL;
-        player_log("open: %s (%s)", url, navigator_invoke(url, &err) == BPS_SUCCESS ? "the phone opens it" : err ? err : "refused");
-        bps_free(err);
+        char map[2048], said[300];
+        phone_link_said(url, said, sizeof(said));
+        if (phone_map(url, map, sizeof(map))) {
+            player_log("open: %s (%s)", said, open_map(map) ? "the phone's maps are asked" : "refused");
+        } else {
+            char *err = NULL;
+            /* (A place on the map that names none: the maps as they are.) */
+            player_log("open: %s (%s)", said, navigator_invoke(phone_is_map(url) ? "maps://" : url, &err) == BPS_SUCCESS ? "the phone opens it" : err ? err : "refused");
+            bps_free(err);
+        }
     }
     if (launch[0]) invoke_megler_app(launch);
     if (restart[0]) {
@@ -401,11 +423,47 @@ bool player_keyboard_event(bps_event_t *ev)
     return true;
 }
 
-static void commit_codepoint(unsigned c)
+static void commit_codepoints(const unsigned *c, int n)
 {
-    char s[5];
-    s[utf8_put(s, c)] = 0;
-    megler_text_commit(s);
+    char s[4 * (2 * TX_MOST + 2) + 1];
+    int i, at = 0;
+    for (i = 0; i < n; i++) at += utf8_put(s + at, c[i]);
+    s[at] = 0;
+    if (at) megler_text_commit(s);
+}
+
+/*
+ * Vietnamese by Telex (telex.h), where the setting megler.vietnamese says so and the field is one of plain text: the word before the cursor. The main loop's alone. Not said, it is on where the phone's language is
+ * Vietnamese: an app is given the letters of BlackBerry's keyboards as they are typed, and who writes to Android's Messenger in that language cannot know that Megler has a setting for it.
+ */
+static telex g_telex;
+static bool telex_on(void)
+{
+    static int wanted = -1;
+    bool plain;
+    if (wanted < 0) {
+        char v[16];
+        if (player_setting(NULL, "vietnamese", v, sizeof(v)) && v[0]) wanted = !strcmp(v, "telex");
+        else {
+            char *language = NULL, *country = NULL;
+            wanted = locale_get(&language, &country) == BPS_SUCCESS && language && !strcmp(language, "vi");
+            bps_free(language);
+            bps_free(country);
+        }
+        if (wanted) player_log("keyboard: Vietnamese is typed by Telex in fields of plain text");
+    }
+    if (!wanted) return false;
+    pthread_mutex_lock(&g_lock);
+    plain = g_field && g_layout == VIRTUALKEYBOARD_LAYOUT_DEFAULT;
+    pthread_mutex_unlock(&g_lock);
+    return plain;
+}
+
+/* `back` characters before the cursor taken away, and what comes in their place. */
+static void retype(int back, const unsigned *c, int n)
+{
+    while (back-- > 0) megler_text_key(MEGLER_TEXT_BACKSPACE);
+    commit_codepoints(c, n);
 }
 
 static long now_ms(void)
@@ -436,6 +494,7 @@ static keytext *letters(long now)
     pthread_mutex_unlock(&g_lock);
     if (field) keytext_field(&k, now);
     else if (text) k.last = 0;
+    if (field || text) telex_forget(&g_telex);
     return &k;
 }
 
@@ -453,6 +512,76 @@ static void shift_said(const char *what, int flags, int mods)
     player_log("keys: %s (flags 0x%x, modifiers 0x%x)", what, (unsigned)flags, (unsigned)mods);
 }
 
+/* A Passport, whose Shift is in the row on the screen, which shows by itself what it is at. */
+static bool row_phone(void) { return g_player.screen_w >= 1440 && g_player.screen_h >= 1440; }
+
+/*
+ * What Shift and Alt have the next key be, shown while it is so: BlackBerry 10 shows it in the corner of an app whose fields its own input method types in, and no other. `shift`, `caps`, `alt`: what the key's
+ * event says of them.
+ */
+static void capsule_say(const keytext *k, bool shift, bool caps, bool alt)
+{
+    int state = PLAYER_CAPSULE_NONE;
+    if (!k->keys || row_phone()) return;
+    if (k->alt == KX_ALL) state = PLAYER_CAPSULE_ALT_LOCKED;
+    else if (alt || k->alt == KX_ONCE) state = PLAYER_CAPSULE_ALT;
+    else if (caps || k->next == KX_ALL) state = PLAYER_CAPSULE_SHIFT_LOCKED;
+    else if (shift || k->down || k->next == KX_ONCE) state = PLAYER_CAPSULE_SHIFT;
+    player_capsule_state(state);
+}
+
+static bool a_character(unsigned c) { return c >= 0x20 && !(c >= 0xD800 && c <= 0xDFFF) && !(c >= 0xF000 && c < 0xF900) && c < 0x110000; }
+
+/*
+ * With Alt, the key's other character: what the phone tells of a key while Alt is held is that already ('1', with the W it stands on as its cap), and with Alt touched before it the letter, as without. `told`: the
+ * symbol or, without one, the cap, before any letters change places. 0: none.
+ */
+static unsigned alt_character(unsigned told)
+{
+    const unsigned c = kx_alt(told);
+    return c ? c : a_character(told) ? told : 0;
+}
+
+/*
+ * A key with no field to type in is Android's. With Alt it is the key of its other character, and one that Shift was touched for goes with Shift: what an app reads of keys is what the user means by them. What it was
+ * pressed as it is let go of as, whatever Alt and Shift are by then. `sym` is what it is, `told` what the phone says of it before any letters change places. False: Android has none for it.
+ */
+static bool as_key(screen_event_t sev, keytext *k, int sym, unsigned told, int cap, int flags, int mods)
+{
+    enum { MOST = 6 };
+    static struct { int cap, key, extra; } went[MOST];      /* the keys that are down as something else than they are, by their caps */
+    const bool down = (flags & KEY_DOWN) != 0, press = down && !(flags & KEY_REPEAT), alt = (mods & (KEYMOD_ALT | KEYMOD_ALTGR)) != 0;
+    int key = 0, extra = 0, i, room = -1, had = -1;
+    if (!k->keys) return player_input_key(sev, 0);
+    if (!a_character((unsigned)sym)) {
+        if (press && sym != KEYCODE_LEFT_ALT && sym != KEYCODE_RIGHT_ALT && sym != KEYCODE_LEFT_SHIFT && sym != KEYCODE_RIGHT_SHIFT) keytext_alt_done(k);
+        return player_input_key(sev, 0);
+    }
+    if (cap <= 0) cap = (int)told;
+    for (i = 0; i < MOST; i++) {
+        if (went[i].cap == cap) had = i;
+        else if (!went[i].cap) room = i;
+    }
+    if (press) {
+        /* (One let go of while a field had the keys is still there.) */
+        if (had >= 0) went[had].cap = 0, room = had;
+        if (!(mods & KEYMOD_CTRL) && room >= 0) {
+            if (alt || k->alt != KX_SMALL) key = player_android_key(alt_character(told), &extra);
+            else if (k->next != KX_SMALL && !k->told && !(mods & (KEYMOD_SHIFT | KEYMOD_SHIFT_LOCK | KEYMOD_CAPS_LOCK))) extra = 0x41;
+            if (key || extra) went[room].cap = cap, went[room].key = key, went[room].extra = extra;
+        }
+        keytext_alt_done(k);
+        if (k->next == KX_ONCE) k->next = KX_SMALL;
+        if (k->down) k->used = true;
+    } else if (had >= 0) {
+        key = went[had].key;
+        extra = went[had].extra;
+        if (!down) went[had].cap = 0;
+    }
+    /* (Alt is in the character.) */
+    return key ? player_input_android_key(key, down, mods & ~(KEYMOD_ALT | KEYMOD_ALTGR | KEYMOD_ALT_LOCK | KEYMOD_NUM_LOCK), extra) : player_input_key(sev, extra);
+}
+
 /* A key typed on the virtual keyboard (or a Bluetooth one, or the phone's own): Screen's keyboard event. */
 void player_keyboard_screen(screen_event_t sev)
 {
@@ -465,34 +594,57 @@ void player_keyboard_screen(screen_event_t sev)
     const long now = now_ms();
     keytext *const k = letters(now);
     int flags = 0, sym = 0, cap = 0, mods = 0;
-    bool shift, caps, instead;
-    unsigned c;
+    bool shift, caps, alt, other, instead = false;
+    unsigned c = 0, told;
     size_t i;
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_SYM, &sym);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_CAP, &cap);
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_MODIFIERS, &mods);
     if (flags & KEY_DOWN) player_keys_pressed();
+    told = (unsigned)((flags & (KEY_SYM_VALID | KEY_SYM_VALID_EX)) && sym != -1 ? sym : cap);
     sym = player_key_norm(sym, cap);
     shift = (mods & (KEYMOD_SHIFT | KEYMOD_SHIFT_LOCK)) != 0;
     caps = (mods & KEYMOD_CAPS_LOCK) != 0;
+    /* (Not NumLock, which a Classic's keys have among theirs while Alt is held: a Bluetooth keyboard's may be on for good.) */
+    alt = (mods & (KEYMOD_ALT | KEYMOD_ALTGR)) != 0;
+    if (sym == KEYCODE_LEFT_ALT || sym == KEYCODE_RIGHT_ALT) {
+        keytext_alt(k, (flags & KEY_DOWN) != 0, (flags & KEY_REPEAT) != 0, now);
+        alt = (flags & KEY_DOWN) != 0;
+    }
     if (sym == KEYCODE_LEFT_SHIFT || sym == KEYCODE_RIGHT_SHIFT) {
         /* (A Passport has no such key, nor has what is on the screen the scan code that a key has.) */
-        const bool row = (g_player.screen_w >= 1440 && g_player.screen_h >= 1440) || !(flags & KEY_SCAN_VALID);
+        const bool row = row_phone() || !(flags & KEY_SCAN_VALID);
         keytext_shift(k, (flags & KEY_DOWN) != 0, (flags & KEY_REPEAT) != 0, row, now);
         with_shift = false;
+        shift = (flags & KEY_DOWN) != 0;
         if (k->keys) shift_said(!(flags & KEY_DOWN) ? "Shift is let go of" : flags & KEY_REPEAT ? "Shift is held" : "Shift is pressed", flags, mods);
     }
     /* (With no field to type in, or as a shortcut, it is a key: input.c.) */
-    if (((!g_field && !g_up) || (mods & KEYMOD_CTRL)) && player_input_key(sev)) return;
+    if (((!g_field && !g_up) || (mods & KEYMOD_CTRL)) && as_key(sev, k, sym, told, cap, flags, mods)) {
+        capsule_say(k, shift, caps, alt);
+        return;
+    }
     if (!(flags & (KEY_SYM_VALID | KEY_SYM_VALID_EX)) || sym == -1) {
         /* (A key that has no symbol with Shift is the letter on its cap.) */
         if (!shift || (mods & (KEYMOD_CTRL | KEYMOD_ALT | KEYMOD_ALTGR)) || !(flags & KEY_CAP_VALID)) return;
-        sym = cap;
+        sym = player_key_norm(cap, cap);
     }
     for (i = 0; i < sizeof(edits) / sizeof(edits[0]); i++)
         if (edits[i].sym == sym) {
-            if (flags & KEY_DOWN) keytext_other(k), megler_text_key(edits[i].key);
+            if (!(flags & KEY_DOWN)) return;
+            keytext_other(k);
+            keytext_alt_done(k);
+            capsule_say(k, shift, caps, alt);
+            megler_text_key(edits[i].key);
+            if (edits[i].key == MEGLER_TEXT_BACKSPACE && telex_on()) {
+                unsigned made[2 * TX_MOST + 2];
+                int back;
+                const int n = telex_back(&g_telex, made, &back);
+                retype(back, made, n);
+            } else {
+                telex_forget(&g_telex);
+            }
             return;
         }
     /*
@@ -500,24 +652,40 @@ void player_keyboard_screen(screen_event_t sev)
      * Sym: they are in the letter that is typed, and a field told of Shift alone would hold it for the arrow that comes next, and select.
      */
     if (sym >= 0xF000 && sym < 0xF900) {
-        if ((flags & KEY_DOWN) && sym != KEYCODE_LEFT_SHIFT && sym != KEYCODE_RIGHT_SHIFT) keytext_other(k);
-        if (sym != 0xF0D3 && sym != KEYCODE_CAPS_LOCK && (sym < KEYCODE_LEFT_SHIFT || sym > KEYCODE_RIGHT_HYPER)) player_input_key(sev);
+        if ((flags & KEY_DOWN) && sym != KEYCODE_LEFT_SHIFT && sym != KEYCODE_RIGHT_SHIFT && sym != KEYCODE_LEFT_ALT && sym != KEYCODE_RIGHT_ALT) {
+            keytext_other(k);
+            keytext_alt_done(k);
+        }
+        capsule_say(k, shift, caps, alt);
+        if (sym != 0xF0D3 && sym != KEYCODE_CAPS_LOCK && (sym < KEYCODE_LEFT_SHIFT || sym > KEYCODE_RIGHT_HYPER)) player_input_key(sev, 0);
         return;
     }
     if (!(flags & KEY_DOWN)) return;
-    if (sym < 0x20 || (sym >= 0xD800 && sym <= 0xDFFF) || (sym >= 0xF000 && sym < 0xF900) || sym >= 0x110000) return;
-    c = keytext_typed(k, (unsigned)sym, shift, caps, (flags & KEY_REPEAT) != 0, now, &instead);
+    if (!a_character((unsigned)sym)) return;
+    if (k->keys && (alt || k->alt != KX_SMALL)) c = alt_character(told);
+    other = c != 0;
+    if (other) keytext_other(k);
+    else c = keytext_typed(k, (unsigned)sym, shift, caps, (flags & KEY_REPEAT) != 0, now, &instead);
+    keytext_alt_done(k);
     if (!(flags & KEY_REPEAT)) {
         /* (Whether the row's Shift goes out by itself with the letter it was touched for.) */
         if (shift && with_shift && !k->down) shift_said("one more letter came with Shift, which nobody touched since the last", flags, mods);
         with_shift = shift;
     }
-    if (instead) shift_said("a letter is held, and is its capital now", flags, mods);
+    capsule_say(k, shift, caps, alt);
+    if (other) shift_said(alt ? "a key came with Alt, and types its other character" : "a key came after Alt, and types its other character", flags, mods);
+    else if (instead) shift_said("a letter is held, and is its capital now", flags, mods);
     else if (c && c != (unsigned)sym) shift_said(shift || caps ? "a small letter came with Shift, and is typed as its capital" : "a small letter came after Shift, and is typed as its capital", flags, mods);
     else if (c && (shift || caps)) shift_said("a character came with Shift, and is typed as it came", flags, mods);
     if (!c) return;
-    if (instead) megler_text_key(MEGLER_TEXT_BACKSPACE);
-    commit_codepoint(c);
+    if (telex_on()) {
+        unsigned made[2 * TX_MOST + 2];
+        int back;
+        const int n = telex_typed(&g_telex, c, instead, made, &back);
+        retype(back, made, n);
+    } else {
+        retype(instead ? 1 : 0, &c, 1);
+    }
 }
 
 bool player_keyboard_typing(void) { return g_field; }

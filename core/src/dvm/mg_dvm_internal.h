@@ -477,6 +477,7 @@ struct mg_dvm_thread {
     mg_dvm_reg *sp;
     mg_dvm_frame *top;
     mg_jobj *pending;                  /* the exception being thrown */
+    mg_jobj *leave_with;               /* what another thread has it leave its wait with (mg_dvm_leave_wait) */
     mg_jobj *traced;                   /* the last exception the flag trace-exceptions said (find_handler) */
     u32 id;
     int depth;                         /* frames */
@@ -550,6 +551,7 @@ struct mg_dvm_thread {
     volatile u64 monitor_wait_ns;
     /* The object whose wait() it is in (mg_dvm_monitor_wait), for a report of the main thread standing in one (mg_dvm_stuck_say). */
     mg_jobj *volatile waiting_on;
+    volatile bool waiting_timed;       /* (with an end to it: Thread.State's TIMED_WAITING) */
     volatile i32 wait_sync;            /* exchanged between setting and reading `waiting_on` and `interrupted`: see mg_dvm_monitor_wait */
     /*
      * 1 while a thread of native code's own waits in a wait of the app's (mg_gwait_as: its pthread conditions, mutexes,
@@ -1323,6 +1325,14 @@ void mg_dvm_monitor_enter(mg_jobj *o);
 /* False when the calling thread does not hold it. */
 bool mg_dvm_monitor_exit(mg_jobj *o);
 bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms);
+/*
+ * A wait left from outside (megler.Native.mayLeave and leaveWait, for megler.Processes): between mg_dvm_may_leave(true) and (false) on one thread another has the wait it is in, Java's
+ * wait or sleep, end with an exception of its own; false: it is in none now.
+ */
+void mg_dvm_may_leave(bool on);
+bool mg_dvm_leave_wait(mg_jobj *e);
+/* The thread was interrupted, or is to leave: what its wait throws (Object.wait, Thread.sleep). */
+void mg_dvm_wait_cut(mg_dvm_thread *t);
 /*
  * The calling thread waits in native code for its message queue `on` (android.os.MessageQueue.nativePollOnce), noted as a wait() on
  * it is, for the lines that say where the main thread waits; NULL: no longer.

@@ -268,7 +268,7 @@ static void code_brought(const char *here, const char *next)
 /* What the app noted of what it runs (mg_artvm.c, "....own" and its book), by which it is compiled: the newest, though the rest is a cut-off compile's. */
 static void notes_brought(const char *here, const char *next)
 {
-    static const char *const ends[] = { ".own", ".used", ".own.txt" };     /* (The book last: it says what the others are.) */
+    static const char *const ends[] = { ".own", ".used", ".ran", ".own.txt" };     /* (The book last: it says what the others are.) */
     char from[700], to[700];
     size_t k;
     snprintf(from, sizeof(from), "%s/dalvik-cache/arm", here);

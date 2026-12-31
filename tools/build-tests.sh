@@ -556,6 +556,10 @@ if [ "$MODE" = arm ]; then
           note "the Java test app hello again, on an upright surface (720 x 1280 at 320 dpi), on the JIT's caches of its first run"
           java_run hello hello "'$WROOT/build/java-pictures-upright'" 0 720x1280@320 again
         fi
+        if [ "$app" = screen ]; then
+          note "the Java test app screen again, on the data its first run left: the app's own languages, which that run set"
+          java_run screen screen "$PICS" 0 480x800@160 tongue
+        fi
         if [ "$app" = crash ]; then
           for how in early handled reported; do
             note "the Java test app crash again, its Application throwing as it starts: $how"
@@ -605,6 +609,38 @@ if [ "$MODE" = arm ]; then
           note "the Java test app phoenix (build/guest/java/phoenix.apk), through megler_run: run $run, the app's main process ended by its activity of :phoenix"
           java_run phoenix phoenix - 0 480x800@160 "$run"
         done
+        # (And ended by a page of its own over another, which the app is started again for.)
+        step "rm -rf $WB/java-data-phoenix"
+        for run in covers covered; do
+          note "the Java test app phoenix (build/guest/java/phoenix.apk), through megler_run: run $run, the process ended by the page over the main one"
+          java_run phoenix phoenix - 0 480x800@160 "$run"
+        done
+      fi
+      # Google's messages that the shell took in for an app (`push`, mg_java_tests.c: run_push): started for them, and opened.
+      if [ -f "$ROOT/build/guest/java/push.apk" ]; then
+        job push "java" "an app's messages of Google's"
+        for run in waiting opened; do
+          note "the Java test app push (build/guest/java/push.apk), through megler_run: $run"
+          step "rm -rf $WB/java-data-push"
+          java_run push push - 0 480x800@160 "$run"
+        done
+      fi
+      # The ways through an app's pages, their results and what is called on them (`stack`, mg_java_tests.c: run_stack).
+      if [ -f "$ROOT/build/guest/java/stack.apk" ]; then
+        job stack "java" "the ways through an app's pages"
+        step "rm -rf $WB/java-data-stack"
+        note "the Java test app stack (build/guest/java/stack.apk), through megler_run"
+        java_run stack stack - 0 480x800@160
+      fi
+      # An app that the system ends out of the user's sight and that comes back on the page it was on (`kept`), runs over one data folder: each but
+      # the one that fails ends with its app running, and the next is told how (mg_java_tests.c: run_kept).
+      if [ -f "$ROOT/build/guest/java/kept.apk" ]; then
+        job kept "java" "an app the system ends out of sight"
+        step "rm -rf $WB/java-data-kept"
+        for run in leaves comes closed asked result fails over seen clears kills killed quits breaks broken notes noted; do
+          note "the Java test app kept (build/guest/java/kept.apk), through megler_run: run $run, the app brought back on the page it was on"
+          java_run kept kept - 0 480x800@160 "$run"
+        done
       fi
       # Isolated processes (`isoproc`), as Chrome's renderers: an isolated service bound as two instances, each a process with
       # its own copy of the app's native library (mg_java_tests.c: run_isoproc).
@@ -634,14 +670,18 @@ if [ "$MODE" = arm ]; then
       if [ -f "$ROOT/build/guest/java/gms-own.apks" ] && [ -f "$ROOT/build/guest/java/gms-host.apk" ]; then
         job gms-host "gms-own java" "Google's own Play services hosted"
         # And `messages` and `boot`, each ending there too: their boot work put off till the app is quiet, and done or left out.
-        for answer in allow deny busy messages boot; do
+        # And `after`: the first thing of theirs asked for when the app is long on the screen, while its main thread goes on.
+        for answer in allow deny busy after messages boot; do
           # (The second run asks their provider while the main thread stands on a latch, the first while it waits for a monitor,
           # the third -- which ends there -- while it is busy: their Application is attached once a run, so one run cannot show
           # two of them. Main.askWhileMainStands, Main.askWhileMainBusy.)
           stands=; [ "$answer" = deny ] && stands="MG_TEST_GMS_MAIN_STANDS=1 "
           [ "$answer" = busy ] && stands="MG_TEST_GMS_MAIN_BUSY=1 "
+          [ "$answer" = after ] && stands="MG_TEST_GMS_AFTER=1 "
           if [ "$answer" = busy ]; then
             note "the Java test app gms-host (build/guest/java/gms-host.apk), hosting the stand-in for Google's own Play services (gms-own.apks): their provider asked while the main thread is busy"
+          elif [ "$answer" = after ]; then
+            note "the Java test app gms-host (build/guest/java/gms-host.apk), hosting the stand-in for Google's own Play services (gms-own.apks): a service of theirs asked for after the app's first frame"
           elif [ "$answer" = messages ] || [ "$answer" = boot ]; then
             note "the Java test app gms-host (build/guest/java/gms-host.apk), hosting the stand-in for Google's own Play services (gms-own.apks): what is done of Android's boot in an app ($answer)"
           else
@@ -766,6 +806,13 @@ if [ "$MODE" = arm ]; then
         note "the Java test app gl again, the window composed by the core (the shell takes no frames)"
         step "rm -rf $WB/java-data-gl-readback"
         java_run gl gl-readback "'$WROOT/build/java-pictures-readback'" 0 480x800@160 readback
+      fi
+      # And with a shell that gives each surface a window of its own (gl_window), as BlackBerry 10's does.
+      if [ -f "$ROOT/build/guest/java/gl.apk" ]; then
+        job gl-windows "gl java" "the GL app, each of its surfaces on a window of the shell's"
+        note "the Java test app gl again, each of its surfaces on a window of the shell's"
+        step "rm -rf $WB/java-data-gl-windows"
+        java_run gl gl-windows "'$WROOT/build/java-pictures-windows'" 0 480x800@160 windows
       fi
       # And natives likewise: the EGL surfaces its native code makes on a SurfaceView, in a context of its own, read back.
       if [ -f "$ROOT/build/guest/java/natives.apk" ]; then
@@ -1072,6 +1119,7 @@ elif [ "$MODE" = win ]; then
              "$(w "$ROOT/app/Megler/player/PickerHost.cpp")" "$(w "$ROOT/app/Megler/player/NetworkState.cpp")" "$(w "$ROOT/app/Megler/shell/TpmHello.cpp")"
              "$(w "$ROOT/app/Megler/shell/Text.cpp")" "$(w "$ROOT/app/Megler/shell/HttpRange.cpp")" "$(w "$ROOT/app/Megler/shell/OwnDelta.cpp")"
              "$(w "$ROOT/app/Megler/player/WindowsVolume.cpp")" "$(w "$ROOT/app/Megler/library/Library.cpp")" "$(w "$ROOT/app/Megler/shell/PickedFile.cpp")"
+             "$(w "$ROOT/app/Megler/player/AudioHost.cpp")"
              "$(w "$ROOT/core/tests/mg_shell_windows.cpp")")
   mkdir -p "$OUT/shellobj" "$OUT/shelltext"
   # (Megler's texts, which these files say theirs through: tools/strings-gen.py, docs/I18N.md. It writes the header only
@@ -1079,7 +1127,7 @@ elif [ "$MODE" = win ]; then
   python -I "$(w "$ROOT/tools/strings-gen.py")" "$(w "$OUT/shelltext/TextData.h")" > /dev/null || exit 1
   INCLUDE="$INCLUDE;$(w "$SDK/Include/$SDKV/winrt");$(w "$SDK/Include/$SDKV/cppwinrt")" \
     cl_group "$OUT/shellobj" "${GFX_FLAGS[@]}" /Zc:__cplusplus /bigobj /DWINAPI_FAMILY=WINAPI_FAMILY_APP /O1 "$MP" "/I$(w "$OUT/shelltext")" -- "${SHELL_SRC[@]}"
-  for obj in Files Strings ShellLog Startup BundledApks Placement SharedApks FreeSpace Settings PermissionRules PickerHost Graphics Relaunch NetworkState TpmHello Text HttpRange OwnDelta WindowsVolume Library PickedFile mg_shell_windows; do
+  for obj in Files Strings ShellLog Startup BundledApks Placement SharedApks FreeSpace Settings PermissionRules PickerHost Graphics Relaunch NetworkState TpmHello Text HttpRange OwnDelta WindowsVolume AudioHost Library PickedFile mg_shell_windows; do
     [ -f "$OUT/shellobj/$obj.obj" ] || { echo "compile failed: $obj.cpp" >&2; exit 1; }
   done
   echo "compiled $COMPILED files (the others' objects were up to date)"
@@ -1113,7 +1161,7 @@ elif [ "$MODE" = win ]; then
       [ -f "$OUT/mg-dl-$src.dll" ] || { echo "mg-dl-$src.dll was not made" >&2; exit 1; }
     done
   fi
-  link_if "$OUT/mg_shell_tests.exe" "$(w "$OUT/shellobj")\*.obj" "$(w "$OUT/zobj")\*.obj" bcrypt.lib ole32.lib oleaut32.lib onecore.lib mmdevapi.lib || exit 1
+  link_if "$OUT/mg_shell_tests.exe" "$(w "$OUT/shellobj")\*.obj" "$(w "$OUT/zobj")\*.obj" bcrypt.lib ole32.lib oleaut32.lib onecore.lib mmdevapi.lib xaudio2.lib || exit 1
   echo "built $OUT/mg_shell_tests.exe"
   fi
   if [ "$RUN" = 1 ]; then

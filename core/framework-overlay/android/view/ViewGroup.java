@@ -579,6 +579,30 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
     /** Touch targets: the child each pointer went to. */
     private final View[] mTouchTarget = new View[16];
     private int mTouchTargetBits;   /* bit i: pointer id i has a target, or is this group's own */
+    /** Android's: a child that has the touch, and which pointers of it. */
+    private static final class TouchTarget {
+        public static final int ALL_POINTER_IDS = -1;
+        public View child;
+        public int pointerIdBits;
+        public TouchTarget next;
+    }
+    /** Android's list of them, the last to come first, made of the targets above as they change: what takes a gesture over from a list or a pager asks by this hidden field whether a child has it. */
+    private TouchTarget mFirstTouchTarget;
+    private void linkTargets() {
+        TouchTarget head = null;
+        next:
+        for (int i = 0; i < 16; i++) {
+            final View c = mTouchTarget[i];
+            if (c == null) continue;
+            for (int k = 0; k < i; k++) if (mTouchTarget[k] == c) continue next;
+            final TouchTarget t = new TouchTarget();
+            t.child = c;
+            t.pointerIdBits = bitsOf(c);
+            t.next = head;
+            head = t;
+        }
+        mFirstTouchTarget = head;
+    }
     private boolean mInterceptedAll;
 
     public ViewGroup(Context c) { super(c); init(); }
@@ -841,7 +865,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         try {
             if (had) v.unFocus(null);
             if (v == mFocusedInCluster) clearFocusedInCluster(v);
-            for (int i = 0; i < mTouchTarget.length; i++) if (mTouchTarget[i] == v) { mTouchTarget[i] = null; mTouchTargetBits &= ~(1 << i); }
+            boolean touched = false;
+            for (int i = 0; i < mTouchTarget.length; i++) if (mTouchTarget[i] == v) { mTouchTarget[i] = null; mTouchTargetBits &= ~(1 << i); touched = true; }
+            if (touched) linkTargets();
             meglerLeave(v, v.getAnimation() != null);
             if (index >= 0) removeFromArray(index);
             if (v.hasTransientState()) childHasTransientStateChanged(v, false);
@@ -875,6 +901,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         if (mDisappearingChildren == null) mDisappearingChildren = new java.util.ArrayList();
         if (!mDisappearingChildren.contains(v)) mDisappearingChildren.add(v);
         v.mMeglerLeaves = this;
+        v.meglerSubtreeShown();
     }
     /** ... and out now, if it was still drawn. */
     private boolean meglerGone(View v) {
@@ -1133,7 +1160,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         // (The children as they are now, those its onAttachedToWindow added among them; one a child's attaching took out of
         // this group meanwhile is not this group's to attach.)
         View[] children = java.util.Arrays.copyOf(mChildren, mChildrenCount);
-        for (View c : children) if (c.mParent == this) c.dispatchAttachedToWindow(root, visibility);
+        for (View c : children) if (c.mParent == this) c.dispatchAttachedToWindow(root, Math.max(visibility, c.getVisibility()));
     }
     @Override protected void destroyHardwareResources() {
         super.destroyHardwareResources();
@@ -1614,11 +1641,18 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
         // Children with a higher Z are drawn later, those of one height in their order; and those above 0 have shadows, as Android's
         // renderer draws them (HWUI, between enableZ and disableZ): the shadow of a child just before it, and with it those of
         // the children after it that stand less than 0.1 higher than the one before, so that no card's shadow lies on its neighbour.
+        // There each child is drawn in the group's own order and the raised ones wait for the section's end (Canvas.meglerRaise),
+        // which is the end of them all -- or sooner, where the app ends it: React Native's groups do after each raised child, and
+        // what comes after it lies on it (a bar whose background has an elevation covered its own texts, issue #172). Those
+        // below 0 come first. On a canvas without a section, a bitmap's, they are drawn by their height at once.
+        final boolean sections = c.meglerShadows();
         int[] idx = new int[n];
         float[] z = null;
+        boolean raised = false;
         for (int i = 0; i < n; i++) {
             int at = order ? getChildDrawingOrder(n, i) : i;
             float up = kids[at] != null ? kids[at].getZ() : 0;
+            if (sections && up > 0) { raised |= up > 0.001f; up = 0; }
             if (up != 0 && z == null) z = new float[n];
             int k = i;
             if (z != null) {
@@ -1627,19 +1661,9 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             }
             idx[k] = at;
         }
-        mMeglerCasts = z != null && z[n - 1] > 0.001f && c.meglerShadows();
-        int cast = 0;
-        if (mMeglerCasts) while (z[cast] <= 0.001f) cast++;
-        float last = 0;
+        final Object[] section = raised || c.meglerInZ() ? c.meglerBeginZ(raised) : null;
         for (int i = 0; i < n; i++) {
             View child = kids[idx[i]];
-            if (mMeglerCasts && z[i] > 0.001f)
-                for (; cast < n && (cast == i || z[cast] - last < 0.1f); cast++) {
-                    View high = kids[idx[cast]];
-                    last = z[cast];
-                    // (One that an animation moves draws its own, with this frame's step of it: View.drawFromParent.)
-                    if (high != null && high.getVisibility() == VISIBLE && high.getAnimation() == null) high.meglerDrawShadow(c, null, 1);
-                }
             if (child == null) continue;
             if (child.getVisibility() == VISIBLE || child.getAnimation() != null) drawChild(c, child, getDrawingTime());
         }
@@ -1657,13 +1681,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
                 drawChild(c, v, getDrawingTime());
             }
         }
-        mMeglerCasts = false;
+        if (section != null) c.meglerEndZ(section);
         c.restoreToCount(save);
         // Developer options' Show layout bounds (megler.PhoneSettings), as Android's ViewGroup.onDebugDraw draws them
         if (megler.PhoneSettings.debugLayout()) meglerDebugDraw(c, kids, n);
     }
-    /** The group draws its children now, and their shadows: one that is animated draws its own (View.drawFromParent). */
-    boolean mMeglerCasts;
     private static android.graphics.Paint sDebugBounds, sDebugCorners;
     /* Each child shown: its bounds in red, and its corners marked in blue, 8 dp long (Android's DEBUG_CORNERS_COLOR). */
     private void meglerDebugDraw(Canvas c, View[] kids, int n) {
@@ -1881,6 +1903,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             if (target != null) {
                 if (id < 16) mTouchTarget[id] = target;
                 mTouchTargetBits |= 1 << id;
+                linkTargets();
                 handled = true;
                 // the other pointers already going to that child got this event too (the split event carried them)
                 return true;
@@ -1894,7 +1917,7 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             // pointer down with no child for it: give it to the child that has the first pointer
             View first = null;
             for (int i = 0; i < 16; i++) if (mTouchTarget[i] != null) { first = mTouchTarget[i]; break; }
-            if (first != null) { if (id < 16) mTouchTarget[id] = first; mTouchTargetBits |= 1 << id; return dispatchToChild(e, first, false, mMotionSplit ? bitsOf(first) : -1); }
+            if (first != null) { if (id < 16) mTouchTarget[id] = first; mTouchTargetBits |= 1 << id; linkTargets(); return dispatchToChild(e, first, false, mMotionSplit ? bitsOf(first) : -1); }
             return false;
         }
         // moves, ups and cancels: to each child with pointers in the event
@@ -1913,11 +1936,11 @@ public abstract class ViewGroup extends View implements ViewParent, ViewManager 
             handled |= dispatchToChild(e, c, am == MotionEvent.ACTION_CANCEL, mMotionSplit ? bits : -1);
         }
         if (am == MotionEvent.ACTION_UP || am == MotionEvent.ACTION_CANCEL) clearTargets();
-        else if (am == MotionEvent.ACTION_POINTER_UP) { int id = e.getPointerId(e.getActionIndex()); if (id < 16) { mTouchTarget[id] = null; mTouchTargetBits &= ~(1 << id); } }
+        else if (am == MotionEvent.ACTION_POINTER_UP) { int id = e.getPointerId(e.getActionIndex()); if (id < 16) { mTouchTarget[id] = null; mTouchTargetBits &= ~(1 << id); linkTargets(); } }
         return handled;
     }
     private int bitsOf(View c) { int b = 0; for (int i = 0; i < 16; i++) if (mTouchTarget[i] == c) b |= 1 << i; return b; }
-    private void clearTargets() { java.util.Arrays.fill(mTouchTarget, null); mTouchTargetBits = 0; }
+    private void clearTargets() { java.util.Arrays.fill(mTouchTarget, null); mTouchTargetBits = 0; mFirstTouchTarget = null; }
     private void cancelAllTargets(MotionEvent e) {
         ArrayList<View> done = new ArrayList<>();
         for (int i = 0; i < 16; i++) { View c = mTouchTarget[i]; if (c != null && !done.contains(c)) { done.add(c); dispatchToChild(e, c, true, -1); } }

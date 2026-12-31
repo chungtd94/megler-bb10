@@ -48,6 +48,8 @@ void player_log(const char *fmt, ...)
 }
 
 void player_wake(void) { }
+static int g_capsule, g_redrawn;
+void player_capsule_state(int state) { g_redrawn += g_capsule != state; g_capsule = state; }
 bool player_nowplaying_has(void) { return false; }
 void megler_input_device(int id, int kind, bool there, const char *name, int vendor, int product) { (void)id; (void)kind; (void)there; (void)name; (void)vendor; (void)product; }
 
@@ -57,7 +59,15 @@ int set_clipboard_data(const char *type, const unsigned int n, const char *data)
 unsigned int get_clipboard_data(const char *type, char **data) { (void)type; *data = NULL; return 0; }
 int vibration_request(int how, int ms) { (void)how; (void)ms; return BPS_SUCCESS; }
 static int g_keyboard = DEVICEINFO_KEYBOARD_PRESENT;
-static const char *g_language = "en";
+static const char *g_language = "en", *g_letters, *g_vietnamese;
+const char *player_setting(const char *package, const char *name, char *out, size_t cap)
+{
+    const char *v = !strcmp(name, "letters") ? g_letters : !strcmp(name, "vietnamese") ? g_vietnamese : NULL;
+    (void)package;
+    if (!v) return NULL;
+    snprintf(out, cap, "%s", v);
+    return out;
+}
 static struct { int type, flags, sym, cap, mods, id, at[2], place[2]; bool no_source; void *window, *session, *device; } E;
 static int g_device_number = 3;
 int deviceinfo_get_details(deviceinfo_details_t **d) { *d = (deviceinfo_details_t *)&g_keyboard; return BPS_SUCCESS; }
@@ -109,6 +119,11 @@ static void hold(int sym, int mods)
     for (i = 0; i < 8; i++) key(sym, OWN | KEY_DOWN | KEY_REPEAT, mods), g_ms += 50;
     key(sym, OWN, mods);
 }
+/* A key as a Classic's come while Alt is held: the symbol is its other character by itself, with NumLock among the modifiers, the cap its letter. */
+static void alt_key(int c, int letter, int flags, int mods) { g_ms += 60; E.type = SCREEN_EVENT_KEYBOARD; E.sym = c; E.cap = letter; E.flags = flags; E.mods = mods; player_keyboard_screen(EV); }
+static void with_alt(int c, int letter) { alt_key(c, letter, OWN | KEY_DOWN, KEYMOD_ALT | KEYMOD_NUM_LOCK); alt_key(c, letter, OWN, KEYMOD_ALT | KEYMOD_NUM_LOCK); }
+/* Alt touched and let go of, the end of it without a modifier; `sym`: a Q10 tells of it by the low byte. */
+static void alt_tap(int sym) { g_ms += 60; key(sym, OWN | KEY_DOWN, KEYMOD_ALT); g_ms += 60; key(sym, OWN, 0); }
 /* The row's Shift on the screen, as it may be told: without a scan code. */
 static void row_shift(int ms) { g_ms += 60; key(KEYCODE_LEFT_SHIFT, 0xC1, 0); g_ms += ms; key(KEYCODE_LEFT_SHIFT, 0xC0, 0); }
 
@@ -170,6 +185,47 @@ static void classic(void)
     CHECK(!strcmp(g_got, "+59/41 +51/41 -51/41 -59/0 +51/41 -51/41 "));
 }
 
+/* A Classic's Alt, and a Q10's: held, touched once for a key, twice for all, a third time for none; in a field and with none; and what is shown of it and of Shift. */
+static void alt(void)
+{
+    static const int syms[2] = { KEYCODE_LEFT_ALT, 0xE9 };
+    int i;
+    g_player.screen_w = g_player.screen_h = g_player.surface_w = g_player.surface_h = g_player.upright_w = 720;
+    for (i = 0; i < 2; i++) {
+        const int a = syms[i];
+        field(MEGLER_KEYBOARD_TEXT, 0);
+        key(a, OWN | KEY_DOWN, KEYMOD_ALT); CHECK(g_capsule == PLAYER_CAPSULE_ALT); with_alt('1', 'w'); with_alt('?', 'v'); press('w', KEYMOD_ALT); key(a, OWN, 0); CHECK(g_capsule == PLAYER_CAPSULE_NONE); type("w", 0); IS("1?1w");
+        alt_tap(a); CHECK(g_capsule == PLAYER_CAPSULE_ALT); type("e", 0); CHECK(g_capsule == PLAYER_CAPSULE_NONE); type("e", 0); IS("1?1w2e");
+        alt_tap(a); alt_tap(a); CHECK(g_capsule == PLAYER_CAPSULE_ALT_LOCKED); type("q w", 0); CHECK(g_capsule == PLAYER_CAPSULE_ALT_LOCKED); alt_tap(a); CHECK(g_capsule == PLAYER_CAPSULE_NONE); type("z", 0); IS("1?1w2e# 1z");
+        /* For the next key, whatever that is; a key held is typed once. */
+        field(MEGLER_KEYBOARD_TEXT, 0); alt_tap(a); press(KEYCODE_BACKSPACE, 0); type("w", 0); alt_tap(a); press(KEYCODE_MENU, 0); type("w", 0); alt_tap(a); hold('w', 0); IS("ww1");
+        /* With Shift: a sign has no capital, and the next letter is small. */
+        field(MEGLER_KEYBOARD_TEXT, 0); press(KEYCODE_LEFT_SHIFT, 1); CHECK(g_capsule == PLAYER_CAPSULE_SHIFT); type("a", 0); CHECK(g_capsule == PLAYER_CAPSULE_NONE); type("b", 0);
+        press(KEYCODE_LEFT_SHIFT, 1); g_ms += 700; press(KEYCODE_LEFT_SHIFT, 1); CHECK(g_capsule == PLAYER_CAPSULE_SHIFT_LOCKED); type("cd", 0); alt_tap(a); type("w", 0); CHECK(g_capsule == PLAYER_CAPSULE_SHIFT_LOCKED);
+        press(KEYCODE_LEFT_SHIFT, 1); CHECK(g_capsule == PLAYER_CAPSULE_NONE); type("e", 0); IS("AbCD1e");
+        /* The field goes: nothing is shown any more. */
+        alt_tap(a); H.hide(NULL); CHECK(g_capsule == PLAYER_CAPSULE_NONE);
+        /* With no field: the character's key, Alt not with it; let go of as what it was pressed as, though Alt went first. */
+        g_ms += 5000; g_text[0] = g_got[0] = 0;
+        key(a, OWN | KEY_DOWN, KEYMOD_ALT); with_alt('1', 'w'); alt_key('?', 'v', OWN | KEY_DOWN, KEYMOD_ALT); key(a, OWN, 0); alt_key('v', 'v', OWN, 0);
+        CHECK(!strcmp(g_got, "+57/12 +8/200000 -8/200000 +76/41 -57/0 -76/41 ") || !strcmp(g_got, "+57/12 +8/0 -8/0 +76/41 -57/0 -76/41 "));
+        g_got[0] = 0; alt_tap(a); type("wx", 0); CHECK(!strcmp(g_got, "+57/12 -57/0 +8/0 -8/0 +52/0 -52/0 "));
+        g_got[0] = 0; alt_tap(a); alt_tap(a); type("wx", 0); alt_tap(a); type("z", 0); CHECK(!strcmp(g_got, "+57/12 -57/0 +57/12 -57/0 +8/0 -8/0 +15/0 -15/0 +57/12 -57/0 +54/0 -54/0 "));
+        /* Shift touched for a letter goes with it. */
+        g_got[0] = 0; press(KEYCODE_LEFT_SHIFT, 1); type("ww", 0); CHECK(!strcmp(g_got, "+59/41 -59/41 +51/41 -51/41 +51/0 -51/0 ") || !strcmp(g_got, "+59/0 -59/0 +51/41 -51/41 +51/0 -51/0 "));
+        IS("");
+    }
+    CHECK(g_redrawn > 0);
+}
+
+/* Alt where letters change places: the key's place has the sign, whatever letter it types. */
+static void alt_azerty(void)
+{
+    g_letters = "azerty";
+    g_player.screen_w = g_player.screen_h = g_player.surface_w = g_player.surface_h = g_player.upright_w = 720;
+    field(MEGLER_KEYBOARD_TEXT, 0); alt_tap(KEYCODE_LEFT_ALT); type("qq", 0); alt_tap(KEYCODE_LEFT_ALT); type("ww", 0); IS("#a1z");
+}
+
 /* A phone without keys: the keyboard on its screen, and a Bluetooth one. */
 static void on_screen(void)
 {
@@ -185,6 +241,38 @@ static void turkish(void)
 {
     g_language = "tr";
     field(MEGLER_KEYBOARD_TEXT, 0); press('i', KEYMOD_SHIFT); press(0x131, KEYMOD_SHIFT); hold('i', 0); IS("\xC4\xB0I\xC4\xB0");
+}
+
+/* Keys that are printed AZERTY, and QWERTY typed on them: letters, capitals, a letter held, a key without a symbol, a shortcut. */
+static void azerty(void)
+{
+    g_letters = "azerty";
+    field(MEGLER_KEYBOARD_TEXT, 0); type("aqzw", 0); press('a', KEYMOD_SHIFT); type("bm1 ", 0); IS("qawzQbm1 ");
+    field(MEGLER_KEYBOARD_TEXT, 0); hold('q', 0); type("znd", 0); IS("Awnd");
+    field(MEGLER_KEYBOARD_PASSWORD, 0); type("azerty", 0); IS("qwerty");
+    field(MEGLER_KEYBOARD_TEXT, 0);
+    g_ms += 60; E.type = SCREEN_EVENT_KEYBOARD; E.sym = -1; E.cap = 'q'; E.flags = OWN | KEY_DOWN; E.mods = KEYMOD_SHIFT; player_keyboard_screen(EV); IS("A");
+    field(MEGLER_KEYBOARD_TEXT, 0); press('q', KEYMOD_CTRL); IS(""); CHECK(!strcmp(g_got, "+29/3000 -29/3000 "));
+    field(MEGLER_KEYBOARD_TEXT, 0); press(KEYCODE_BACKSPACE, 0); press(KEYCODE_RETURN, 0); CHECK(g_backspaces == 1 && !strcmp(g_got, "<2>"));
+}
+
+/* Vietnamese by Telex: in a field of plain text, with capitals of each kind, Backspace, and what ends a word. */
+static void vietnamese(void)
+{
+    g_vietnamese = "telex";
+    field(MEGLER_KEYBOARD_TEXT, 0); type("tieesng vieejt", 0); IS("ti\xE1\xBA\xBFng vi\xE1\xBB\x87t");
+    field(MEGLER_KEYBOARD_TEXT, 0); hold('d', 0); type("daf nawxng", 0); IS("\xC4\x90\xC3\xA0 n\xE1\xBA\xB5ng");
+    field(MEGLER_KEYBOARD_TEXT, 0); press('d', KEYMOD_SHIFT); type("daf", 0); IS("\xC4\x90\xC3\xA0");
+    field(MEGLER_KEYBOARD_TEXT, 0); type("vieejt", 0); press(KEYCODE_BACKSPACE, 0); type("t", 0); IS("vi\xE1\xBB\x87t");
+    field(MEGLER_KEYBOARD_TEXT, 0); type("ash", 0); IS("ash"); press(KEYCODE_BACKSPACE, 0); IS("\xC3\xA1");
+    /* The cursor elsewhere, or the text another: a word of its own. */
+    field(MEGLER_KEYBOARD_TEXT, 0); type("a", 0); press(KEYCODE_LEFT, 0); type("a", 0); IS("aa");
+    field(MEGLER_KEYBOARD_TEXT, 0); type("a", 0); H.show(NULL, MEGLER_KEYBOARD_TEXT, 0, MEGLER_ENTER_DONE); type("a", 0); IS("aa");
+    field(MEGLER_KEYBOARD_TEXT, 0); type("a", 0); H.show(NULL, MEGLER_KEYBOARD_TEXT, MEGLER_KEYBOARD_F_AGAIN, MEGLER_ENTER_DONE); type("a", 0); IS("\xC3\xA2");
+    /* Not where it is no text. */
+    field(MEGLER_KEYBOARD_PASSWORD, 0); type("aas", 0); IS("aas");
+    field(MEGLER_KEYBOARD_EMAIL, 0); type("aas", 0); hold('b', 0); IS("aasB");
+    field(MEGLER_KEYBOARD_TEXT, 0); type("a.s", 0); IS("a.s");
 }
 
 static void touch(int type, int id, int x, int y) { E.type = type; E.id = id; E.at[0] = E.place[0] = x; E.at[1] = E.place[1] = y; g_ms += 10; CHECK(player_keys_touch(EV, type)); }
@@ -254,7 +342,7 @@ static void awake(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = { { "letters", in_letters }, { "events", by_events }, { "classic", classic }, { "screen", on_screen }, { "turkish", turkish }, { "fingers", fingers },
-                                                                            { "awake", awake } };
+                                                                            { "awake", awake }, { "azerty", azerty }, { "vietnamese", vietnamese }, { "alt", alt }, { "alt-azerty", alt_azerty } };
     size_t i;
     char *line;
     g_player.screen_w = g_player.screen_h = 1440;

@@ -39,6 +39,24 @@ bool player_has_keys(void)
 }
 
 /*
+ * A letter of the phone's own keys as its user has them in BlackBerry 10, which lets one type QWERTY on keys that are printed AZERTY; Screen tells an app of what is printed. The setting megler.letters says which
+ * change places: "azerty", A and Q, Z and W; "qwertz", Y and Z.
+ */
+static int letter(int c)
+{
+    static const char *pairs;
+    const int small = c >= 'A' && c <= 'Z' ? c + 32 : c;
+    const char *p;
+    if (!pairs) {
+        char v[16];
+        pairs = !player_has_keys() || !player_setting(NULL, "letters", v, sizeof(v)) ? "" : !strcmp(v, "azerty") ? "aqzw" : !strcmp(v, "qwertz") ? "yz" : "";
+        if (pairs[0]) player_log("keys: letters that change places: %s", pairs);
+    }
+    for (p = pairs; *p; p += 2) if (small == p[0] || small == p[1]) return c - small + (small == p[0] ? p[1] : p[0]);
+    return c;
+}
+
+/*
  * A key's symbol, whole: a Q10 tells of some keys that are no text by their low byte alone (Shift 0xE1 for 0xF0E1, Alt 0xE9, Sym 0xD3, Delete 0xFF), with the same on the cap, or
  * nothing. A letter of that number (0xE9) has a cap of its own there; on a phone without keys, whose keyboards are the one on the screen and a Bluetooth one, it is always a letter.
  */
@@ -48,7 +66,7 @@ int player_key_norm(int sym, int cap)
         switch (sym) {
         case 0xE1: case 0xE2: case 0xE3: case 0xE4: case 0xE9: case 0xEA: case 0xD3: case 0xFF: return 0xF000 + sym;
         }
-    return sym;
+    return letter(sym);
 }
 
 /* Android's KEYCODE_* of a key by what is on its cap; 0: none. */
@@ -83,10 +101,39 @@ static int android_key(int cap)
 /* Android's keys for what plays: play, pause, stop, next, previous, back and on, record. */
 static bool media_key(int key) { return key == 126 || key == 127 || (key >= 85 && key <= 90) || key == 130; }
 
-/* A key as a key, not text: false when Android has none for it. */
-bool player_input_key(screen_event_t sev)
+/* Android's key for a character, and the meta with which it is that one (Shift's, for what stands above another: '?' over '/'); 0: none. */
+int player_android_key(unsigned c, int *extra)
+{
+    static const char above[] = "!1\"'$4%5&7(9)0:;<,>.?/^6_-{[|\\}]~`";
+    const char *p;
+    int key = android_key((int)c);
+    *extra = 0;
+    for (p = above; !key && *p; p += 2) if ((unsigned char)p[0] == c) {
+        key = android_key(p[1]);
+        *extra = 0x41;
+    }
+    return key;
+}
+
+/* A key by Android's number, pressed or let go of, with the phone's modifiers as Android's meta and `extra` more. */
+bool player_input_android_key(int key, bool down, int mods, int extra)
 {
     static bool said;
+    if (!key) return false;
+    /* (While the app is the phone's player BB10 brings it these by itself, nowplaying.c, whoever's they are: twice, and it plays on.) */
+    if (media_key(key) && player_nowplaying_has()) return true;
+    if (!said) {
+        said = true;
+        megler_input_device(MEGLER_DEVICE_ID_KEYBOARD, MEGLER_DEVICE_KEYBOARD, true, "Keyboard", 0, 0);
+        player_log("input: a keyboard of keys");
+    }
+    megler_key_meta(key, down, meta_of(mods) | extra);
+    return true;
+}
+
+/* A key as a key, not text: false when Android has none for it. */
+bool player_input_key(screen_event_t sev, int extra)
+{
     static int told;
     int flags = 0, cap = 0, sym = 0, mods = 0, key;
     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
@@ -102,16 +149,7 @@ bool player_input_key(screen_event_t sev)
         told++;
         player_log("input: the key 0x%x (cap 0x%x, flags 0x%x, with 0x%x): Android's %d", (unsigned)sym, (unsigned)cap, (unsigned)flags, (unsigned)mods, key);
     }
-    if (!key) return false;
-    /* (While the app is the phone's player BB10 brings it these by itself, nowplaying.c, whoever's they are: twice, and it plays on.) */
-    if (media_key(key) && player_nowplaying_has()) return true;
-    if (!said) {
-        said = true;
-        megler_input_device(MEGLER_DEVICE_ID_KEYBOARD, MEGLER_DEVICE_KEYBOARD, true, "Keyboard", 0, 0);
-        player_log("input: a keyboard of keys");
-    }
-    megler_key_meta(key, (flags & KEY_DOWN) != 0, meta_of(mods));
-    return true;
+    return player_input_android_key(key, (flags & KEY_DOWN) != 0, mods, extra);
 }
 
 /* ------------------------------------------------------------------------------------------------------------ a mouse */

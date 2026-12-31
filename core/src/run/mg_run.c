@@ -13,6 +13,7 @@
 #include "../adb/mg_adbd.h"
 #include "../apk/mg_apk.h"
 #include "../apk/mg_bundle.h"
+#include "../artvm/mg_artvm.h"
 #include "../bionic/mg_bionic.h"
 #include "../bionic/mg_fd.h"
 #include "../drivers/mg_driver.h"
@@ -174,12 +175,17 @@ void mg_run_ended(int status, const char *reason)
     mg_info("run: the app has ended (status %d%s%s)", status, reason ? ", " : "", reason ? reason : "");
     /* (A fault of a thread that runs on as the process ends after a clean exit is then no crash of the app's: mg_core.h.) */
     if (status == 0 && !reason) mg_core_app_ended_cleanly();
+    if (status && reason) mg_apart_faulted();
     /* An app that ended for want of addresses is started again at once, its next run another than this one was: mg_apart.h. */
     if (status && reason && !mg_run_restart_wanted() && mg_apart_starts_again()) mg_run_restart_asked("Google Play services to be in a process of their own");
+    if (!status && mg_proc_slot() <= 0) mg_artvm_ended(false);
     if (g_config.on_exit) g_config.on_exit(g_config.user, status, reason);
     /* (Last: a thread that faulted holding a lock this needs stops here, its end told.) */
     /* (Nor a copy of the process: one TikTok Lite made ended so on the BlackBerry Leap, out of the first's sight, and the next start looked through the WebView's library anew, 12 s.) */
-    if (status && mg_proc_slot() <= 0) mg_ld_records_doubted();
+    if (status && mg_proc_slot() <= 0) {
+        mg_ld_records_doubted();
+        mg_artvm_ended(true);
+    }
 }
 
 /* ------------------------------------------------------ the battery (mg_run.h) */
@@ -213,7 +219,7 @@ void mg_battery_set(const mg_battery *now)
     }
     is = g_battery_set ? &g_battery : &k_battery_default;
     /* What an app is told of when it changes (mg_run.h). Being set to what it is already is no change, however often. */
-    if (is->level != was.level || is->scale != was.scale || is->status != was.status || is->plugged != was.plugged) mg_atomic_add(&g_battery_changes, 1);
+    if (is->level != was.level || is->scale != was.scale || is->status != was.status || is->plugged != was.plugged || is->charge_uah != was.charge_uah) mg_atomic_add(&g_battery_changes, 1);
     mg_lock_release(&g_battery_lock);
 }
 
@@ -409,9 +415,15 @@ static void MG_HOSTCB probe_pages_line(const char *text, void *user)
     mg_info("pages: %s", text);
 }
 
+/* The app is being brought back on the page it was on (megler.KeptTask), or was a moment ago. */
+static volatile i32 g_comes_back;
+void mg_run_comes_back(bool on) { mg_atomic_xchg(&g_comes_back, on ? 1 : 0); }
+
 static void on_crash(const char *report)
 {
     mg_atomic_xchg(&g_crashing, 1);
+    /* (A fault as it comes back so: started again, from its first page, which is what it did before there was anything to come back to.) */
+    if (mg_atomic_xchg(&g_comes_back, 0)) mg_run_restart_asked("its first page: it failed as it came back on the page it was on");
     mg_run_ended(-1, report);
     /* (The next process waits for this one to be gone; else the thread that faulted stands here and the shell shows what happened.) */
     if (g_restart) mg_host_exit_now(1);
@@ -1509,7 +1521,7 @@ static bool app_read(const megler_run_config *config, mg_apk_info *info)
 static struct {
     mg_lock lock;
     mg_cond over;
-    bool made, waits;
+    bool made, waits, held;            /* held: the app's main thread is waiting now */
 } g_shell_wait = { MG_LOCK_NAMED("the app's wait for its shell") };
 
 void megler_app_waits(bool waits)
@@ -1535,14 +1547,31 @@ u32 mg_run_wait_for_shell(void)
     const u64 began = mg_time_monotonic_ns();
     u64 waited = 0;
     mg_lock_acquire(&g_shell_wait.lock);
+    g_shell_wait.held = g_shell_wait.waits;
     while (g_shell_wait.waits && waited < SHELL_WAIT_NS) {
         mg_cond_wait_ns(&g_shell_wait.over, &g_shell_wait.lock, SHELL_WAIT_NS - waited);
         waited = mg_time_monotonic_ns() - began;
     }
     if (g_shell_wait.waits) mg_warn("run: the shell has not said that the app may go on for a minute: it does");
-    g_shell_wait.waits = false;
+    g_shell_wait.waits = g_shell_wait.held = false;
     mg_lock_release(&g_shell_wait.lock);
     return (u32)(waited / 1000000u);
+}
+
+bool mg_run_waits_for_shell(void)
+{
+    bool held;
+    mg_lock_acquire(&g_shell_wait.lock);
+    held = g_shell_wait.held;
+    mg_lock_release(&g_shell_wait.lock);
+    return held;
+}
+
+/* (On a thread of its own: it waits there for the process's end.) */
+static MG_HOSTCB void nothing_to_compile(void *unused)
+{
+    (void)unused;
+    mg_compile_only_done(MEGLER_COMPILE_NONE, "the app's code is all in its libraries, or its engine's: nothing to compile ahead of time");
 }
 
 bool mg_run_start(const megler_run_config *config)
@@ -1586,6 +1615,7 @@ bool mg_run_start(const megler_run_config *config)
     g_config.apk_path = g_apk_path;
     g_config.gms_apk_path = config->gms_apk_path ? mg_strdup(config->gms_apk_path) : NULL;
     g_config.code_dir = config->code_dir && config->code_dir[0] ? mg_strdup(config->code_dir) : NULL;
+    g_config.package_version = config->package_version && config->package_version[0] ? mg_strdup(config->package_version) : NULL;
     g_config.gms_splits_dir = config->gms_apk_path && config->gms_splits_dir && config->gms_splits_dir[0] ? mg_strdup(config->gms_splits_dir) : NULL;
     g_config.gms_package = config->gms_package && config->gms_package[0] ? mg_strdup(config->gms_package) : NULL;
     /*
@@ -1712,6 +1742,8 @@ bool mg_run_start(const megler_run_config *config)
     if (mg_compile_only()) mg_thread_base_here();
     else if (mg_flag("no-thread-budgets")) mg_thread_budgets(0, 0, 0, 0);
     else mg_flags_each("thread-budgets-", budgets_flag, NULL);
+    /* (The flag no-lend-rests: a priority lent has no end, as before.) */
+    if (!mg_compile_only() && !mg_flag("no-lend-rests")) mg_thread_watch_loans();
 #if defined(__QNXNTO__)
     mg_flags_each("clock-ahead-", clock_flag, NULL);
 #endif
@@ -1796,6 +1828,16 @@ bool mg_run_start(const megler_run_config *config)
             mg_host_reserve_want((u32)count, (u32)mb);
             mg_host_reserve_refill();
         }
+    }
+    /*
+     * Started for the app's code to be compiled and nothing of it to be run (megler_compile_ahead_only): only the Java driver's apps have such code. The other drivers
+     * ran the app all the same, a game with no window and out of sight, and every app after it waited for its turn (Hexcellence, HP Elite x3, 0.1.0.1042).
+     */
+    if (mg_compile_only() && g_driver != &mg_driver_java) {
+        mg_thread *const t = mg_thread_start(nothing_to_compile, NULL, 512u * 1024u, "nothing to compile");
+        if (t) mg_thread_detach(t);
+        mg_apk_info_free(&info);
+        return t != NULL;
     }
     if (!g_driver->start(&g_config, &info)) {
         mg_atomic_xchg(&g_active, 0);
@@ -2021,7 +2063,7 @@ void mg_run_set_paused(bool paused)
     /* Android hands an app in the background no sensor events: the phone's are stopped meanwhile. */
     mg_sensors_set_paused(paused);
     mg_atomic_xchg(&g_paused, paused ? 1 : 0);
-    if (paused) mg_storage_use_paused();
+    mg_storage_use_paused(paused);
     mg_run_timer_check();
     if (g_active && g_driver && g_driver->set_paused) g_driver->set_paused(paused);
 }

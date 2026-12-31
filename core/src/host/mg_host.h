@@ -123,6 +123,17 @@ MG_HOSTAPI size_t mg_mem_discard(void *p, size_t size, void (MG_HOSTCB *fn)(u8 *
  */
 MG_HOSTAPI bool mg_mem_touch_fills(void);
 /*
+ * Whether a page of a file's view (mg_file_map) that was read once does not show what is written to the file later through a descriptor -- on QNX, where msync with MS_INVALIDATE has it read again --, and
+ * the pages of [p, p + n) made to show it.
+ */
+#if defined(__QNXNTO__)
+MG_HOSTAPI bool mg_mem_view_stale(void);
+MG_HOSTAPI void mg_mem_view_again(void *p, size_t n);
+#else
+#define mg_mem_view_stale() false
+#define mg_mem_view_again(p, n) ((void)(p), (void)(n))
+#endif
+/*
  * Called with memory the system itself is about to write into (a file's or a socket's bytes read into a buffer the app
  * gave): the layer above commits pages of it that it gave back (bionic/mg_libc_mem.c, madvise), which the system would
  * refuse to write into -- the call failing -- where the app's own code faults and has them committed again.
@@ -139,6 +150,8 @@ MG_HOSTAPI void mg_mem_set_before_system_write(void (MG_HOSTCB *fn)(void *p, siz
  * costs a walk of the mappings.
  */
 MG_HOSTAPI void mg_mem_set_before_system_read(void (MG_HOSTCB *fn)(const void *p, size_t size));
+/* What there is at the page of `p`: 1 memory, with whatever access; 0 nothing; 2 addresses held with no memory (Windows' reserve); -1 where the host cannot say. */
+MG_HOSTAPI int mg_mem_there(const void *p);
 /* Whether the page at `p` is committed, and its access (MG_PROT_*, -1 for any other): false where the host cannot say (POSIX). */
 MG_HOSTAPI bool mg_mem_page_state(const void *p, bool *committed, int *prot);
 /*
@@ -218,6 +231,17 @@ MG_HOSTAPI mg_section *mg_section_create(u64 size);
  */
 MG_HOSTAPI mg_section *mg_section_create_code(u64 size);
 MG_HOSTAPI void *mg_section_map(mg_section *s, u64 offset, size_t size, bool writable, void **base);
+/*
+ * [offset, offset + size) of the section shown at exactly `at`, in the place of what the caller has mapped there -- a reservation, anonymous memory, another view --: writable where
+ * `writable`, else read-only. All three whole pages. Given back by mg_section_unmap(at, size) where it is a view of its `own`, else with the view it was put into. False where the host has no
+ * such thing, which MG_SECTION_MAPS_OVER says beforehand: on Windows a view is made in free addresses alone and begins on 64 KB.
+ */
+#if MG_HOST_WINDOWS || defined(__APPLE__)
+#define MG_SECTION_MAPS_OVER 0
+#else
+#define MG_SECTION_MAPS_OVER 1
+#endif
+MG_HOSTAPI bool mg_section_map_fixed(mg_section *s, u64 offset, size_t size, void *at, bool writable, bool own);
 /*
  * A view that may be read and run, not written: code written through a writable view of the same section (or the
  * descriptor) and run here, as a hook's or a JIT's two mappings of one memfd are. NULL where the host refuses it.
@@ -382,6 +406,8 @@ MG_HOSTAPI void mg_thread_waits_for(mg_thread *owner);
 MG_HOSTAPI void mg_thread_waits_for_too(mg_thread *t);
 MG_HOSTAPI void mg_thread_waits_over(void);
 MG_HOSTAPI bool mg_thread_can_lend(void);          /* whether the caller's priority is above normal */
+/* From here on a thread that has been waited for so for a second stands at its own priority for a moment now and then, so that whom it waits for itself comes to a processor. Once. */
+MG_HOSTAPI void mg_thread_watch_loans(void);
 /*
  * The caller stops all other threads of the runtime's, a collector's pause, and lets them go on: above every one of the app's in between, for all of them wait for it. And one it
  * waits for, that runs yet: above them too, till all go on.
@@ -395,22 +421,32 @@ MG_HOSTAPI void mg_thread_before_all(bool begins);
 #define mg_thread_waits_for_too(t) ((void)(t))
 #define mg_thread_waits_over() ((void)0)
 #define mg_thread_can_lend() false
+#define mg_thread_watch_loans() ((void)0)
 #define mg_thread_stops_others(begins) ((void)(begins))
 #define mg_thread_before_all(begins) ((void)(begins))
 #define mg_thread_hurry(t) ((void)(t))
 #endif
 /*
  * What the thread of an id (mg_thread_self_id on it) does now, in words: waiting and for what, ready and not given a processor, running, and at what priority. For a line that
- * says why something came late. False, and nothing, where the host cannot tell of a running thread's (all but QNX).
+ * says why something came late. False, and nothing, where the host cannot tell of a running thread's (all but QNX and Windows; Windows does not say of one in none of the layer's
+ * waits whether it has a processor: mg_thread_spent does, of a time).
  */
-#if defined(__QNXNTO__)
+#if MG_HOST_WINDOWS
 MG_HOSTAPI bool mg_thread_doing(u32 id, char *out, size_t size);
 MG_HOSTAPI u32 mg_thread_number(const mg_thread *t);        /* its mg_thread_self_id */
+/* The processor's time a thread has had since it began, and its time in the layer's waits, to now: of two readings what is left is a processor waited for, or a wait of the host's own. */
+MG_HOSTAPI bool mg_thread_spent(u32 id, u64 *ran_ns, u64 *waited_ns);
+#define mg_threads_doing_beside(id) ((void)(id))
+#elif defined(__QNXNTO__)
+MG_HOSTAPI bool mg_thread_doing(u32 id, char *out, size_t size);
+MG_HOSTAPI u32 mg_thread_number(const mg_thread *t);        /* its mg_thread_self_id */
+#define mg_thread_spent(id, ran_ns, waited_ns) ((void)(id), *(ran_ns) = *(waited_ns) = 0, false)
 /* The same of every thread whose name has what thread `id`'s has from its last '-' on ("AOutle2-V0": all the "-V0" there are), a line of the log each: the others of a player's. */
 MG_HOSTAPI void mg_threads_doing_beside(u32 id);
 #else
 #define mg_thread_doing(id, out, size) ((void)(id), (out)[0] = 0, false)
 #define mg_thread_number(t) ((void)(t), 0u)
+#define mg_thread_spent(id, ran_ns, waited_ns) ((void)(id), *(ran_ns) = *(waited_ns) = 0, false)
 #define mg_threads_doing_beside(id) ((void)(id))
 #endif
 /* The name the system's own tools show a thread by (QNX: pidin, the kernel's trace); NULL for the caller. Nothing elsewhere. */
@@ -593,6 +629,7 @@ MG_HOSTAPI bool mg_thread_suspend(mg_thread *t, mg_thread_regs *out);
  * without a word, and its record stays.
  */
 MG_HOSTAPI bool mg_thread_there(mg_thread *t);
+/* One of these for each mg_thread_suspend that said true, and none else: the thread's record is kept from ending, and from being freed, from the one to the other. */
 MG_HOSTAPI void mg_thread_resume(mg_thread *t);
 /*
  * Where another thread that runs, or is ready to, is: its pc and sp, for the processor's profile, without stopping it. 2 one that runs, on
@@ -1116,8 +1153,23 @@ MG_HOSTAPI i64 mg_file_pread(mg_file *f, void *buf, size_t n, u64 offset, int *e
 MG_HOSTAPI i64 mg_file_pwrite(mg_file *f, const void *buf, size_t n, u64 offset, int *err);
 MG_HOSTAPI i64 mg_file_seek(mg_file *f, i64 offset, int whence, int *err);   /* whence: 0 set, 1 cur, 2 end */
 MG_HOSTAPI bool mg_file_truncate(mg_file *f, u64 size, int *err);
+#if MG_HOST_WINDOWS
+/*
+ * The same where no view may be in the way: *mapped, one is, which Windows cuts no file under (mg_file_truncate then gives the descriptor a new file and leaves the view the old one, which is right
+ * where the view is another program's, and not for an app's own, bionic/mg_libc_mem.c, mg_mem_views_cut). mg_file_map_shared_at: a view of [offset, offset + size), to be written or only read, in
+ * place of the reservation [at, at + whole), offset and at on 64 KB; what of it is past the view's 64 KB is reserved still (*tail). False: the reservation is there again, all of it *tail (or that
+ * is NULL: another took the place). `at` NULL: whether such a view of the file can be made at all.
+ */
+MG_HOSTAPI bool mg_file_truncate_unseen(mg_file *f, u64 size, bool *mapped, int *err);
+MG_HOSTAPI bool mg_file_map_shared_at(mg_file *f, u64 offset, size_t size, void *at, size_t whole, bool writable, void **tail, size_t *tail_size);
+#endif
 MG_HOSTAPI bool mg_file_sync(mg_file *f);
 MG_HOSTAPI bool mg_file_stat(mg_file *f, mg_stat *st);
+/*
+ * Which file it is, whatever its name and however it was opened: the host's number of its volume and its own there. No other file has the two while anything has this one,
+ * a view of it among that; what is at its path by now may be another file (deleted and written again, renamed over, cut under a view). False where the host says none.
+ */
+MG_HOSTAPI bool mg_file_id(mg_file *f, u64 id[2]);
 /*
  * A range of a file's bytes locked for this handle, shared or `exclusive`, as SQLite locks a database: at once or not at all
  * (false with *err MG_E_BUSY when another handle holds a lock there that conflicts -- of another process or of this one, each
@@ -1207,9 +1259,9 @@ MG_HOSTAPI void *mg_file_read_view_holed(mg_file *f, u64 offset, size_t size, si
  * mg_ram_files_counts: how many files of it this run was given from memory, and their bytes.
  */
 /*
- * mg_file_in_memory: whether an open file is one of them. mg_file_map_over: a view of such a file's [offset, offset + size) put at
+ * mg_file_in_memory: whether an open file is one of them. mg_file_map_over: a view of a file's [offset, offset + size) put at
  * `at`, over whatever the process has mapped there (both on a page's edge): read-only, private -- a page made writable later is a
- * copy of its own --, and not to be run. False, nothing done, for any other file or elsewhere.
+ * copy of its own --, and not to be run. False, nothing done, where the host shows none so (a Windows view begins at 64 KB).
  */
 #if defined(__QNXNTO__)
 void mg_ram_files_root(const char *root, u32 most_mb);
@@ -1230,10 +1282,10 @@ int mg_ram_files_test(int what);
  */
 bool mg_file_code_shown(const char *path, u64 offset, size_t size, void *at);
 /*
- * A whole file about to be looked at here and there through a view: its pages brought into memory in turn, by a thread beside, where they are not there. `wait`: they
+ * A file about to be looked at here and there through a view, all of it (`size` 0) or a part: its pages brought into memory in turn, by a thread beside, where they are not there. `wait`: they
  * are when this returns, for another process (this one ends without giving the view back).
  */
-void mg_file_bring(const char *path, bool wait);
+void mg_file_bring(const char *path, u64 offset, u64 size, bool wait);
 void mg_file_code_keep(const char *path, u64 offset, size_t size);
 bool mg_file_in_memory(const mg_file *f);
 bool mg_file_map_over(mg_file *f, u64 offset, size_t size, void *at);
@@ -1241,8 +1293,12 @@ bool mg_file_map_over(mg_file *f, u64 offset, size_t size, void *at);
 #define mg_ram_files_root(root, most_mb) ((void)(root), (void)(most_mb))
 #define mg_ram_files_give_back(views) ((void)(views))
 #define mg_file_in_memory(f) ((void)(f), false)
+#if defined(__linux__) && !MG_HOST_WINDOWS      /* (the PC's core is an ELF of its own, on Windows) */
+bool mg_file_map_over(mg_file *f, u64 offset, size_t size, void *at);
+#else
 #define mg_file_map_over(f, offset, size, at) ((void)(f), (void)(offset), (void)(size), (void)(at), false)
-#define mg_file_bring(path, wait) ((void)(path), (void)(wait))
+#endif
+#define mg_file_bring(path, offset, size, wait) ((void)(path), (void)(offset), (void)(size), (void)(wait))
 #endif
 /* Whether the host runs no memory that two mappings share but a file's (QNX), so that a library's code is no section's: ld/mg_ld_text.c. */
 #if defined(__QNXNTO__)
@@ -1324,15 +1380,15 @@ MG_HOSTAPI void mg_host_call_costs(mg_call_cost out[MG_CALLS]);
  */
 MG_HOSTAPI void mg_host_calls_keep(u32 most);
 MG_HOSTAPI bool mg_host_call_kept(u32 i, u32 *thread, char *out, size_t size);
-/* The files opened most since it was last asked, by folder and ending, `most` of them in words. */
+/* The files opened most since it was last asked, by folder and ending, `most` of them in words; those of the others that took the longest; and what was asked about in vain. */
 MG_HOSTAPI void mg_host_opened_most(char *out, size_t size, int most);
-/* And what the memory's calls cost, those of the host's own (Windows; zeros elsewhere): count and time alone. */
+/* And what the memory's calls cost, those of the host's own (Windows, Linux and QNX; zeros elsewhere): count and time alone. */
 enum {
     MG_MEMORY_ASKED,       /* what is at an address (VirtualQuery) */
     MG_MEMORY_TAKEN,       /* reserved, committed */
     MG_MEMORY_GIVEN,       /* given back */
-    MG_MEMORY_PROTECTED,   /* another protection */
-    MG_MEMORY_VIEWED,      /* a section or a file mapped, or no more */
+    MG_MEMORY_PROTECTED,   /* another protection (on POSIX memory is committed so, too) */
+    MG_MEMORY_VIEWED,      /* a section or a file mapped, or no more (on POSIX that is one of those given back) */
     MG_MEMORY_CALLS
 };
 MG_HOSTAPI void mg_host_memory_costs(mg_call_cost out[MG_MEMORY_CALLS]);
@@ -1809,7 +1865,8 @@ MG_HOSTAPI bool mg_proc_event_wait(int i, u32 seq, u64 timeout_ns);
  * (copy-on-write), each view of shared memory (mg_shared_alloc, sections, the views of files) the same pages; the handles
  * the host was asked to hand down (mg_file_set_inherit, mg_section_set_inherit) are the copy's too, by the same values.
  * The core's own locks are the caller's to hold across it. Returns 1 in the parent, the copy's handle in *child and its
- * host id in *host_id; 0 in the copy; -1 when the host refuses (`why` says what it said).
+ * host id in *host_id; 0 in the copy; -1 when the host refuses (`why` says what it said); -2 when it did not come to it
+ * this time and may the next: once the caller has let the other threads go on, which stand while it holds those locks.
  */
 MG_HOSTAPI int mg_host_fork(mg_hproc *child, u32 *host_id, char *why, size_t size);
 /* Said by a copy once it runs as a process of its own: one killed before it said so hung in its fork, and the log says where. */
@@ -1902,17 +1959,31 @@ MG_HOSTAPI bool mg_host_address_space(u32 *free_mb, u32 *largest_free_mb, u32 *r
  * allocation asks, when the addresses run low, went to whatever came next (Mesa's 4 MB blocks, 0.1.0.840), so it is given only
  * to the allocation that needs it.
  *
- * mg_host_reserve_want: how many to keep (4 at most) and of what size; mg_host_reserve_refill takes what is missing, each
- * only from a free stretch three times its size (at the start, and again when such a stretch is free once more), and says so
- * when it took one again. mg_host_reserve_take: one more of `mb` megabytes, so placed; false where it could not be had.
+ * mg_host_reserve_want: how many to keep (4 at most) and of what size; mg_host_reserve_refill takes what is missing: the place
+ * of one that was given, once that is free again (on Windows: what was put there may have been wanted for a moment alone), else
+ * one from a free stretch three times its size (at the start, and again when such a stretch is free once more), and says so when
+ * it took one again. mg_host_reserve_take: one more of `mb` megabytes, so placed; false where it could not be had.
  * mg_host_reserve_free_for: one of `bytes` or more given back (the smallest such), true where one was; `why` is said in the
- * log. An allocation bigger than every reserve gets none, and the reserves taken after it are that size (and 8 MB) at least.
+ * log. An allocation bigger than every reserve gets those that hold it together, where they lie side by side or with nothing
+ * but free addresses between them (on Windows; on the other hosts none), and the reserves taken after it are that size (and
+ * 8 MB) at least, two of them together from 64 MB on.
  * mg_host_reserve_held: the megabytes held in all, and in how many.
+ * mg_host_reserve_hold: together they are to hold an allocation of `bytes` from now on. Those held are given back and taken
+ * again as big as that needs, where a stretch three times what they come to is free; else, and where they are big enough,
+ * nothing is done.
+ * mg_host_reserve_keep: the addresses [at, at + size), given back a moment ago, are one of the reserves from now on, where one
+ * is missing: the place of a big allocation that is gone and will be made again. No more are kept in all than there are to be
+ * (8 MB more each): of two places the bigger one. False where none is missing, where a bigger one is held, or where somebody
+ * else has the addresses already.
  */
 MG_HOSTAPI void mg_host_reserve_want(u32 count, u32 mb);
 MG_HOSTAPI u32 mg_host_reserve_refill(void);
 MG_HOSTAPI bool mg_host_reserve_take(u32 mb);
 MG_HOSTAPI bool mg_host_reserve_free_for(u64 bytes, const char *why);
+MG_HOSTAPI void mg_host_reserve_hold(u64 bytes);
+MG_HOSTAPI bool mg_host_reserve_keep(void *at, size_t size);
+/* For the tests: reserves are looked at together as though the process had the addresses from `lo` to `hi` alone; NULL, NULL: all it has. */
+MG_HOSTAPI void mg_host_reserve_test_range(void *lo, void *hi);
 /*
  * A block of `bytes` (rounded up to 64 KB), committed and zeroed, at the top of the smallest reserve that holds it, the whole
  * megabytes of the reserve below it kept in reserve still: for a big block of the core's (mg_big_alloc), which mg_mem_release
@@ -1938,6 +2009,9 @@ MG_HOSTAPI u32 mg_host_reserve_held(u32 *count);
 #define MG_ADDRESS_OWNERS 3
 typedef struct mg_host_address_kinds {
     u32 images_mb, views_mb, private_mb, private_reserved_mb;
+    /* Total address-space counts from the same walk (when has_space is true), matching mg_host_address_space. */
+    bool has_space;
+    u32 free_mb, largest_free_mb, reserved_mb, committed_mb;
     /*
      * The private allocations of exactly 1 MB no owner has, and the megabytes of them reserved and not committed: where the
      * process's heap is the segment heap (the phone's), its segments -- the host's malloc's and so the app's -- which it

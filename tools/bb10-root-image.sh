@@ -22,7 +22,9 @@ for f in "$FROM/framework/arm/boot.oat" "$A9/lib-art/libdex2oat.so" "$A9/root/fr
   [ -f "$f" ] || { echo "no $f" >&2; exit 1; }
 done
 cmp -s "$FROM/framework/megler-framework.dex" "$A9/root/framework/megler-framework.dex" || { echo "$A9/root is another root than $FROM" >&2; exit 1; }
-# (Its framework's classes ready made too, which the core has a place for here.)
+# (Its framework's classes ready made too, which the core has a place for here; and what apps' starts run of it all laid first.)
+P="$W/tools/android9-art/profiles"
+[ -n "${MEGLER_FRAMEWORK_RAN+said}" ] || { [ ! -f "$P/framework.ran" ] || export MEGLER_FRAMEWORK_RAN="$P/framework.ran"; }
 MEGLER_FRAMEWORK_CLASSES="${MEGLER_FRAMEWORK_CLASSES-$W/tools/android9-art/framework-classes.txt}" bash "$W/tools/android9-art-image.sh"
 rm -rf "$TO"
 cp -al "$FROM" "$TO"
@@ -33,8 +35,8 @@ rm -f "$TO/framework/oat/arm/"*.art
 for f in "$A9/image/oat/arm/"*.odex "$A9/image/oat/arm/"*.vdex "$A9/image/oat/arm/"*.art; do [ -f "$f" ] && put "$f" "$TO/framework/oat/arm/$(basename "$f")"; done
 (cd "$A9/image/extra" && find . -type f ! -name .inputs) | while read -r f; do mkdir -p "$TO/$(dirname "$f")"; put "$A9/image/extra/$f" "$TO/$f"; done
 rm -rf "$TO/ready" "$TO/profiles"
-# (Which classes of Google Play services' go into the image beside their code: measured, by the DEX files of the APK.)
-if [ -d "$W/tools/android9-art/profiles" ]; then mkdir "$TO/profiles"; cp "$W/tools/android9-art/profiles/"*.prof "$TO/profiles/"; fi
+# (Which classes of Google Play services' go into the image beside their code, what of it is compiled and what lies first: measured, by the DEX files of the APK.)
+if [ -d "$P" ]; then mkdir "$TO/profiles"; for f in "$P/"????????????????.prof "$P/"????????????????.ran; do [ ! -f "$f" ] || cp "$f" "$TO/profiles/"; done; fi
 if [ -n "${MEGLER_STAGE_APKS:-}" ]; then
   STAGE="$(cd "$TO" && pwd).stage"   # (on a disk of the PC's: WSL reads it)
   mkdir -p "$STAGE"

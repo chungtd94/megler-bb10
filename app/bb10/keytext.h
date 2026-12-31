@@ -7,6 +7,9 @@
  * taken: what the modifiers say is so, on any phone and any keyboard; and where the phone has keys of its own, Shift pressed and let go of is remembered for the letter that comes next, until the phone
  * is seen to remember it by itself.
  *
+ * Alt is theirs too, on the phones that have it: held, the keys tell of the number or sign printed on them by themselves; touched and let go of, nothing says so to an app (as vietsman saw on a Classic), and
+ * it is remembered here as Shift is.
+ *
  * Nothing here asks the phone anything: keys and the time come in, the character to type goes out. tools/keytext-test.c tries it on a PC.
  */
 #ifndef MEGLER_BB10_KEYTEXT_H
@@ -25,9 +28,12 @@ typedef struct keytext {
     bool row, told;                              /* it is the row's on the screen, no key; and the letters have it among their modifiers: nothing is to be remembered for it */
     long at, alive;                              /* when Shift was last pressed, and last heard of while it is held */
     unsigned last;                               /* the small letter just typed, with nothing since: its capital, if its key stays down */
+    int alt;                                     /* KX_*, of Alt: the next key itself, its other character, that as all after it */
+    bool alt_used;                               /* something was typed since Alt was last pressed */
+    long alt_at;                                 /* when that was */
 } keytext;
 
-#define KX_TWICE 500                             /* ms within which a second touch of Shift is for all letters; after them it takes the first back */
+#define KX_TWICE 500                             /* ms within which a second touch of the row's Shift is for all letters; after them it takes the first back (a key's is for all of them whenever it comes) */
 #define KX_LONG 600                              /* a touch of the row's Shift that is as long is for all letters */
 #define KX_ALIVE 2500                            /* Shift is held no longer when nothing was typed with it for so long: its end was not told */
 #define KX_JUST 1500                             /* Shift touched so shortly before a field is there is for the field */
@@ -68,6 +74,19 @@ static unsigned kx_small(const keytext *k, unsigned c)
     return c;
 }
 
+/*
+ * The other character of a key of the phone's own, what Alt has it type: a Classic's, a Q10's and a Q5's, as BlackBerry 10's keymap for them has it. By the letter the phone tells of, whichever letters change
+ * places for its user: the key's place has it. 0: none.
+ */
+static unsigned kx_alt(unsigned c)
+{
+    static const char with[] = "q#w1e2r3t(y)u_i-o+p@a*s4d5f6g/h:j;k'l\"z7x8c9v?b!n,m.";
+    const char *p;
+    if (c >= 'A' && c <= 'Z') c += 32;
+    for (p = with; *p; p += 2) if ((unsigned char)p[0] == c) return (unsigned char)p[1];
+    return 0;
+}
+
 /* Shift itself, pressed (again and again while it is held: `repeat`) or let go of; `row`: it is no key but the row's on the screen. */
 static void keytext_shift(keytext *k, bool down, bool repeat, bool row, long now)
 {
@@ -87,8 +106,29 @@ static void keytext_shift(keytext *k, bool down, bool repeat, bool row, long now
     k->down = true;
     k->used = false;
     k->row = row;
-    k->next = k->next == KX_SMALL ? KX_ONCE : k->next == KX_ONCE && now - k->at <= KX_TWICE ? KX_ALL : KX_SMALL;
+    k->next = k->next == KX_SMALL ? KX_ONCE : k->next == KX_ONCE && (!row || now - k->at <= KX_TWICE) ? KX_ALL : KX_SMALL;
     k->at = now;
+}
+
+/* Alt itself, pressed or let go of: once for the next key, a second time before one comes for all of them, a third for none; held, for what is typed meanwhile. */
+static void keytext_alt(keytext *k, bool down, bool repeat, long now)
+{
+    k->last = 0;
+    if (!k->keys || repeat) return;
+    if (!down) {
+        if (k->alt_used) k->alt = KX_SMALL;
+        return;
+    }
+    k->alt = k->alt == KX_SMALL ? KX_ONCE : k->alt == KX_ONCE ? KX_ALL : KX_SMALL;
+    k->alt_used = false;
+    k->alt_at = now;
+}
+
+/* A key was typed, whatever of: Alt touched for it is done with. */
+static void keytext_alt_done(keytext *k)
+{
+    k->alt_used = true;
+    if (k->alt == KX_ONCE) k->alt = KX_SMALL;
 }
 
 /*
@@ -137,6 +177,7 @@ static void keytext_field(keytext *k, long now)
     k->last = 0;
     k->down = false;
     if (now - k->at > KX_JUST) k->next = KX_SMALL;
+    if (now - k->alt_at > KX_JUST) k->alt = KX_SMALL;
 }
 
 #endif

@@ -833,7 +833,7 @@ void mg_dvm_interned_release(void)
 static struct {
     char from[96], to[96], why[128];
     volatile i32 said;
-} g_swaps[4];
+} g_swaps[8];  /* (Of these ART takes the first four: tools/android9-art/patch-art.py, MeglerStringSwapAdd.) */
 static volatile i32 g_nswaps;
 
 static bool swap_text_ok(const char *s, size_t n)
@@ -1867,6 +1867,7 @@ bool mg_dvm_monitor_wait(mg_jobj *o, i64 ms)
          */
         self->waiting_cls = wait_class(o);
         self->waiting_caller = wait_caller(self);
+        self->waiting_timed = ms > 0;
         self->waiting_on = o;
         mg_atomic_xchg(&self->wait_sync, 1);
         for (;;) {
@@ -1939,6 +1940,47 @@ void mg_dvm_monitor_interrupt(mg_dvm_thread *t)
         }
         mg_sleep_ns(100000);
     }
+}
+
+static mg_dvm_thread *g_may_leave;
+static mg_lock g_leave_lock = MG_LOCK_NAMED("a wait left from outside");
+
+void mg_dvm_may_leave(bool on)
+{
+    mg_dvm_thread *t = mg_dvm_self();
+    mg_lock_acquire(&g_leave_lock);
+    if (g_may_leave == t && t->leave_with) {
+        /* (What it was to leave with is over with that code, or it is in another's now.) */
+        t->leave_with = NULL;
+        t->interrupted = false;
+    }
+    if (on) g_may_leave = t;
+    else if (g_may_leave == t) g_may_leave = NULL;
+    mg_lock_release(&g_leave_lock);
+}
+
+bool mg_dvm_leave_wait(mg_jobj *e)
+{
+    mg_dvm_thread *t;
+    mg_lock_acquire(&g_leave_lock);
+    t = g_may_leave;
+    if (t && (t == mg_dvm_self() || !t->waiting_on)) t = NULL;
+    if (t) {
+        t->leave_with = e;
+        t->interrupted = true;
+        mg_dvm_monitor_interrupt(t);
+    }
+    mg_lock_release(&g_leave_lock);
+    return t != NULL;
+}
+
+void mg_dvm_wait_cut(mg_dvm_thread *t)
+{
+    mg_jobj *e = t->leave_with;
+    t->interrupted = false;
+    t->leave_with = NULL;
+    if (e) mg_dvm_throw_object(e);
+    else mg_dvm_throw("java/lang/InterruptedException", NULL);
 }
 
 bool mg_dvm_monitor_notify(mg_jobj *o, bool all)

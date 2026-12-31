@@ -118,6 +118,7 @@
 #include "../webp/mg_webp.h"
 #include "../apk/mg_icon.h"
 #include "mg_agsl.h"
+#include "mg_font_vary.h"
 #include "../zip/mg_zip.h"
 #include "mg_java.h"
 #include "mg_java_gfx.h"
@@ -175,6 +176,7 @@ struct gcanvas {
     gcanvas *next;
     bool dirty;                        /* drawn through since its last flush */
     bool stale;                        /* the memory was written behind its back */
+    bool closing;                      /* cv_free has begun: not a candidate for canvas_from / canvas_rest */
     gstate *st;                        /* st[depth] is the current one */
     i32 depth, cap;
     float sent[6];                     /* the matrix the shell has */
@@ -658,13 +660,38 @@ static void bm_settle(gbitmap *b)
     mg_lock_release(&g_lock);
 }
 
+static bool cv_has_layer(const gcanvas *v)
+{
+    i32 i;
+    for (i = 1; i <= v->depth; i++)
+        if (v->st[i].layer) return true;
+    return false;
+}
+
+/* With g_lock held: the canvas whose shell surface currently holds `b`'s picture (or can draw it without reading memory
+   back), ignoring older stale or closing canvases still awaiting finalization on `b->canvases`. */
+static gcanvas *bm_current_canvas(const gbitmap *b)
+{
+    gcanvas *it, *clean = NULL;
+    if (b->rgba_locks || b->form_locks) return NULL;
+    for (it = b->canvases; it; it = it->next) {
+        if (it->dirty) return !it->closing && it->host && !it->stale ? it : NULL;
+        if (!clean && !it->closing && it->host && !it->stale) clean = it;
+    }
+    return clean;
+}
+
 /* After the pixels were written by anything but a canvas: the canvases are told before they next draw, and a kept copy is no good. */
 static void bm_changed(gbitmap *b)
 {
     gcanvas *v;
     mg_lock_acquire(&g_lock);
     b->version++;
-    for (v = b->canvases; v; v = v->next) v->stale = true;
+    for (v = b->canvases; v; v = v->next) {
+        v->stale = true;
+        if (!v->closing && !v->dirty && v->host && G.canvas_rest && !cv_has_layer(v))
+            GFX(G.canvas_rest(G.user, v->host));
+    }
     mg_lock_release(&g_lock);
 }
 
@@ -2161,6 +2188,8 @@ static void cv_changes(gcanvas *v, bool replaces)
             v->stale = true;
         }
         o->stale = true;
+        if (!o->closing && o->host && G.canvas_rest && !cv_has_layer(o))
+            GFX(G.canvas_rest(G.user, o->host));
     }
     if (v->stale) {
         if (G.touched && !replaces) GFX(G.touched(G.user, v->host));
@@ -2278,6 +2307,11 @@ static void cv_free(gcanvas *v)
     /* A recording canvas freed before cvEndRecord: what it recorded goes with it. */
     dl_unref(v->rec);
     v->rec = NULL;
+    if (v->bm) {
+        mg_lock_acquire(&g_lock);
+        v->closing = true;
+        mg_lock_release(&g_lock);
+    }
     while (v->depth > 0) cv_restore(v);
     mg_lock_acquire(&g_lock);
     if (v->bm) bm_wait_presented(v->bm);
@@ -2587,6 +2621,14 @@ N(G_bmDecode)
     c->ret.j = handle(b);
 }
 
+/* (byte[] data, int n) -> boolean: whether a picture has alpha, by the first n bytes of its file */
+N(G_bmAlpha)
+{
+    const u8 *data = (const u8 *)elements(c->args[0].l, 'B', 1);
+    const u32 all = length_of(c->args[0].l), n = c->args[1].i < 0 ? 0 : (u32)c->args[1].i < all ? (u32)c->args[1].i : all;
+    c->ret.z = data && n && mg_java_picture_alpha(data, n);
+}
+
 /*
  * PDF files (megler.Pdf, for android.graphics.pdf.PdfRenderer): the shell's pages. (Where it has none, megler.Pdfium's, whose natives are its own library's.)
  *
@@ -2809,25 +2851,70 @@ static gcanvas *cv_alloc(i32 width, i32 height)
     return v;
 }
 
-static gcanvas *cv_make(gbitmap *b)
+static gcanvas *cv_make_ex(gbitmap *b, bool *reused_host)
 {
-    gcanvas *v = cv_alloc(b->w, b->h);
+    gcanvas *v = cv_alloc(b->w, b->h), *o;
+    if (reused_host) *reused_host = false;
     v->bm = b;
+    /* When an unfinalized or idle canvas on `b` already holds `b`'s current GPU picture with no open layers, hand that
+       surface straight to the new canvas and put older idle canvases on `b` to rest: an app that makes `new Canvas(b)` each
+       frame then pays neither a GPU readback+re-upload round-trip nor one retained GPU render target per uncollected Canvas. */
+    if (G.canvas_from && HAS(canvas_new)) {
+        mg_lock_acquire(&g_lock);
+        bm_wait_presented(b);
+        o = bm_current_canvas(b);
+        if (o && !cv_has_layer(o)) {
+            GFX(v->host = G.canvas_from(G.user, b->px, b->w, b->h, b->stride, o->host));
+            if (v->host) {
+                v->dirty = o->dirty;
+                if (o->dirty) {
+                    o->dirty = false;
+                    o->stale = true;
+                }
+                for (o = b->canvases; o; o = o->next)
+                    if (!o->closing && !o->dirty && o->host && G.canvas_rest && !cv_has_layer(o))
+                        GFX(G.canvas_rest(G.user, o->host));
+                v->next = b->canvases;
+                b->canvases = v;
+                if (reused_host) *reused_host = true;
+                mg_lock_release(&g_lock);
+                return v;
+            }
+        }
+        mg_lock_release(&g_lock);
+    }
     /* What other canvases have drawn is in the memory before the shell reads it as this one's picture. */
     bm_settle(b);
     /* Without the shell's half the canvas still counts saves and keeps its matrix and clip, so that the Java's bookkeeping holds; it draws nothing. */
     if (HAS(canvas_new)) GFX(v->host = G.canvas_new(G.user, b->px, b->w, b->h, b->stride));
     mg_lock_acquire(&g_lock);
+    for (o = b->canvases; o; o = o->next)
+        if (!o->closing && !o->dirty && o->host && G.canvas_rest && !cv_has_layer(o))
+            GFX(G.canvas_rest(G.user, o->host));
     v->next = b->canvases;
     b->canvases = v;
     mg_lock_release(&g_lock);
     return v;
 }
 
+static gcanvas *cv_make(gbitmap *b) { return cv_make_ex(b, NULL); }
+
 N(G_cvNew)
 {
     gbitmap *b = bm_of(c->args[0].j);
-    if (b) c->ret.j = handle(cv_make(b));
+    if (b) {
+        bool reused_host = false;
+        gcanvas *v = cv_make_ex(b, &reused_host);
+        /* Count newly allocated backing targets toward native GC pressure so discarded `(Bitmap, Canvas)` wrappers do not
+           accumulate GPU targets while waiting for finalization. (One drawn in memory holds nothing of the kind: an app that makes
+           a canvas a frame over a screen's bitmap would have the collector run every few frames for it.) */
+        if (v && v->host && !reused_host && G.canvas_holds) {
+            size_t held = 0;
+            GFX(held = G.canvas_holds(G.user, v->host));
+            if (held) mg_dvm_gc_native((i64)held);
+        }
+        c->ret.j = handle(v);
+    }
 }
 
 /*
@@ -3360,8 +3447,9 @@ N(G_cvDrawPath)
 /*
  * drawLines: every four floats a line, stroked whatever the paint's style.
  * drawPoints: every two floats a point as wide as the stroke -- a square, or
- * a circle when the cap is round --, filled. A hairline point is a pixel, by
- * the matrix the canvas has when it is drawn.
+ * a circle when the cap is round --, filled. A hairline point is the pixel it
+ * lies in, by the matrix the canvas has when it is drawn: centred on a corner
+ * of the pixels, as whole numbers are, it was a quarter of each of four.
  */
 static void draw_lines(gcanvas *v, const float *f, i32 n, bool points, const gpaint *paint, void *shader)
 {
@@ -3374,9 +3462,13 @@ static void draw_lines(gcanvas *v, const float *f, i32 n, bool points, const gpa
     if (points) {
         const float *m = cv_state(v)->m;
         double det = fabs((double)m[0] * m[4] - (double)m[1] * m[3]);
+        const bool pixel = !(p.p.stroke_width > 0) && m[1] == 0 && m[3] == 0 && m[0] > 0 && m[4] > 0;
         half = p.p.stroke_width > 0 ? p.p.stroke_width / 2 : det > 0 ? (float)(0.5 / sqrt(det)) : 0.5f;
         for (i = 0; i + 1 < n; i += 2) {
-            if (p.p.cap == MEGLER_GFX_CAP_ROUND) path_oval(&path, f[i] - half, f[i + 1] - half, f[i] + half, f[i + 1] + half);
+            if (pixel) {
+                const float x = (floorf(f[i] * m[0] + m[2]) - m[2]) / m[0], y = (floorf(f[i + 1] * m[4] + m[5]) - m[5]) / m[4];
+                path_rect(&path, x, y, x + 1 / m[0], y + 1 / m[4]);
+            } else if (p.p.cap == MEGLER_GFX_CAP_ROUND) path_oval(&path, f[i] - half, f[i + 1] - half, f[i] + half, f[i + 1] + half);
             else path_rect(&path, f[i] - half, f[i + 1] - half, f[i] + half, f[i + 1] + half);
         }
         p.p.style = MEGLER_GFX_FILL;
@@ -3461,8 +3553,8 @@ static void draw_bitmap(gcanvas *v, gbitmap *b, float *src, float *dst, const gp
         bool drawn = false;
         if (!(ready = cv_draw(v, false))) return;
         mg_lock_acquire(&g_lock);
-        gcanvas *source = b->canvases;
-        if (source && !source->next && source->host && !source->stale)
+        gcanvas *source = bm_current_canvas(b);
+        if (source)
             GFX(drawn = G.draw_canvas(G.user, v->host, source->host, src, dst, &p->p));
         mg_lock_release(&g_lock);
         if (drawn) return;
@@ -3862,6 +3954,8 @@ static bool shape_box(const gshape *s, const gpaint *p, float *out)
  * first screen on an HP Elite x3 (0.1.0.739) had solid purple ovals beside its first suggestions and a solid pill after its
  * headline.
  */
+static bool blur_kept(gcanvas *v, const gshape *s, const gpaint *p, float sigma);
+
 static void shape_call(gcanvas *v, const gshape *s, const gpaint *p, gshader *sh)
 {
     gpaint sharp, cut;
@@ -3874,6 +3968,7 @@ static void shape_call(gcanvas *v, const gshape *s, const gpaint *p, gshader *sh
     }
     radius = p->blur < 1000 ? p->blur : 1000;
     sigma = 0.57735f * radius + 0.5f;
+    if (!sh && blur_kept(v, s, p, sigma)) return;
     grow = 3 * sigma + 1;
     boxed = shape_box(s, p, box);
     if (boxed) {
@@ -4883,22 +4978,25 @@ typedef struct gmask {
     u32 key[6], used;
 } gmask;
 
-static struct {
+typedef struct gmasks {
     gmask kept[24];
     u32 clock, made;
-} M;
+} gmasks;
+static gmasks M;
+/* And those that shapes blurred by a BlurMaskFilter are drawn from (blur_kept). */
+static gmasks B;
 static mg_lock g_mask_lock = MG_LOCK_NAMED("the shadows' pictures");
 
 /* The picture with that key, held for the caller (bm_unref), or NULL: none is kept. */
-static gbitmap *mask_kept(const u32 key[6])
+static gbitmap *mask_kept(gmasks *m, const u32 key[6])
 {
     gbitmap *b = NULL;
     int i;
     mg_lock_acquire(&g_mask_lock);
-    for (i = 0; i < (int)MG_COUNT(M.kept) && !b; i++)
-        if (M.kept[i].b && !memcmp(M.kept[i].key, key, sizeof(M.kept[i].key))) {
-            M.kept[i].used = ++M.clock;
-            b = M.kept[i].b;
+    for (i = 0; i < (int)MG_COUNT(m->kept) && !b; i++)
+        if (m->kept[i].b && !memcmp(m->kept[i].key, key, sizeof(m->kept[i].key))) {
+            m->kept[i].used = ++m->clock;
+            b = m->kept[i].b;
             bm_ref(b);
         }
     mg_lock_release(&g_mask_lock);
@@ -4906,19 +5004,19 @@ static gbitmap *mask_kept(const u32 key[6])
 }
 
 /* A new one kept under its key, in the place of the one not used for the longest. */
-static void mask_keep(const u32 key[6], gbitmap *b)
+static void mask_keep(gmasks *m, const u32 key[6], gbitmap *b)
 {
     gbitmap *old;
-    gmask *at = &M.kept[0];
+    gmask *at = &m->kept[0];
     int i;
     mg_lock_acquire(&g_mask_lock);
-    for (i = 0; i < (int)MG_COUNT(M.kept) && at->b; i++)
-        if (!M.kept[i].b || M.kept[i].used < at->used) at = &M.kept[i];
+    for (i = 0; i < (int)MG_COUNT(m->kept) && at->b; i++)
+        if (!m->kept[i].b || m->kept[i].used < at->used) at = &m->kept[i];
     old = at->b;
     at->b = b;
     memcpy(at->key, key, sizeof(at->key));
-    at->used = ++M.clock;
-    M.made++;
+    at->used = ++m->clock;
+    m->made++;
     mg_lock_release(&g_mask_lock);
     if (old) bm_free(old);
 }
@@ -4927,11 +5025,12 @@ static void mask_keep(const u32 key[6], gbitmap *b)
 static void masks_drop(void)
 {
     int i;
-    for (i = 0; i < (int)MG_COUNT(M.kept); i++) {
+    for (i = 0; i < 2 * (int)MG_COUNT(M.kept); i++) {
+        gmask *const at = i < (int)MG_COUNT(M.kept) ? &M.kept[i] : &B.kept[i - (int)MG_COUNT(M.kept)];
         gbitmap *b;
         mg_lock_acquire(&g_mask_lock);
-        b = M.kept[i].b;
-        M.kept[i].b = NULL;
+        b = at->b;
+        at->b = NULL;
         mg_lock_release(&g_mask_lock);
         if (b) bm_free(b);
     }
@@ -4949,13 +5048,13 @@ static gbitmap *corner_mask(i32 cells, float round, float reach, u32 rgb)
     key[1] = (u32)(round * 64 + 0.5f);
     key[2] = (u32)step_of(reach);
     key[3] = rgb;
-    if ((b = mask_kept(key)) != NULL) return b;
+    if ((b = mask_kept(&M, key)) != NULL) return b;
     b = bm_new(MG_SHADE_SIDE(cells), MG_SHADE_SIDE(cells));
     if (!b) return NULL;
     mg_shade_mask((u32 *)(void *)b->px, b->stride, cells, (float)key[1] / 64, step_back((i32)key[2]), rgb);
     bm_changed(b);
     bm_ref(b);
-    mask_keep(key, b);
+    mask_keep(&M, key, b);
     return b;
 }
 
@@ -5059,7 +5158,7 @@ static MG_NOINLINE void shade_shape(gcanvas *v, const gshade *s, int k, const gn
     key[2] = (u32)step_of(spread / longer);
     key[3] = s->rgb[k];
     key[4] = (u32)step_of(w / h);
-    if (!(b = mask_kept(key))) {
+    if (!(b = mask_kept(&M, key))) {
         gedges e;
         gpath path;
         memset(&e, 0, sizeof(e));
@@ -5084,7 +5183,7 @@ static MG_NOINLINE void shade_shape(gcanvas *v, const gshade *s, int k, const gn
         if (!b) return;
         bm_changed(b);
         bm_ref(b);
-        mask_keep(key, b);
+        mask_keep(&M, key, b);
     }
     shade_paint(&p, s->alpha[k]);
     src[0] = src[1] = 0;
@@ -5093,6 +5192,179 @@ static MG_NOINLINE void shade_shape(gcanvas *v, const gshade *s, int k, const gn
     memcpy(dst, side, sizeof(dst));
     draw_bitmap(v, b, src, dst, &p, s->m);
     bm_unref(b);
+}
+
+/*
+ * A filled shape under a BlurMaskFilter recorded as a picture made once and kept, not as a layer blurred again each time its list is drawn. (True: it is recorded.)
+ *
+ * React Native draws its boxShadow so (OutsetBoxShadowDrawable). What such a layer costs: BBPlayer's player on an Idol 4S (issue #175; its log does not say whose layer it was) drew
+ * fifty frames a second with one of some thirty pixels a side in each, the song's progress alone changing, and spent 1.04 s in five of its render thread on ending their drawings,
+ * where a frame without one takes a quarter of that.
+ *
+ * What does not change along a side is left out of the picture and drawn drawn-out: a rectangle with round corners is one small picture whatever its size, in nine pieces, and so is
+ * any shape with straight sides about its middle. A cell is a pixel, or a quarter of the standard deviation where that is more (half of it where the picture would be too large), and
+ * begins at a whole number; the edges in cells are the picture's key, to a sixteenth of one. A large shape of another kind that is new in each frame would be worked out each time:
+ * after eight of them in a second it is drawn by its layer again.
+ */
+enum { BLUR_CELLS = 60000, BLUR_LARGE = 16384, BLUR_NEW_MOST = 8 };
+
+/* Where along x (at 0) or y (at 1) the shape has nothing but lines that go that way: about its middle, from `gap[0]` to `gap[1]`. */
+static void straight_part(const gedges *e, int at, float lo, float hi, float *gap)
+{
+    const float mid = (lo + hi) / 2;
+    i32 i;
+    gap[0] = lo;
+    gap[1] = hi;
+    for (i = 0; i < e->n && gap[0] < gap[1]; i++) {
+        const float *q = e->v + 4 * i, a = q[at] < q[at + 2] ? q[at] : q[at + 2], b = q[at] < q[at + 2] ? q[at + 2] : q[at];
+        if (fabsf(q[1 - at] - q[3 - at]) < 1e-3f * (hi - lo) && b - a > 0) continue;
+        if (b <= mid && b > gap[0]) gap[0] = b;
+        else if (a >= mid && a < gap[1]) gap[1] = a;
+        else if (a < mid && b > mid) gap[0] = gap[1] = mid;
+    }
+}
+
+static MG_NOINLINE bool blur_kept(gcanvas *v, const gshape *s, const gpaint *p, float sigma)
+{
+    static int off = -1;
+    static u64 since;
+    static u32 made;
+    const float reach = 3 * sigma;
+    float cell = sigma / 4 > 1 ? sigma / 4 : 1, box[4], gap[4], over[4], cut[2], place[2][4], within[2][4], src[4], dst[4];
+    u32 key[6] = { 0 }, sum[2] = { 2166136261u, 5381 };
+    gedges e;
+    gpath path;
+    gpaint quick;
+    gbitmap *b;
+    i32 cells[2], n[2], i, k, x, y;
+    bool done = false;
+    if (off < 0) off = mg_flag("no-kept-blurs");
+    if (off || !v->rec || p->p.style != MEGLER_GFX_FILL || p->blur_style != BLUR_NORMAL || p->p.filter_mode >= 0 || p->p.filter_matrix || p->p.shadow_radius > 0 ||
+        p->p.blend != MEGLER_GFX_BLEND_SRC_OVER || p->undrawable || !(p->p.color >> 24)) return false;
+    if (s->kind != DL_RECT && s->kind != DL_RRECT && s->kind != DL_OVAL && (s->kind != DL_PATH || (s->fill & FILL_INVERSE))) return false;
+    memset(&e, 0, sizeof(e));
+    if (s->kind == DL_PATH) {
+        path_view(&path, s->f, s->n);
+        path_edges(&path, true, edge_keep, &e);
+    } else {
+        path_init(&path);
+        if (s->kind == DL_OVAL) {
+            path_oval(&path, s->r[0], s->r[1], s->r[2], s->r[3]);
+        } else if (s->kind == DL_RRECT) {
+            const float round[8] = { s->r[4], s->r[5], s->r[4], s->r[5], s->r[4], s->r[5], s->r[4], s->r[5] };
+            path_round_rect(&path, s->r[0], s->r[1], s->r[2], s->r[3], round);
+        } else {
+            path_rect(&path, s->r[0], s->r[1], s->r[2], s->r[3]);
+        }
+        path_edges(&path, true, edge_keep, &e);
+        path_free(&path);
+    }
+    if (!e.n) goto end;
+    box[0] = box[2] = e.v[0];
+    box[1] = box[3] = e.v[1];
+    for (i = 0; i < 2 * e.n; i++) {
+        const float *q = e.v + 2 * i;
+        if (!isfinite(q[0]) || !isfinite(q[1])) goto end;
+        if (q[0] < box[0]) box[0] = q[0];
+        if (q[0] > box[2]) box[2] = q[0];
+        if (q[1] < box[1]) box[1] = q[1];
+        if (q[1] > box[3]) box[3] = q[1];
+    }
+    if (!(box[2] > box[0]) || !(box[3] > box[1])) goto end;
+    straight_part(&e, 0, box[0], box[2], gap);
+    straight_part(&e, 1, box[1], box[3], gap + 2);
+lay:
+    for (k = 0; k < 2; k++) {
+        /* The part along which nothing changes, three standard deviations off what does: all of it but three cells and three pixels at the most is cut out of the picture. */
+        const float from = gap[2 * k] + reach, to = gap[2 * k + 1] - reach, keep = 3 * cell + 2;
+        float *at = place[k], *in = within[k], whole_of;
+        at[0] = floorf(box[k] - reach);
+        whole_of = box[k + 2] + reach - at[0];
+        cut[k] = to - from > 2 * keep ? floorf(to - from - keep) : 0;
+        cells[k] = whole(ceil((whole_of - cut[k]) / cell));
+        in[0] = 0;
+        n[k] = 1;
+        if (cut[k] > 0) {
+            /* (Between whole numbers, which are whole pixels as a rule: see shade_corners. The middle one of the cells that are alike is drawn out.) */
+            at[1] = floorf(from + cell + 0.5f);
+            at[2] = floorf(to - cell + 0.5f);
+            in[1] = (at[1] - at[0]) / cell;
+            in[2] = (at[2] - cut[k] - at[0]) / cell;
+            n[k] = 3;
+        }
+        in[n[k]] = (float)cells[k];
+        at[n[k]] = at[0] + cut[k] + in[n[k]] * cell;
+    }
+    if (cells[0] < 2 || cells[1] < 2 || cells[0] > 4000 || cells[1] > 4000 || cells[0] * cells[1] > BLUR_CELLS) {
+        if (cells[0] < 2 || cells[1] < 2 || cell > sigma * 0.3f) goto end;
+        cell = sigma / 2;
+        goto lay;
+    }
+    for (i = 0; i < 2 * e.n; i++) {
+        float *q = e.v + 2 * i;
+        for (k = 0; k < 2; k++) {
+            const float mid = (gap[2 * k] + gap[2 * k + 1]) / 2;
+            i32 step;
+            if (cut[k] > 0 && q[k] > mid) q[k] -= cut[k];
+            q[k] = (q[k] - place[k][0]) / cell;
+            step = whole(floor(q[k] * 16 + 0.5));
+            sum[0] = (sum[0] ^ (u32)step) * 16777619u;
+            sum[1] = sum[1] * 33 + (u32)step;
+        }
+    }
+    key[0] = (u32)cells[0] << 16 | (u32)cells[1];
+    key[1] = sum[0];
+    key[2] = sum[1];
+    key[3] = p->p.color & 0x00FFFFFFu;
+    key[4] = (u32)e.n;
+    key[5] = (u32)(sigma / cell * 1024 + 0.5f) << 1 | (u32)(s->kind == DL_PATH && (s->fill & MEGLER_GFX_EVEN_ODD) != 0);
+    if (!(b = mask_kept(&B, key))) {
+        if (cells[0] * cells[1] > BLUR_LARGE) {
+            const u64 now = mg_time_monotonic_ns();
+            if (now - since > 1000000000ull) {
+                since = now;
+                made = 0;
+            }
+            if (++made > BLUR_NEW_MOST) goto end;
+        }
+        over[0] = over[1] = 0;
+        over[2] = (float)cells[0];
+        over[3] = (float)cells[1];
+        b = bm_new(cells[0], cells[1]);
+        if (b && !mg_shade_blur_mask(e.v, e.n, (key[5] & 1) != 0, over, sigma / cell, cells[0], cells[1], (u32 *)(void *)b->px, b->stride, key[3])) {
+            bm_free(b);
+            b = NULL;
+        }
+        if (!b) goto end;
+        bm_changed(b);
+        bm_ref(b);
+        mask_keep(&B, key, b);
+        if (B.made <= 8)
+            mg_info("gfx: a shape of %.0fx%.0f blurred by %.1f pixels is drawn from a picture of %dx%d from now on (the flag no-kept-blurs: through a layer blurred each time)",
+                    (double)(box[2] - box[0]), (double)(box[3] - box[1]), (double)sigma, (int)cells[0], (int)cells[1]);
+    }
+    shade_paint(&quick, p->p.color >> 24);
+    for (y = 0; y < n[1]; y++)
+        for (x = 0; x < n[0]; x++) {
+            dl_bitmap *o;
+            dst[0] = place[0][x];
+            dst[1] = place[1][y];
+            dst[2] = place[0][x + 1];
+            dst[3] = place[1][y + 1];
+            src[0] = within[0][x];
+            src[1] = within[1][y];
+            src[2] = within[0][x + 1];
+            src[3] = within[1][y + 1];
+            if (!(dst[2] > dst[0]) || !(dst[3] > dst[1])) continue;
+            o = rec_bitmap(v->rec, DL_BITMAP, b, &quick);
+            memcpy(o->src, src, sizeof(src));
+            memcpy(o->dst, dst, sizeof(dst));
+        }
+    bm_unref(b);
+    done = true;
+end:
+    free(e.v);
+    return done;
 }
 
 /* A node's shadows drawn on a canvas that has them (cvShadows). */
@@ -6569,6 +6841,26 @@ N(G_tfDerive)
     c->ret.j = handle(made);
 }
 
+/*
+ * (byte[] font, int index, int[] tags, float[] values) -> byte[]: that font of the file at that place of its axes, as an
+ * ordinary font file (mg_font_vary.h); null where the file is to be drawn as it is.
+ */
+N(G_tfAt)
+{
+    const u8 *font = (const u8 *)elements(c->args[0].l, 'B', 1);
+    const u32 *tags = (const u32 *)elements(c->args[2].l, 'I', 0);
+    const float *values = (const float *)elements(c->args[3].l, 'F', 0);
+    const u32 ntags = length_of(c->args[2].l), nvalues = length_of(c->args[3].l), n = !tags || !values ? 0 : ntags < nvalues ? ntags : nvalues;
+    size_t size = 0;
+    u8 *made = font ? mg_font_at(font, length_of(c->args[0].l), c->args[1].i, tags, values, (int)n, &size) : NULL;
+    mg_jobj *array;
+    if (!made) return;
+    array = mg_dvm_new_array("[B", (i32)size);
+    if (array && array->u.arr.data) memcpy(array->u.arr.data, made, size);
+    c->ret.l = array;
+    free(made);
+}
+
 /* (byte[] data) -> long, 0 when it is not a font: fonts out of the app's assets and resources */
 N(G_tfFromData)
 {
@@ -6719,7 +7011,9 @@ done:
 #define FONT_VIEWS 64
 static struct {
     const mg_zip_entry *e;
+    const u8 *data;
     gface *face;
+    bool asked;                        /* the shell has been asked for the face */
 } g_font_views[FONT_VIEWS];
 static u32 g_nfont_views;
 
@@ -6802,31 +7096,54 @@ static const u8 *font_of_apk(int apk, const mg_zip *z, const mg_zip_entry *e, co
     return b;
 }
 
-N(G_tfFromApk)
+/* The place of such a file of an APK's among those held, its bytes there; -1 for none. Under g_font_making. */
+static int font_view(int apk, const char *path)
 {
-    const int apk = c->args[0].i;
-    const char *path = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL, *how = "";
     const mg_zip *z = path && path[0] ? mg_java_apk(apk) : NULL;
     const mg_zip_entry *e = z ? mg_zip_find(z, path) : NULL;
-    gface *face = NULL;
-    void *host = NULL;
+    const char *how = "";
     const u8 *data;
     u32 i;
-    if (!e || e->usize < FONT_KEPT || e->usize > (64u << 20) || !HAS(typeface_from_data)) return;
+    if (!e || e->usize < FONT_KEPT || e->usize > (64u << 20)) return -1;
+    for (i = 0; i < g_nfont_views; i++) if (g_font_views[i].e == e) return (int)i;
+    if (g_nfont_views >= FONT_VIEWS || (data = font_of_apk(apk, z, e, &how)) == NULL) return -1;
+    mg_info("gfx: the font %s of APK %d, %u KB: %s", path, apk, (unsigned)(e->usize >> 10), how);
+    g_font_views[g_nfont_views].e = e;
+    g_font_views[g_nfont_views].data = data;
+    return (int)g_nfont_views++;
+}
+
+N(G_tfFromApk)
+{
+    const char *path = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    gface *face = NULL;
+    int at;
+    if (!HAS(typeface_from_data)) return;
     mg_lock_acquire(&g_font_making);
-    for (i = 0; i < g_nfont_views && !face; i++) if (g_font_views[i].e == e) face = g_font_views[i].face;
-    if (!face && g_nfont_views < FONT_VIEWS && (data = font_of_apk(apk, z, e, &how)) != NULL) {
-        if (HAS(typeface_from_kept)) GFX(host = G.typeface_from_kept(G.user, data, (size_t)e->usize));
-        else GFX(host = G.typeface_from_data(G.user, data, (size_t)e->usize));
-        if (host) {
-            face = tf_new(host, 400, false);
-            g_font_views[g_nfont_views].e = e;
-            g_font_views[g_nfont_views++].face = face;
+    if ((at = font_view(c->args[0].i, path)) >= 0) {
+        const size_t size = (size_t)g_font_views[at].e->usize;
+        if (!g_font_views[at].asked) {
+            void *host = NULL;
+            g_font_views[at].asked = true;
+            if (HAS(typeface_from_kept)) GFX(host = G.typeface_from_kept(G.user, g_font_views[at].data, size));
+            else GFX(host = G.typeface_from_data(G.user, g_font_views[at].data, size));
+            if (host) g_font_views[at].face = tf_new(host, 400, false);
         }
-        mg_info("gfx: the font %s of APK %d, %u KB, is %s (%s)", path, apk, (unsigned)(e->usize >> 10), host ? "a face now" : "none that is known", how);
+        face = g_font_views[at].face;
     }
     mg_lock_release(&g_font_making);
     if (face) c->ret.j = handle(face);
+}
+
+/* (int apk, String path) -> ByteBuffer: that file's bytes, there for as long as the process runs and read where they lie; null where tfFromApk is 0 for want of the file or of its size. */
+N(G_fontOfApk)
+{
+    const char *path = c->args[1].l ? mg_dvm_string_utf8(c->args[1].l) : NULL;
+    int at;
+    mg_lock_acquire(&g_font_making);
+    at = font_view(c->args[0].i, path);
+    mg_lock_release(&g_font_making);
+    if (at >= 0) c->ret.l = mg_jni_new_direct_buffer((void *)(mg_addr)g_font_views[at].data, (i64)g_font_views[at].e->usize);
 }
 
 N(G_tfWeight)
@@ -7138,6 +7455,38 @@ N(G_rsRender)
     bm_changed(b);
 }
 
+static void rs_pixels(void *data, uint32_t *out, int count, const float *m) { mg_agsl_render((mg_agsl *)data, (u32 *)out, count, 1, count * 4, m); }
+static void rs_done(void *data) { mg_agsl_free((mg_agsl *)data); }
+
+/* (long rs) -> long: the program as a shader of the shell's, run by the graphics processor with its uniforms as they are now (megler_gfx_host.shader_program); 0: it is run here. */
+N(G_rsProgram)
+{
+    mg_agsl *s = rs_of(c->args[0].j), *own;
+    mg_agsl_uniform u[48];
+    megler_gfx_uniform of[48];
+    megler_gfx_program p;
+    void *made;
+    int i, n;
+    if (!s || !HAS(shader_program) || (n = mg_agsl_uniforms(s, u, 48)) < 0 || !mg_agsl_source(s) || !(own = mg_agsl_copy(s))) return;
+    for (i = 0; i < n; i++) {
+        of[i].name = u[i].name;
+        of[i].values = u[i].values;
+        of[i].rows = u[i].rows;
+        of[i].columns = u[i].columns;
+        of[i].count = u[i].count;
+        of[i].whole = u[i].whole;
+    }
+    p.source = mg_agsl_source(s);
+    p.uniforms = of;
+    p.count = n;
+    p.pixels = rs_pixels;
+    p.done = rs_done;
+    p.data = own;
+    GFX(made = G.shader_program(G.user, &p));
+    if (made) c->ret.j = shader_handle(made);
+    else mg_agsl_free(own);
+}
+
 /* ----------------------------------------------------- Gfx: RenderEffects */
 
 /*
@@ -7397,13 +7746,15 @@ static void present_bitmap(gbitmap *b)
          * its own state under its own locks, and Direct2D's factory is a multithreaded one.
          */
         mg_lock_acquire(&g_lock);
-        only = b->canvases;
-        if (only && !only->next && only->host && !only->stale && !b->rgba_locks) {
+        only = bm_current_canvas(b);
+        if (only) {
             host = only->host;
             b->presenting++;
         } else {
-            why = !only ? "no canvas draws it" : only->next ? "more than one canvas draws it" : !only->host ? "its canvas is not the shell's"
-                : only->stale ? "its memory was written behind its canvas" : "its memory is locked in Android's order";
+            only = b->canvases;
+            why = !only ? "no canvas draws it" : (b->rgba_locks || b->form_locks) ? "its memory is locked in Android's order"
+                : !only->host ? "its canvas is not the shell's" : only->stale ? "its memory was written behind its canvas"
+                : "more than one canvas draws it";
         }
         mg_lock_release(&g_lock);
         if (host) {
@@ -7703,6 +8054,7 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "bmOpaque", "(J)V", G_bmOpaque },
     { "megler/Gfx", "bmAddress", "(J)J", G_bmAddress },
     { "megler/Gfx", "bmDecode", "([BIII[IZ)J", G_bmDecode },
+    { "megler/Gfx", "bmAlpha", "([BI)Z", G_bmAlpha },
     { "megler/Gfx", "bmDecodePart", "([BII[I)J", G_bmDecodePart },
     { "megler/Pdf", "open", "([B[B[I)J", Pdf_open },
     { "megler/Pdf", "size", "(JI[F)Z", Pdf_page },
@@ -7747,8 +8099,10 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "tfCreate", "(Ljava/lang/String;I)J", G_tfCreate },
     { "megler/Gfx", "tfDefault", "()J", G_tfDefault },
     { "megler/Gfx", "tfDerive", "(JII)J", G_tfDerive },
+    { "megler/Gfx", "tfAt", "([BI[I[F)[B", G_tfAt },
     { "megler/Gfx", "tfFromData", "([B)J", G_tfFromData },
     { "megler/Gfx", "tfFromApk", NULL, G_tfFromApk },
+    { "megler/Gfx", "fontOfApk", NULL, G_fontOfApk },
     { "megler/Gfx", "tfFromFile", "(Ljava/lang/String;)J", G_tfFromFile },
     { "megler/Gfx", "tfWeight", "(J)I", G_tfWeight },
     { "megler/Gfx", "shLinear", "(FFFF[I[FI)J", G_shLinear },
@@ -7767,6 +8121,7 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "rsChildShader", "(JLjava/lang/String;J[F)Z", G_rsChildShader },
     { "megler/Gfx", "rsSerial", "(J)J", G_rsSerial },
     { "megler/Gfx", "rsRender", "(JJ[F)Z", G_rsRender },
+    { "megler/Gfx", "rsProgram", "(J)J", G_rsProgram },
     { "megler/Gfx", "pathBounds", "([FI[F)V", G_pathBounds },
     { "megler/Gfx", "pathSegments", "([FI)[F", G_pathSegments },
     { "megler/Gfx", "pathContains", "([FIIFF)Z", G_pathContains },
@@ -7839,6 +8194,8 @@ void mg_java_gfx_set_present_probe(bool (*due)(void), void (*probe)(const void *
     g_present.probe_due = due;
     g_present.probe = probe;
 }
+
+uint32_t mg_java_gfx_blurs_made(void) { return B.made; }
 
 void mg_java_gfx_stats(uint64_t *bitmap_bytes, uint32_t *bitmaps)
 {
